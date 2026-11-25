@@ -12,6 +12,7 @@ const Sidebar = ({ isCollapsed, onToggleCollapse }) => {
       label: 'Overview',
       items: [
         { path: '/company-dashboard', label: 'Dashboard' },
+        { path: '/data-import-export', label: 'Import & Export Hub', badge: 'Excel' },
         { path: '/ledger-management', label: 'Ledger & Banking' },
         { path: '/branch', label: 'Branches' },
       ]
@@ -19,6 +20,7 @@ const Sidebar = ({ isCollapsed, onToggleCollapse }) => {
     {
       label: 'Master Data',
       items: [
+        { path: '/data-import-export', label: 'Universal Data Hub' },
         { path: '/roles', label: 'Roles Master' },
         { path: '/departments', label: 'Departments' },
         { path: '/employees', label: 'Employees' },

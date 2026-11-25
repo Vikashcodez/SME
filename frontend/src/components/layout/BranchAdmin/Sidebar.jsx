@@ -14,6 +14,7 @@ const Sidebar = ({ isCollapsed, onToggleCollapse }) => {
       label: 'Overview',
       items: [
         { path: '/branch-dashboard', label: 'Branch Dashboard' },
+        { path: '/branch/data-import-export', label: 'Import & Export Hub' },
       ]
     },
     {

@@ -43,6 +43,7 @@ import Compliance from './pages/Commercial/Compliance';
 import LedgerManagement from './pages/Commercial/LedgerManagement';
 import TaxMaster from './pages/Master Data/TaxMaster';
 import PartyMaster from './pages/Master Data/PartyMaster';
+import DataImportExportHub from './pages/DataImportExportHub';
 import TutorialChatbot from './components/TutorialChatbot';
 import ErrorBoundary from './components/ErrorBoundary';
 
@@ -76,6 +77,17 @@ const AppContent = () => {
         }
       />
 
+      <Route
+        path="/super-admin/data-import-export"
+        element={
+          <ProtectedRoute requiredRole="super_admin">
+            <AdminLayout>
+              <DataImportExportHub />
+            </AdminLayout>
+          </ProtectedRoute>
+        }
+      />
+
       {/* Company Admin Routes - Each with its own CompanyAdminLayout */}
       <Route
         path="/company-dashboard"
@@ -83,6 +95,17 @@ const AppContent = () => {
           <ProtectedRoute requiredRole="company_admin">
             <CompanyAdminLayout>
               <CompanyDashboard />
+            </CompanyAdminLayout>
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
+        path="/data-import-export"
+        element={
+          <ProtectedRoute requiredRole="company_admin">
+            <CompanyAdminLayout>
+              <DataImportExportHub />
             </CompanyAdminLayout>
           </ProtectedRoute>
         }
@@ -425,6 +448,17 @@ const AppContent = () => {
           <ProtectedRoute requiredRole="branch_admin">
             <BranchAdminLayout>
               <BranchAdminDashboard />
+            </BranchAdminLayout>
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
+        path="/branch/data-import-export"
+        element={
+          <ProtectedRoute requiredRole="branch_admin">
+            <BranchAdminLayout>
+              <DataImportExportHub />
             </BranchAdminLayout>
           </ProtectedRoute>
         }

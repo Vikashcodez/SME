@@ -13,6 +13,7 @@ const Sidebar = ({ isCollapsed, onToggleCollapse }) => {
       items: [
         { path: '/dashboard', label: 'Dashboard' },
         { path: '/companies', label: 'Companies' },
+        { path: '/super-admin/data-import-export', label: 'Import & Export Hub' },
       ]
     },
     // {
