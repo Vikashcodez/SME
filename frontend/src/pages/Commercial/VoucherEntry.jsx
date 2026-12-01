@@ -98,6 +98,21 @@ const todayStr = () => new Date().toISOString().split('T')[0];
 const plusDaysStr = (days) => new Date(Date.now() + days * 86400000).toISOString().split('T')[0];
 const generateBatchCode = () => `BATCH-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
 
+const NarrationField = ({ value, onChange, label = 'Narration', placeholder = 'Being transaction recorded...' }) => (
+  <div>
+    <label className="block text-xs font-semibold text-slate-700 mb-1">
+      {label} <span className="text-[10px] font-normal text-slate-400">(Tally Narration)</span>
+    </label>
+    <input
+      type="text"
+      value={value || ''}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder={placeholder}
+      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:bg-white focus:border-indigo-400 focus:outline-none"
+    />
+  </div>
+);
+
 const VoucherEntry = () => {
   const { user } = useAuth();
   const companyId = user?.company_id;
@@ -153,6 +168,7 @@ const VoucherEntry = () => {
     supplier_invoice_date: todayStr(),
     due_date: plusDaysStr(30),
     other_charges: 0,
+    narration: '',
     items: [
       { raw_material_id: '', quantity: 1, unit_rate: 0, tax_rate: 18, unit_of_measure: 'PCS', batch_number: '' }
     ]
@@ -167,6 +183,7 @@ const VoucherEntry = () => {
     due_date: plusDaysStr(30),
     freight_charges: 0,
     other_charges: 0,
+    narration: '',
     collect_immediately: false,
     payment_mode: 'BANK',
     bank_account_id: '',
@@ -590,6 +607,7 @@ const VoucherEntry = () => {
           supplier_invoice_date: todayStr(),
           due_date: plusDaysStr(30),
           other_charges: 0,
+          narration: '',
           items: [{ raw_material_id: '', quantity: 1, unit_rate: 0, tax_rate: 18, unit_of_measure: 'PCS', batch_number: '' }]
         });
         await refreshAll();
@@ -621,6 +639,7 @@ const VoucherEntry = () => {
         due_date: salesForm.due_date,
         freight_charges: salesForm.freight_charges,
         other_charges: salesForm.other_charges,
+        narration: salesForm.narration,
         company_id: companyId,
         branch_id: selectedBranchId || user?.branch_id || null,
         items: salesForm.items.map(it => ({
@@ -644,7 +663,7 @@ const VoucherEntry = () => {
           payment_instrument_type: salesForm.instrument_type,
           instrument_reference_number: salesForm.instrument_reference_number,
           settlement_date: salesForm.invoice_date,
-          narration: `Immediate collection on Sales Invoice ${createdInvoice.invoice_number}`,
+          narration: salesForm.narration?.trim() || `Immediate collection on Sales Invoice ${createdInvoice.invoice_number}`,
           allocations: [{
             invoice_id: createdInvoice.sales_invoice_id,
             allocated_amount: parseFloat(createdInvoice.net_total_amount)
@@ -660,6 +679,7 @@ const VoucherEntry = () => {
         customer_id: '',
         freight_charges: 0,
         other_charges: 0,
+        narration: '',
         instrument_reference_number: '',
         items: [{ item_type: 'PRODUCT', product_id: '', service_id: '', quantity: 1, unit_rate: 0, unit_of_measure: 'PCS', discount_percentage: 0, tax_rate: 18, hsn_sac_code: '' }]
       }));
@@ -1170,16 +1190,12 @@ const VoucherEntry = () => {
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Remarks / Narration</label>
-                    <input
-                      type="text"
-                      value={grnForm.remarks}
-                      onChange={(e) => setGrnForm({ ...grnForm, remarks: e.target.value })}
-                      placeholder="Goods received note remarks"
-                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
-                    />
-                  </div>
+                  <NarrationField
+                    label="Narration / Remarks"
+                    value={grnForm.remarks}
+                    onChange={(val) => setGrnForm({ ...grnForm, remarks: val })}
+                    placeholder="Being goods received from supplier..."
+                  />
                   <div className="flex items-end justify-end">
                     <button
                       type="submit"
@@ -1301,13 +1317,20 @@ const VoucherEntry = () => {
                   </div>
                 )}
 
-                <div className="flex justify-between items-center pt-2">
-                  <div className="text-xs text-slate-600">
-                    Bill Total: <strong className="font-mono text-slate-900">₹{directBillTotals.net.toFixed(2)}</strong>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 items-end">
+                  <NarrationField
+                    value={purchaseBillForm.narration}
+                    onChange={(val) => setPurchaseBillForm({ ...purchaseBillForm, narration: val })}
+                    placeholder="Being purchase bill booked from supplier..."
+                  />
+                  <div className="flex justify-between sm:justify-end items-center gap-4">
+                    <div className="text-xs text-slate-600">
+                      Bill Total: <strong className="font-mono text-slate-900">₹{directBillTotals.net.toFixed(2)}</strong>
+                    </div>
+                    <button type="submit" disabled={submitting} className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50">
+                      {submitting ? 'Posting Bill...' : 'Post Purchase Bill Voucher'}
+                    </button>
                   </div>
-                  <button type="submit" disabled={submitting} className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50">
-                    {submitting ? 'Posting Bill...' : 'Post Purchase Bill Voucher'}
-                  </button>
                 </div>
               </>
             )}
@@ -1548,14 +1571,21 @@ const VoucherEntry = () => {
               </div>
             </div>
 
-            <div className="flex justify-end">
-              <button
-                type="submit"
-                disabled={submitting}
-                className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50"
-              >
-                {submitting ? 'Posting Sales Voucher...' : (salesForm.collect_immediately ? 'Post Sales & Collect Immediately' : 'Post Sales Outward Invoice')}
-              </button>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+              <NarrationField
+                value={salesForm.narration}
+                onChange={(val) => setSalesForm({ ...salesForm, narration: val })}
+                placeholder="Being goods / services sold to customer..."
+              />
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50"
+                >
+                  {submitting ? 'Posting Sales Voucher...' : (salesForm.collect_immediately ? 'Post Sales & Collect Immediately' : 'Post Sales Outward Invoice')}
+                </button>
+              </div>
             </div>
           </form>
         )}
@@ -1637,6 +1667,11 @@ const VoucherEntry = () => {
                     <input type="text" value={receiptForm.instrument_reference_number} onChange={(e) => setReceiptForm({ ...receiptForm, instrument_reference_number: e.target.value })} placeholder="UTR / Chq" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono" />
                   </div>
                 </div>
+                <NarrationField
+                  value={receiptForm.narration}
+                  onChange={(val) => setReceiptForm({ ...receiptForm, narration: val })}
+                  placeholder="Being payment received from customer..."
+                />
               </div>
 
               <div className="lg:col-span-2 space-y-4">
@@ -1776,6 +1811,11 @@ const VoucherEntry = () => {
                     <input type="text" value={paymentForm.instrument_reference_number} onChange={(e) => setPaymentForm({ ...paymentForm, instrument_reference_number: e.target.value })} placeholder="Ref #" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono" />
                   </div>
                 </div>
+                <NarrationField
+                  value={paymentForm.narration}
+                  onChange={(val) => setPaymentForm({ ...paymentForm, narration: val })}
+                  placeholder="Being payment made against supplier bill..."
+                />
               </div>
 
               <div className="lg:col-span-2 space-y-4">
@@ -1912,10 +1952,17 @@ const VoucherEntry = () => {
                     ))}
                   </div>
                 </div>
-                <div className="flex justify-end">
-                  <button type="submit" disabled={submitting} className="px-6 py-2.5 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50">
-                    {submitting ? 'Posting...' : 'Post Stock Conversion Journal'}
-                  </button>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+                  <NarrationField
+                    value={mfgJournalForm.narration}
+                    onChange={(val) => setMfgJournalForm({ ...mfgJournalForm, narration: val })}
+                    placeholder="Being raw materials consumed for production..."
+                  />
+                  <div className="flex justify-end">
+                    <button type="submit" disabled={submitting} className="px-6 py-2.5 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50">
+                      {submitting ? 'Posting...' : 'Post Stock Conversion Journal'}
+                    </button>
+                  </div>
                 </div>
               </div>
             ) : (
@@ -1949,10 +1996,18 @@ const VoucherEntry = () => {
                     <input type="text" value={stockMovementForm.warehouse_location} onChange={(e) => setStockMovementForm({ ...stockMovementForm, warehouse_location: e.target.value })} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs" />
                   </div>
                 </div>
-                <div className="flex justify-end">
-                  <button type="submit" disabled={submitting} className={`px-6 py-2.5 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50 ${stockSubMode === 'STOCK_IN' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-rose-600 hover:bg-rose-700'}`}>
-                    {submitting ? 'Recording...' : (stockSubMode === 'STOCK_IN' ? 'Post Stock Inward' : 'Post Stock Outward / Issue')}
-                  </button>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+                  <NarrationField
+                    label="Narration / Notes"
+                    value={stockMovementForm.notes}
+                    onChange={(val) => setStockMovementForm({ ...stockMovementForm, notes: val })}
+                    placeholder={stockSubMode === 'STOCK_IN' ? 'Being raw material stock inward...' : 'Being raw material issued to production...'}
+                  />
+                  <div className="flex justify-end">
+                    <button type="submit" disabled={submitting} className={`px-6 py-2.5 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50 ${stockSubMode === 'STOCK_IN' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-rose-600 hover:bg-rose-700'}`}>
+                      {submitting ? 'Recording...' : (stockSubMode === 'STOCK_IN' ? 'Post Stock Inward' : 'Post Stock Outward / Issue')}
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -2180,18 +2235,20 @@ const VoucherEntry = () => {
                   <th className="p-3">Vendor</th>
                   <th className="p-3">Invoice #</th>
                   <th className="p-3">Received Date</th>
+                  <th className="p-3">Narration</th>
                   <th className="p-3 text-right">Value (₹)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {recentGrns.length === 0 ? (
-                  <tr><td colSpan={5} className="p-8 text-center text-slate-400">No GRNs recorded yet.</td></tr>
+                  <tr><td colSpan={6} className="p-8 text-center text-slate-400">No GRNs recorded yet.</td></tr>
                 ) : recentGrns.slice(0, 20).map(g => (
                   <tr key={g.id} className="hover:bg-slate-50/50">
                     <td className="p-3 font-mono font-bold text-blue-700">{g.grn_number}</td>
                     <td className="p-3 font-medium text-slate-800">{g.vendor_name}</td>
                     <td className="p-3 font-mono text-slate-500">{g.invoice_number || '—'}</td>
                     <td className="p-3 text-slate-500">{g.received_date ? new Date(g.received_date).toLocaleDateString() : '—'}</td>
+                    <td className="p-3 text-slate-500 max-w-xs truncate">{g.remarks || '—'}</td>
                     <td className="p-3 text-right font-mono font-bold">₹{parseFloat(g.total_value || 0).toFixed(2)}</td>
                   </tr>
                 ))}
@@ -2205,6 +2262,7 @@ const VoucherEntry = () => {
                 <tr>
                   <th className="p-3">Invoice #</th>
                   <th className="p-3">Customer</th>
+                  <th className="p-3">Narration</th>
                   <th className="p-3 text-right">Taxable</th>
                   <th className="p-3 text-right">Net Total</th>
                   <th className="p-3 text-right">Due</th>
@@ -2213,11 +2271,12 @@ const VoucherEntry = () => {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {recentSales.length === 0 ? (
-                  <tr><td colSpan={6} className="p-8 text-center text-slate-400">No sales invoices recorded yet.</td></tr>
+                  <tr><td colSpan={7} className="p-8 text-center text-slate-400">No sales invoices recorded yet.</td></tr>
                 ) : recentSales.slice(0, 20).map(s => (
                   <tr key={s.sales_invoice_id} className="hover:bg-slate-50/50">
                     <td className="p-3 font-mono font-bold text-indigo-700">{s.invoice_number}</td>
                     <td className="p-3 font-medium text-slate-800">{s.customer_name}</td>
+                    <td className="p-3 text-slate-500 max-w-xs truncate">{s.narration || '—'}</td>
                     <td className="p-3 text-right font-mono">₹{parseFloat(s.total_taxable_amount || 0).toFixed(2)}</td>
                     <td className="p-3 text-right font-mono font-bold">₹{parseFloat(s.net_total_amount || 0).toFixed(2)}</td>
                     <td className="p-3 text-right font-mono text-amber-600">₹{parseFloat(s.outstanding_amount || 0).toFixed(2)}</td>
@@ -2235,6 +2294,7 @@ const VoucherEntry = () => {
                   <th className="p-3">Entry #</th>
                   <th className="p-3">Supplier</th>
                   <th className="p-3">Bill #</th>
+                  <th className="p-3">Narration</th>
                   <th className="p-3 text-right">Net Total</th>
                   <th className="p-3 text-right">Due</th>
                   <th className="p-3">Status</th>
@@ -2242,12 +2302,13 @@ const VoucherEntry = () => {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {recentPurchases.length === 0 ? (
-                  <tr><td colSpan={6} className="p-8 text-center text-slate-400">No purchase bills recorded yet.</td></tr>
+                  <tr><td colSpan={7} className="p-8 text-center text-slate-400">No purchase bills recorded yet.</td></tr>
                 ) : recentPurchases.slice(0, 20).map(p => (
                   <tr key={p.purchase_invoice_id} className="hover:bg-slate-50/50">
                     <td className="p-3 font-mono font-bold text-blue-700">{p.internal_entry_number}</td>
                     <td className="p-3 font-medium text-slate-800">{p.vendor_trade_name}</td>
                     <td className="p-3 font-mono text-slate-500">{p.supplier_invoice_number}</td>
+                    <td className="p-3 text-slate-500 max-w-xs truncate">{p.narration || '—'}</td>
                     <td className="p-3 text-right font-mono font-bold">₹{parseFloat(p.net_total_amount || 0).toFixed(2)}</td>
                     <td className="p-3 text-right font-mono text-rose-600">₹{parseFloat(p.outstanding_amount || 0).toFixed(2)}</td>
                     <td className="p-3"><span className="px-2 py-0.5 rounded bg-slate-100 font-semibold">{p.payment_status}</span></td>
@@ -2264,18 +2325,20 @@ const VoucherEntry = () => {
                   <th className="p-3">Type</th>
                   <th className="p-3">Material / Item</th>
                   <th className="p-3">Batch / Ref</th>
+                  <th className="p-3">Narration / Notes</th>
                   <th className="p-3 text-right">Qty</th>
                   <th className="p-3 text-right">Total Cost (₹)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {recentStockMovements.length === 0 ? (
-                  <tr><td colSpan={5} className="p-8 text-center text-slate-400">No stock movements recorded yet.</td></tr>
+                  <tr><td colSpan={6} className="p-8 text-center text-slate-400">No stock movements recorded yet.</td></tr>
                 ) : recentStockMovements.slice(0, 20).map(m => (
                   <tr key={m.movement_id} className="hover:bg-slate-50/50">
                     <td className="p-3"><span className="px-2 py-0.5 rounded bg-purple-50 text-purple-700 font-semibold">{m.movement_type}</span></td>
                     <td className="p-3 font-medium text-slate-800">{m.material_name || m.asset_name || m.item_type}</td>
                     <td className="p-3 font-mono text-slate-500">{m.batch_no || m.reference_no || '—'}</td>
+                    <td className="p-3 text-slate-500 max-w-xs truncate">{m.notes || '—'}</td>
                     <td className="p-3 text-right font-mono">{parseFloat(m.quantity || 0)}</td>
                     <td className="p-3 text-right font-mono font-bold">₹{parseFloat(m.total_cost || 0).toFixed(2)}</td>
                   </tr>

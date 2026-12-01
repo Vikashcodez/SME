@@ -113,8 +113,11 @@ export const createPurchaseInvoice = async (req, res) => {
             other_charges = 0,
             purchase_order_id = null,
             grn_id = null,
-            purchase_ledger_id: requestPurchaseLedgerId = null
+            purchase_ledger_id: requestPurchaseLedgerId = null,
+            narration: requestNarration = null,
+            remarks = null
         } = req.body;
+        let grnNarration = null;
 
         const companyId = (req.body.company_id || req.user?.company_id) ? String(req.body.company_id || req.user?.company_id).trim() : null;
         const cleanBranchId = (req.body.branch_id || req.user?.branch_id) && String(req.body.branch_id || req.user?.branch_id).trim() !== '' ? String(req.body.branch_id || req.user?.branch_id).trim() : null;
@@ -139,6 +142,7 @@ export const createPurchaseInvoice = async (req, res) => {
                 return res.status(404).json({ success: false, message: 'GRN not found.' });
             }
             const grn = grnRes.rows[0];
+            grnNarration = grn.remarks || null;
             const grnItems = await client.query(
                 `SELECT gi.*, rm.gst_rate, rm.hsn_code
                  FROM grn_items gi
@@ -359,6 +363,9 @@ export const createPurchaseInvoice = async (req, res) => {
         const internalEntryNo = await generateDocNumber(client, companyId, 'PINV');
         const calculatedDueDate = due_date || supplier_invoice_date;
 
+        const rawNarration = requestNarration ?? remarks ?? grnNarration;
+        const cleanNarration = rawNarration && String(rawNarration).trim() !== '' ? String(rawNarration).trim() : null;
+
         // 5. Insert Purchase Invoice Header
         const invRes = await client.query(`
             INSERT INTO purchase_invoices (
@@ -367,21 +374,21 @@ export const createPurchaseInvoice = async (req, res) => {
                 posting_date, due_date, place_of_supply_state_code, is_reverse_charge,
                 total_taxable_amount, total_cgst_amount, total_sgst_amount, total_igst_amount,
                 other_charges, round_off_amount, net_total_amount, paid_amount,
-                outstanding_amount, payment_status, status, created_by
+                outstanding_amount, payment_status, status, narration, created_by
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9,
                 CURRENT_DATE, $10, $11, FALSE,
                 $12, $13, $14, $15,
                 $16, $17, $18, 0.00,
-                $18, 'UNPAID', 'POSTED', $19
+                $18, 'UNPAID', 'POSTED', $19, $20
             ) RETURNING *
         `, [
             companyId, cleanBranchId, vendorProfile.vendor_profile_id, purchaseLedgerId, cleanPurchaseOrderId, cleanGrnId,
             internalEntryNo, supplier_invoice_number.trim(), supplier_invoice_date,
             calculatedDueDate, vendorStateCode,
             totalTaxable, totalCgst, totalSgst, totalIgst,
-            parseFloat(other_charges || 0), roundOff, roundedTotal, createdBy
+            parseFloat(other_charges || 0), roundOff, roundedTotal, cleanNarration, createdBy
         ]);
         const invoice = invRes.rows[0];
 
@@ -421,7 +428,7 @@ export const createPurchaseInvoice = async (req, res) => {
                 `, [
                     companyId, branchId, item.raw_material_id, item.billed_quantity,
                     item.unit_rate, item.taxable_amount, supplier_invoice_number, batchNo,
-                    `Inward from Vendor Bill ${supplier_invoice_number}`
+                    cleanNarration || `Inward from Vendor Bill ${supplier_invoice_number}`
                 ]);
             }
         }
@@ -433,6 +440,7 @@ export const createPurchaseInvoice = async (req, res) => {
         const countV = await client.query(`SELECT COUNT(*)::INT AS cnt FROM vouchers WHERE company_id = $1`, [companyId]);
         const vNum = `PUR-${new Date().getFullYear()}-${(countV.rows[0].cnt + 1).toString().padStart(4, '0')}`;
 
+        const voucherNarration = cleanNarration || `Purchase from ${vendorProfile.vendor_trade_name} (Inv: ${supplier_invoice_number})`;
         const voucherRes = await client.query(`
             INSERT INTO vouchers (
                 company_id, branch_id, voucher_type_id, voucher_number, voucher_date,
@@ -445,7 +453,7 @@ export const createPurchaseInvoice = async (req, res) => {
             ) RETURNING voucher_id, voucher_number
         `, [
             companyId, branchId, voucherTypeId, vNum, supplier_invoice_date,
-            `Purchase from ${vendorProfile.vendor_trade_name} (Inv: ${supplier_invoice_number})`,
+            voucherNarration,
             supplier_invoice_number, supplier_invoice_date, invoice.purchase_invoice_id, createdBy
         ]);
         const voucher = voucherRes.rows[0];
@@ -601,6 +609,7 @@ export const getPurchaseInvoices = async (req, res) => {
                 vp.gstin AS vendor_gstin,
                 vp.existing_vendor_id,
                 pm.party_id,
+                COALESCE(pi.narration, v.narration, g.remarks) AS narration,
                 v.voucher_number,
                 g.grn_number
             FROM purchase_invoices pi
@@ -652,6 +661,7 @@ export const getPurchaseInvoiceById = async (req, res) => {
                 vp.city,
                 vp.state_code,
                 vp.postal_code,
+                COALESCE(pi.narration, v.narration, g.remarks) AS narration,
                 v.voucher_number,
                 g.grn_number
             FROM purchase_invoices pi

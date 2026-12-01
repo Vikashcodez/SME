@@ -464,6 +464,7 @@ export const initAccountingSchema = async (dbPool) => {
                 CONSTRAINT uq_branch_sales_invoice_num UNIQUE (branch_id, invoice_number)
             );
             ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS quotation_id BIGINT REFERENCES quotations(quotation_id) ON DELETE SET NULL;
+            ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS narration TEXT;
             CREATE INDEX IF NOT EXISTS idx_sales_invoices_cust ON sales_invoices(customer_id);
             CREATE INDEX IF NOT EXISTS idx_sales_invoices_date ON sales_invoices(invoice_date);
 
@@ -625,6 +626,7 @@ export const initAccountingSchema = async (dbPool) => {
                 CONSTRAINT uq_branch_vendor_invoice_num UNIQUE (branch_id, vendor_id, supplier_invoice_number)
             );
             ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS grn_id BIGINT REFERENCES grns(id) ON DELETE SET NULL;
+            ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS narration TEXT;
             CREATE TABLE IF NOT EXISTS purchase_invoice_items (
                 purchase_invoice_item_id BIGSERIAL PRIMARY KEY,
                 purchase_invoice_id BIGINT NOT NULL REFERENCES purchase_invoices(purchase_invoice_id) ON DELETE CASCADE,

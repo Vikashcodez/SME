@@ -49,6 +49,7 @@ const PurchaseInvoiceManagement = () => {
     due_date: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
     place_of_supply_state_code: '27',
     other_charges: 0,
+    narration: '',
     items: [
       { raw_material_id: '', quantity: 1, unit_rate: 0, tax_rate: 18, hsn_code: '', unit_of_measure: 'PCS', batch_number: '' }
     ],
@@ -383,6 +384,15 @@ const PurchaseInvoiceManagement = () => {
         company_id: companyId
       });
       toast.success('Purchase Invoice created & posted into Double-Entry Ledger!');
+      setNewInvoice(prev => ({
+        ...prev,
+        vendor_id: '',
+        supplier_invoice_number: '',
+        other_charges: 0,
+        narration: '',
+        grn_id: '',
+        items: [{ raw_material_id: '', quantity: 1, unit_rate: 0, tax_rate: 18, hsn_code: '', unit_of_measure: 'PCS', batch_number: '' }]
+      }));
       setActiveTab('invoices');
       await Promise.all([fetchInvoices(), fetchMasterData()]);
     } catch (err) {
@@ -966,6 +976,19 @@ const PurchaseInvoiceManagement = () => {
             </div>
           </div>
 
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              Narration <span className="text-[10px] font-normal text-slate-400">(Tally-style Voucher Narration)</span>
+            </label>
+            <textarea
+              rows={2}
+              value={newInvoice.narration}
+              onChange={(e) => setNewInvoice({ ...newInvoice, narration: e.target.value })}
+              placeholder="Being goods / raw materials purchased from supplier..."
+              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:bg-white focus:border-indigo-400 focus:outline-none"
+            />
+          </div>
+
           <div className="flex justify-end gap-3 pt-4 border-t border-slate-100">
             <button
               type="button"
@@ -1287,6 +1310,12 @@ const PurchaseInvoiceManagement = () => {
                   <span className="text-slate-400">GRN Reference:</span>
                   <p className="font-semibold text-indigo-700">{selectedInvoice.grn_number || 'Manual Bill'}</p>
                 </div>
+                {selectedInvoice.narration && (
+                  <div className="col-span-2 md:col-span-4 pt-2 border-t border-slate-200/70">
+                    <span className="text-slate-400">Narration:</span>
+                    <p className="font-medium text-slate-800 mt-0.5">{selectedInvoice.narration}</p>
+                  </div>
+                )}
               </div>
 
               <div>

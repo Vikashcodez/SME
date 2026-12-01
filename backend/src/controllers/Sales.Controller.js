@@ -120,8 +120,10 @@ export const createSalesInvoice = async (req, res) => {
             quotation_id = null,
             quotation_edit_mode = false,
             terms_and_conditions,
-            invoice_type = 'TAX_INVOICE'
+            invoice_type = 'TAX_INVOICE',
+            narration = null
         } = req.body;
+        const cleanNarration = narration && String(narration).trim() !== '' ? String(narration).trim() : null;
 
         const companyId = sanitizeId(req.body.company_id || req.user?.company_id);
         const branchId = sanitizeId(req.body.branch_id || req.user?.branch_id);
@@ -369,7 +371,7 @@ export const createSalesInvoice = async (req, res) => {
                 total_taxable_amount, total_discount_amount,
                 total_cgst_amount, total_sgst_amount, total_igst_amount,
                 freight_charges, other_charges, round_off_amount, net_total_amount,
-                paid_amount, outstanding_amount, payment_status, status, created_by
+                paid_amount, outstanding_amount, payment_status, status, narration, created_by
             ) VALUES (
                 $1, $2, $3, $4,
                 $5, $6, $7, $8, $9,
@@ -377,7 +379,7 @@ export const createSalesInvoice = async (req, res) => {
                 $12, $13,
                 $14, $15, $16,
                 $17, $18, $19, $20,
-                $21, $22, $23, 'POSTED', $24
+                $21, $22, $23, 'POSTED', $24, $25
             ) RETURNING *
         `, [
             companyId, branchId, customer_id, salesLedgerId,
@@ -387,7 +389,7 @@ export const createSalesInvoice = async (req, res) => {
             totalCgst, totalSgst, totalIgst,
             freight, other, roundOff, roundedTotal,
             initialPaid, initialOutstanding, initialPaymentStatus,
-            createdBy
+            cleanNarration, createdBy
         ]);
         const invoice = invRes.rows[0];
 
@@ -432,6 +434,7 @@ export const createSalesInvoice = async (req, res) => {
         const countV = await client.query(`SELECT COUNT(*)::INT AS cnt FROM vouchers WHERE company_id = $1`, [companyId]);
         const vNum = `V-SAL-${new Date().getFullYear()}-${(countV.rows[0].cnt + 1).toString().padStart(4, '0')}`;
 
+        const voucherNarration = cleanNarration || `Sales Invoice ${invoiceNumber} issued to ${customer.trade_name}`;
         const voucherRes = await client.query(`
             INSERT INTO vouchers (
                 company_id, branch_id, voucher_type_id, voucher_number, voucher_date,
@@ -444,7 +447,7 @@ export const createSalesInvoice = async (req, res) => {
             ) RETURNING *
         `, [
             companyId, branchId, voucherTypeId, vNum, invoice_date,
-            invoiceNumber, `Sales Invoice ${invoiceNumber} issued to ${customer.trade_name}`,
+            invoiceNumber, voucherNarration,
             invoice.sales_invoice_id, isPaidImmediately, createdBy
         ]);
         const voucher = voucherRes.rows[0];
@@ -609,6 +612,7 @@ export const getSalesInvoices = async (req, res) => {
                 cp.trade_name AS customer_name,
                 cp.customer_code,
                 cp.phone AS customer_phone,
+                COALESCE(si.narration, v.narration) AS narration,
                 v.voucher_number
             FROM sales_invoices si
             JOIN customer_profiles cp ON si.customer_id = cp.customer_id
@@ -657,6 +661,7 @@ export const getSalesInvoiceById = async (req, res) => {
                 cp.billing_postal_code,
                 cp.phone,
                 cp.email,
+                COALESCE(si.narration, v.narration) AS narration,
                 v.voucher_number
             FROM sales_invoices si
             JOIN customer_profiles cp ON si.customer_id = cp.customer_id

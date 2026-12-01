@@ -74,6 +74,7 @@ const SalesInvoiceManagement = () => {
     due_date: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
     freight_charges: 0,
     other_charges: 0,
+    narration: '',
     items: [
       {
         item_type: 'PRODUCT',
@@ -986,6 +987,20 @@ const SalesInvoiceManagement = () => {
                 </div>
               </div>
 
+              {/* Tally Narration Box */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Narration <span className="text-[10px] font-normal text-slate-400">(Tally-style Voucher Narration)</span>
+                </label>
+                <textarea
+                  rows={2}
+                  value={form.narration}
+                  onChange={(e) => setForm({ ...form, narration: e.target.value })}
+                  placeholder="Being goods / services sold to customer..."
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:bg-white focus:border-indigo-400 focus:outline-none"
+                />
+              </div>
+
               <div className="flex justify-end gap-3 pt-4 border-t border-slate-100">
                 <button
                   type="button"
@@ -1110,6 +1125,12 @@ const SalesInvoiceManagement = () => {
                   </div>
                 </div>
               </div>
+              {viewInvoice.narration && (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs text-slate-700">
+                  <span className="font-bold text-slate-500 uppercase tracking-wider mr-2">Narration:</span>
+                  {viewInvoice.narration}
+                </div>
+              )}
             </div>
 
             <div className="p-4 border-t border-slate-200 bg-slate-50/50 flex justify-between items-center">

@@ -26,8 +26,10 @@ export const createGrn = async (req, res) => {
             invoice_date,
             received_date,
             remarks,
+            narration,
             items // Can be JSON array or JSON string
         } = req.body;
+        const effectiveRemarks = (remarks ?? narration ?? '').toString().trim() || null;
 
         const effectiveCompanyId = company_id || req.user?.company_id;
         const effectiveBranchId = branch_id || req.user?.branch_id || null;
@@ -96,7 +98,7 @@ export const createGrn = async (req, res) => {
             invoice_date || null,
             received_date || new Date().toISOString().split('T')[0],
             invoiceFile,
-            remarks || null,
+            effectiveRemarks,
             createdBy
         ]);
 
@@ -240,7 +242,8 @@ export const createGrn = async (req, res) => {
                     items: [],
                     place_of_supply_state_code: null,
                     freight_charges: 0,
-                    other_charges: 0
+                    other_charges: 0,
+                    narration: effectiveRemarks
                 },
                 user: req.user || { company_id: effectiveCompanyId, branch_id: effectiveBranchId, employee_id: createdBy }
             }, {

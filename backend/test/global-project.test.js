@@ -190,3 +190,36 @@ test('unified Tally Voucher Entry page supports GRN/Purchase, Sales, Receipt, Pa
     assert.match(appSource, /\/voucher-entry/);
     assert.match(appSource, /\/branch\/voucher-entry/);
 });
+
+test('all Tally voucher and bill forms include Narration support backed by schema & controllers', () => {
+    const voucherPage = read(path.join(frontendSourceRoot, 'pages', 'Commercial', 'VoucherEntry.jsx'));
+    const salesPage = read(path.join(frontendSourceRoot, 'pages', 'Commercial', 'SalesInvoiceManagement.jsx'));
+    const purchasePage = read(path.join(frontendSourceRoot, 'pages', 'Commercial', 'PurchaseInvoiceManagement.jsx'));
+    const salesCtrl = read(path.join(backendSourceRoot, 'controllers', 'Sales.Controller.js'));
+    const purchaseCtrl = read(path.join(backendSourceRoot, 'controllers', 'Purchase.Controller.js'));
+    const grnCtrl = read(path.join(backendSourceRoot, 'controllers', 'Grn.Controller.js'));
+    const schema = read(path.join(backendSourceRoot, 'config', 'accounting_schema.js'));
+
+    // Unified Tally Voucher Entry page exposes Narration across all modes
+    assert.match(voucherPage, /const NarrationField =/);
+    assert.match(voucherPage, /grnForm\.remarks/);
+    assert.match(voucherPage, /purchaseBillForm\.narration/);
+    assert.match(voucherPage, /salesForm\.narration/);
+    assert.match(voucherPage, /receiptForm\.narration/);
+    assert.match(voucherPage, /paymentForm\.narration/);
+    assert.match(voucherPage, /stockMovementForm\.notes/);
+    assert.match(voucherPage, /mfgJournalForm\.narration/);
+
+    // Standalone Sales & Purchase Invoice creation forms include Narration
+    assert.match(salesPage, /form\.narration/);
+    assert.match(salesPage, /viewInvoice\.narration/);
+    assert.match(purchasePage, /newInvoice\.narration/);
+    assert.match(purchasePage, /selectedInvoice\.narration/);
+
+    // Backend schema and controllers accept & persist narration
+    assert.match(schema, /ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS narration TEXT/);
+    assert.match(schema, /ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS narration TEXT/);
+    assert.match(salesCtrl, /COALESCE\(si\.narration, v\.narration\) AS narration/);
+    assert.match(purchaseCtrl, /COALESCE\(pi\.narration, v\.narration, g\.remarks\) AS narration/);
+    assert.match(grnCtrl, /narration:\s*effectiveRemarks/);
+});

@@ -153,8 +153,10 @@ export const recordStockMovement = async (req, res) => {
             batch_no,
             invoice_number,
             invoice_date,
-            notes
+            notes,
+            narration
         } = req.body;
+        const effectiveNotes = notes ?? narration ?? null;
 
         const effectiveCompanyId = company_id || req.user?.company_id;
         const effectiveBranchId = branch_id || req.user?.branch_id;
@@ -402,7 +404,7 @@ export const recordStockMovement = async (req, res) => {
             invoice_number || null,
             invoice_date || null,
             invoice_url,
-            notes || null,
+            effectiveNotes || null,
             performedBy
         ]);
 
