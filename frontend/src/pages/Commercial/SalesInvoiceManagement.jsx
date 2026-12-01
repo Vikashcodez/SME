@@ -6,7 +6,8 @@ import {
   products as productsApi,
   services as servicesApi,
   taxes as taxApi,
-  parties as partyApi
+  parties as partyApi,
+  accounting as accountingApi
 } from '../../services/api';
 import toast from 'react-hot-toast';
 import {
@@ -108,18 +109,22 @@ const SalesInvoiceManagement = () => {
   const fetchDropdowns = async () => {
     if (!companyId) return;
     try {
-      const [cRes, pRes, sRes, qRes, tRes] = await Promise.all([
+      const [cRes, pRes, sRes, qRes, tRes, bRes, cashRes] = await Promise.all([
         partyApi.getAll({ company_id: companyId, role: 'CUSTOMER' }),
         productsApi.getAll({ company_id: companyId }),
         servicesApi.getAll({ company_id: companyId, status: 'Active' }),
         salesApi.getQuotations({ company_id: companyId }),
-        taxApi.getAll({ company_id: companyId })
+        taxApi.getAll({ company_id: companyId }),
+        accountingApi.getBankAccounts({ company_id: companyId }).catch(() => ({ data: { data: [] } })),
+        accountingApi.getLedgers({ company_id: companyId, group_code: 'GRP-CASH,CASH_IN_HAND' }).catch(() => ({ data: { data: [] } }))
       ]);
       setCustomersList(cRes.data.data || []);
       setProductsList(pRes.data.data || pRes.data || []);
       setServicesList(sRes.data.data || []);
       setQuotations(qRes.data.data || []);
       setTaxesList((tRes.data.data || []).filter(tax => tax.is_active));
+      setBankAccounts(bRes.data?.data || []);
+      setCashLedgers(cashRes.data?.data || []);
     } catch (err) {
       console.error(err);
     }
@@ -1118,6 +1123,164 @@ const SalesInvoiceManagement = () => {
                 Close
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Collect Payment Modal */}
+      {collectModalOpen && collectingInvoice && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm">
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-lg overflow-hidden border border-slate-200">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-50/50">
+              <div className="flex items-center gap-2">
+                <DollarSign className="w-5 h-5 text-emerald-600" />
+                <h3 className="text-lg font-bold text-slate-900">Collect Payment · {collectingInvoice.invoice_number}</h3>
+              </div>
+              <button onClick={() => setCollectModalOpen(false)} className="p-1 text-slate-400 hover:text-slate-600 rounded-lg">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCollectSubmit} className="p-6 space-y-4">
+              <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs flex justify-between items-center">
+                <div>
+                  <span className="text-slate-500">Customer:</span>{' '}
+                  <span className="font-bold text-slate-800">{collectingInvoice.customer_name}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500">Due:</span>{' '}
+                  <span className="font-bold text-amber-600">₹{parseFloat(collectingInvoice.outstanding_amount || 0).toFixed(2)}</span>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Amount Collected (₹) *</label>
+                <input
+                  type="number"
+                  min="0.01"
+                  step="0.01"
+                  required
+                  value={collectForm.amount}
+                  onChange={(e) => setCollectForm({ ...collectForm, amount: e.target.value })}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base font-bold font-mono"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-xl border border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setCollectForm({ ...collectForm, payment_mode: 'BANK', instrument_type: 'NEFT' })}
+                  className={`py-2 px-3 text-xs font-semibold rounded-lg transition flex items-center justify-center gap-1.5 ${
+                    collectForm.payment_mode === 'BANK' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600'
+                  }`}
+                >
+                  <Building2 className="w-3.5 h-3.5" />
+                  Bank Account
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCollectForm({ ...collectForm, payment_mode: 'CASH', instrument_type: 'CASH' })}
+                  className={`py-2 px-3 text-xs font-semibold rounded-lg transition flex items-center justify-center gap-1.5 ${
+                    collectForm.payment_mode === 'CASH' ? 'bg-white text-emerald-700 shadow-sm' : 'text-slate-600'
+                  }`}
+                >
+                  <Wallet className="w-3.5 h-3.5" />
+                  Cash in Hand
+                </button>
+              </div>
+
+              {collectForm.payment_mode === 'BANK' ? (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Bank Account *</label>
+                  <select
+                    value={collectForm.bank_account_id}
+                    onChange={(e) => setCollectForm({ ...collectForm, bank_account_id: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                    required
+                  >
+                    {bankAccounts.map((acc) => (
+                      <option key={acc.bank_account_id} value={acc.bank_account_id}>
+                        {acc.bank_name} - {acc.account_number}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Cash Account *</label>
+                  <select
+                    value={collectForm.payment_ledger_id}
+                    onChange={(e) => setCollectForm({ ...collectForm, payment_ledger_id: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                    required
+                  >
+                    {cashLedgers.map((c) => (
+                      <option key={c.ledger_id} value={c.ledger_id}>
+                        {c.ledger_name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Settlement Date</label>
+                  <input
+                    type="date"
+                    required
+                    value={collectForm.settlement_date}
+                    onChange={(e) => setCollectForm({ ...collectForm, settlement_date: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Ref / UTR Number</label>
+                  <input
+                    type="text"
+                    value={collectForm.instrument_reference_number}
+                    onChange={(e) => setCollectForm({ ...collectForm, instrument_reference_number: e.target.value })}
+                    placeholder="Optional"
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              {(() => {
+                const total = Math.round(((parseFloat(collectForm.amount) || 0) + Number.EPSILON) * 100) / 100;
+                const netTotal = Math.round(((parseFloat(collectingInvoice.net_total_amount) || 0) + Number.EPSILON) * 100) / 100;
+                const ratio = netTotal > 0 ? Math.min(1, total / netTotal) : 1;
+                const cgst = Math.round((parseFloat(collectingInvoice.total_cgst_amount || 0) * ratio + Number.EPSILON) * 100) / 100;
+                const sgst = Math.round((parseFloat(collectingInvoice.total_sgst_amount || 0) * ratio + Number.EPSILON) * 100) / 100;
+                const igst = Math.round((parseFloat(collectingInvoice.total_igst_amount || 0) * ratio + Number.EPSILON) * 100) / 100;
+                const tax = Math.round((cgst + sgst + igst + Number.EPSILON) * 100) / 100;
+                const rev = Math.round((total - tax + Number.EPSILON) * 100) / 100;
+                return (
+                  <div className="bg-indigo-50/60 p-3 rounded-xl border border-indigo-100 text-xs space-y-1 font-mono">
+                    <div className="font-bold text-indigo-900">Ex-Tax Revenue &amp; GST Split:</div>
+                    <div className="text-emerald-700 font-semibold">Sales Revenue (Profit/Income): ₹{rev.toFixed(2)}</div>
+                    <div className="text-amber-700">Output GST (Tax Liability, Excl. from Profit): ₹{tax.toFixed(2)}</div>
+                  </div>
+                );
+              })()}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setCollectModalOpen(false)}
+                  className="px-4 py-2 border border-slate-200 text-slate-600 rounded-xl text-xs font-semibold hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingPayment}
+                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-semibold disabled:opacity-50"
+                >
+                  {submittingPayment ? 'Collecting...' : 'Collect & Post'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

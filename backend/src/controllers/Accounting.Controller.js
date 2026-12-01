@@ -1930,11 +1930,56 @@ export const getProfitAndLoss = async (req, res) => {
         const plCreditTotal = +(grossProfit + totalIndirectIncomes).toFixed(2);
         const netProfit = +(plCreditTotal - totalIndirectExpenses).toFixed(2);
 
+        // 4. Query Duties & Taxes summary for informational visibility (strictly excluded from Profit & Loss)
+        const taxFlowsRes = await pool.query(`
+            SELECT 
+                l.ledger_code,
+                l.ledger_name,
+                l.tax_type,
+                COALESCE(SUM(vl.debit_amount), 0)::NUMERIC(16,2) AS debit_sum,
+                COALESCE(SUM(vl.credit_amount), 0)::NUMERIC(16,2) AS credit_sum
+            FROM ledgers l
+            JOIN account_groups ag ON l.group_id = ag.group_id
+            JOIN voucher_lines vl ON l.ledger_id = vl.ledger_id
+            JOIN vouchers v ON vl.voucher_id = v.voucher_id AND v.is_posted = TRUE
+            WHERE l.company_id = $1
+              AND v.voucher_date >= $2
+              AND v.voucher_date <= $3
+              AND ag.group_code IN ('GRP-TAXES', 'DUTIES_AND_TAXES')
+            GROUP BY l.ledger_code, l.ledger_name, l.tax_type
+        `, [companyId, fromDate, toDate]);
+
+        let outputGstCollected = 0;
+        let inputGstPaid = 0;
+        const taxLedgers = [];
+        for (const t of taxFlowsRes.rows) {
+            const dr = parseFloat(t.debit_sum) || 0;
+            const cr = parseFloat(t.credit_sum) || 0;
+            const netCr = +(cr - dr).toFixed(2);
+            if (netCr > 0 || t.ledger_code?.includes('OUT')) {
+                outputGstCollected += Math.max(0, netCr);
+            } else if (netCr < 0 || t.ledger_code?.includes('-IN-')) {
+                inputGstPaid += Math.max(0, -netCr);
+            }
+            if (dr !== 0 || cr !== 0) {
+                taxLedgers.push({ ...t, net_amount: netCr.toFixed(2) });
+            }
+        }
+        outputGstCollected = +outputGstCollected.toFixed(2);
+        inputGstPaid = +inputGstPaid.toFixed(2);
+        const netGstPayable = +(outputGstCollected - inputGstPaid).toFixed(2);
+
         return res.json({
             success: true,
             data: {
                 from_date: fromDate,
                 to_date: toDate,
+                tax_summary: {
+                    output_gst_collected: outputGstCollected.toFixed(2),
+                    input_gst_credit: inputGstPaid.toFixed(2),
+                    net_gst_payable: netGstPayable.toFixed(2),
+                    ledgers: taxLedgers
+                },
                 trading_account: {
                     debit: {
                         opening_stock: openingStock.toFixed(2),

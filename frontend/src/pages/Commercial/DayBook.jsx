@@ -33,6 +33,15 @@ const INCOME_CATEGORIES = ['SALES', 'RECEIPT'];
 const EXPENSE_CATEGORIES = ['PURCHASE', 'PAYMENT', 'DEBIT_NOTE'];
 
 const getIncomeAmount = (voucher) => {
+  if (Array.isArray(voucher.lines) && voucher.lines.length > 0) {
+    const incomeLines = voucher.lines.filter((line) => line.nature === 'INCOME');
+    if (incomeLines.length > 0) {
+      return incomeLines.reduce(
+        (sum, line) => sum + ((parseFloat(line.credit_amount) || 0) - (parseFloat(line.debit_amount) || 0)),
+        0
+      );
+    }
+  }
   if (voucher.base_category === 'RECEIPT') {
     return parseFloat(voucher.total_debit) || 0;
   }

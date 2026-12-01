@@ -53,10 +53,12 @@ const ProfitAndLoss = () => {
 
   const trading = reportData?.trading_account;
   const pl = reportData?.profit_and_loss;
+  const taxSummary = reportData?.tax_summary;
 
   const grossProfitNum = parseFloat(trading?.gross_profit || 0);
   const netProfitNum = parseFloat(pl?.net_profit || 0);
   const salesTotalNum = parseFloat(trading?.credit?.sales?.total || 0);
+  const outputGstNum = parseFloat(taxSummary?.output_gst_collected || 0);
   const grossMargin = salesTotalNum > 0 ? ((grossProfitNum / salesTotalNum) * 100).toFixed(1) : '0.0';
   const netMargin = salesTotalNum > 0 ? ((netProfitNum / salesTotalNum) * 100).toFixed(1) : '0.0';
 
@@ -120,7 +122,9 @@ const ProfitAndLoss = () => {
           <p className="text-2xl font-bold text-slate-900 mt-1">
             ₹{salesTotalNum.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
           </p>
-          <span className="text-xs text-slate-400 mt-1 block">Direct Income</span>
+          <span className="text-xs text-slate-400 mt-1 block">
+            Direct Income (Ex-Tax){outputGstNum > 0 ? ` • Output GST Tax: ₹${outputGstNum.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` : ''}
+          </span>
         </div>
 
         <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm">

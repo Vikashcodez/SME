@@ -19,6 +19,77 @@ const getValidEmployeeId = async (client, employeeId) => {
     return res.rows.length > 0 ? res.rows[0].employee_id : null;
 };
 
+// Helper: Round currency to 2 decimal places safely
+const round2 = (value) => Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
+
+// Helper: Resolve standard tax / round-off ledger (prefer canonical seeded code, fallback to legacy code)
+export const resolveSalesAuxLedger = async (client, companyId, {
+    primaryCode,
+    fallbackCode = null,
+    name,
+    taxType = 'NONE',
+    groupCodes = ['GRP-TAXES', 'DUTIES_AND_TAXES'],
+    normalSide = 'CR'
+}) => {
+    const codes = fallbackCode ? [primaryCode, fallbackCode] : [primaryCode];
+    const existing = await client.query(
+        `SELECT ledger_id FROM ledgers
+         WHERE company_id = $1 AND ledger_code = ANY($2)
+         ORDER BY (ledger_code = $3) DESC, ledger_id ASC
+         LIMIT 1`,
+        [companyId, codes, primaryCode]
+    );
+    if (existing.rows.length > 0) return existing.rows[0].ledger_id;
+
+    const grp = await client.query(
+        `SELECT group_id FROM account_groups
+         WHERE (company_id = $1 OR company_id IS NULL) AND group_code = ANY($2)
+         ORDER BY (company_id = $1) DESC NULLS LAST
+         LIMIT 1`,
+        [companyId, groupCodes]
+    );
+    const gid = grp.rows[0]?.group_id;
+    const created = await client.query(
+        `INSERT INTO ledgers (company_id, group_id, ledger_name, ledger_code, opening_balance_type, current_balance_type, tax_type)
+         VALUES ($1, $2, $3, $4, $5, $5, $6)
+         RETURNING ledger_id`,
+        [companyId, gid, name, primaryCode, normalSide, taxType]
+    );
+    return created.rows[0].ledger_id;
+};
+
+// Pure helper: Split a collected payment amount into ex-tax Sales Revenue, Output GST taxes, and Round-Off
+export const splitReceiptAllocationByTax = (invoice, allocatedAmount) => {
+    const allocAmt = round2(allocatedAmount);
+    if (allocAmt <= 0 || !invoice) {
+        return { salesRevenue: 0, cgst: 0, sgst: 0, igst: 0, roundOff: 0, totalTax: 0 };
+    }
+
+    const netTotal = round2(invoice.net_total_amount);
+    const cgstTotal = round2(invoice.total_cgst_amount);
+    const sgstTotal = round2(invoice.total_sgst_amount);
+    const igstTotal = round2(invoice.total_igst_amount);
+    const roundOffTotal = round2(invoice.round_off_amount);
+
+    if (netTotal <= 0) {
+        return { salesRevenue: allocAmt, cgst: 0, sgst: 0, igst: 0, roundOff: 0, totalTax: 0 };
+    }
+
+    const prevPaid = Math.max(0, round2(invoice.paid_amount));
+    const newPaid = round2(prevPaid + allocAmt);
+    const prevRatio = Math.min(1, Math.max(0, prevPaid / netTotal));
+    const newRatio = newPaid >= netTotal - 0.01 ? 1 : Math.min(1, Math.max(0, newPaid / netTotal));
+
+    const cgst = round2(round2(cgstTotal * newRatio) - round2(cgstTotal * prevRatio));
+    const sgst = round2(round2(sgstTotal * newRatio) - round2(sgstTotal * prevRatio));
+    const igst = round2(round2(igstTotal * newRatio) - round2(igstTotal * prevRatio));
+    const roundOff = round2(round2(roundOffTotal * newRatio) - round2(roundOffTotal * prevRatio));
+    const totalTax = round2(cgst + sgst + igst);
+    const salesRevenue = round2(allocAmt - totalTax - roundOff);
+
+    return { salesRevenue, cgst, sgst, igst, roundOff, totalTax };
+};
+
 // Helper: Generate sequential invoice / quotation / order numbers
 const generateDocNumber = async (client, companyId, prefix) => {
     const year = new Date().getFullYear();
@@ -246,15 +317,20 @@ export const createSalesInvoice = async (req, res) => {
             });
         }
 
-        const freight = parseFloat(freight_charges) || 0;
-        const other = parseFloat(other_charges) || 0;
-        const subtotal = totalTaxable + totalCgst + totalSgst + totalIgst + freight + other;
+        totalTaxable = round2(totalTaxable);
+        totalDiscount = round2(totalDiscount);
+        totalCgst = round2(totalCgst);
+        totalSgst = round2(totalSgst);
+        totalIgst = round2(totalIgst);
+
+        const freight = round2(freight_charges);
+        const other = round2(other_charges);
+        const subtotal = round2(totalTaxable + totalCgst + totalSgst + totalIgst + freight + other);
         const roundedTotal = quotation && !quotation_edit_mode
             ? parseFloat(quotation.net_amount)
             : Math.round(subtotal);
-        const roundOff = quotation && !quotation_edit_mode
-            ? +(roundedTotal - subtotal).toFixed(2)
-            : +(roundedTotal - subtotal).toFixed(2);
+        const roundOff = +(roundedTotal - subtotal).toFixed(2);
+        const salesCreditAmount = round2(totalTaxable + freight + other);
 
         // Fetch / Ensure General Sales Ledger
         const salesLedRes = await client.query(
@@ -391,68 +467,81 @@ export const createSalesInvoice = async (req, res) => {
             ) VALUES ($1, $2, 'NEW_REF', $3, $4, 'DR', $5)
         `, [custVl.rows[0].line_id, customer.ledger_id, invoiceNumber, roundedTotal, calculatedDueDate]);
 
-        // Line 2: Sales Revenue Ledger
-        await client.query(`
-            INSERT INTO voucher_lines (
-                voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
-            ) VALUES ($1, $2, $3, 0.00, $4, 'Sales Revenue')
-        `, [voucher.voucher_id, lineNo++, salesLedgerId, totalTaxable]);
-
-        // If paid immediately at sale time, update ledger balances; otherwise do not add to accounts until customer pays
-        if (isPaidImmediately) {
-            await applyLedgerBalance(client, companyId, salesLedgerId, 0, totalTaxable);
+        // Line 2: Sales Revenue Ledger (strictly ex-tax: taxable value + non-tax freight/other charges)
+        if (salesCreditAmount > 0) {
+            await client.query(`
+                INSERT INTO voucher_lines (
+                    voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
+                ) VALUES ($1, $2, $3, 0.00, $4, 'Sales Revenue (Ex-Tax)')
+            `, [voucher.voucher_id, lineNo++, salesLedgerId, salesCreditAmount]);
         }
 
-        // Helper: Find or create tax ledgers
-        const getTaxLedger = async (code, name, taxType = 'NONE') => {
-            let resL = await client.query(`SELECT ledger_id FROM ledgers WHERE company_id = $1 AND ledger_code = $2`, [companyId, code]);
-            if (resL.rows.length === 0) {
-                const grp = await client.query(`SELECT group_id FROM account_groups WHERE (company_id = $1 OR company_id IS NULL) AND (group_code = 'GRP-TAXES' OR group_code = 'DUTIES_AND_TAXES') LIMIT 1`, [companyId]);
-                const gid = grp.rows[0]?.group_id;
-                resL = await client.query(`
-                    INSERT INTO ledgers (company_id, group_id, ledger_name, ledger_code, opening_balance_type, current_balance_type, tax_type)
-                    VALUES ($1, $2, $3, $4, 'CR', 'CR', $5) RETURNING ledger_id
-                `, [companyId, gid, name, code, taxType]);
-            }
-            return resL.rows[0].ledger_id;
-        };
+        const touchedLedgers = new Set([customer.ledger_id, salesLedgerId]);
 
         // Line 3: CGST Output (if intra-state)
         if (totalCgst > 0) {
-            const cgstLedgerId = await getTaxLedger('CGST_OUT', 'CGST Output Account', 'CGST');
+            const cgstLedgerId = await resolveSalesAuxLedger(client, companyId, {
+                primaryCode: 'LED-TAX-OUT-CGST',
+                fallbackCode: 'CGST_OUT',
+                name: 'Output CGST',
+                taxType: 'CGST',
+                groupCodes: ['GRP-TAXES', 'DUTIES_AND_TAXES'],
+                normalSide: 'CR'
+            });
             await client.query(`
                 INSERT INTO voucher_lines (
                     voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
                 ) VALUES ($1, $2, $3, 0.00, $4, 'CGST Output')
             `, [voucher.voucher_id, lineNo++, cgstLedgerId, totalCgst]);
-            await applyLedgerBalance(client, companyId, cgstLedgerId, 0, totalCgst);
+            touchedLedgers.add(cgstLedgerId);
         }
 
         // Line 4: SGST Output (if intra-state)
         if (totalSgst > 0) {
-            const sgstLedgerId = await getTaxLedger('SGST_OUT', 'SGST Output Account', 'SGST');
+            const sgstLedgerId = await resolveSalesAuxLedger(client, companyId, {
+                primaryCode: 'LED-TAX-OUT-SGST',
+                fallbackCode: 'SGST_OUT',
+                name: 'Output SGST',
+                taxType: 'SGST',
+                groupCodes: ['GRP-TAXES', 'DUTIES_AND_TAXES'],
+                normalSide: 'CR'
+            });
             await client.query(`
                 INSERT INTO voucher_lines (
                     voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
                 ) VALUES ($1, $2, $3, 0.00, $4, 'SGST Output')
             `, [voucher.voucher_id, lineNo++, sgstLedgerId, totalSgst]);
-            await applyLedgerBalance(client, companyId, sgstLedgerId, 0, totalSgst);
+            touchedLedgers.add(sgstLedgerId);
         }
 
         // Line 5: IGST Output (if inter-state)
         if (totalIgst > 0) {
-            const igstLedgerId = await getTaxLedger('IGST_OUT', 'IGST Output Account', 'IGST');
+            const igstLedgerId = await resolveSalesAuxLedger(client, companyId, {
+                primaryCode: 'LED-TAX-OUT-IGST',
+                fallbackCode: 'IGST_OUT',
+                name: 'Output IGST',
+                taxType: 'IGST',
+                groupCodes: ['GRP-TAXES', 'DUTIES_AND_TAXES'],
+                normalSide: 'CR'
+            });
             await client.query(`
                 INSERT INTO voucher_lines (
                     voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
                 ) VALUES ($1, $2, $3, 0.00, $4, 'IGST Output')
             `, [voucher.voucher_id, lineNo++, igstLedgerId, totalIgst]);
-            await applyLedgerBalance(client, companyId, igstLedgerId, 0, totalIgst);
+            touchedLedgers.add(igstLedgerId);
         }
 
         // Line 6: Round Off (if any)
         if (roundOff !== 0) {
-            const roLedgerId = await getTaxLedger('ROUND_OFF', 'Round Off Account', 'NONE');
+            const roLedgerId = await resolveSalesAuxLedger(client, companyId, {
+                primaryCode: 'LED-ROUND-OFF',
+                fallbackCode: 'ROUND_OFF',
+                name: 'Round Off Account',
+                taxType: 'NONE',
+                groupCodes: ['GRP-INDIR-EXP', 'INDIRECT_EXPENSES', 'GRP-TAXES'],
+                normalSide: 'DR'
+            });
             const roDebit = roundOff < 0 ? Math.abs(roundOff) : 0;
             const roCredit = roundOff > 0 ? roundOff : 0;
             await client.query(`
@@ -460,7 +549,7 @@ export const createSalesInvoice = async (req, res) => {
                     voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
                 ) VALUES ($1, $2, $3, $4, $5, 'Round Off')
             `, [voucher.voucher_id, lineNo++, roLedgerId, roDebit, roCredit]);
-            await applyLedgerBalance(client, companyId, roLedgerId, roDebit, roCredit);
+            touchedLedgers.add(roLedgerId);
         }
 
         // Update Invoice with Accounting Voucher Reference
@@ -470,7 +559,12 @@ export const createSalesInvoice = async (req, res) => {
             WHERE sales_invoice_id = $2
         `, [voucher.voucher_id, invoice.sales_invoice_id]);
 
-        await recalculateLedgerBalance(client, salesLedgerId, companyId);
+        // Only update live ledger balances if posted at invoice time; otherwise balances are posted upon collection
+        if (isPaidImmediately) {
+            for (const lid of touchedLedgers) {
+                await recalculateLedgerBalance(client, lid, companyId);
+            }
+        }
 
         if (cleanQuotationId) {
             await client.query(
@@ -662,20 +756,27 @@ export const recordReceiptSettlement = async (req, res) => {
         const normalizedAllocations = rawAllocs
             .map((allocation) => ({
                 invoice_id: Number(allocation.invoice_id || allocation.sales_invoice_id),
-                allocated_amount: Number(allocation.allocated_amount || allocation.amount)
+                allocated_amount: round2(allocation.allocated_amount || allocation.amount)
             }))
             .filter((allocation) => Number.isInteger(allocation.invoice_id) && allocation.allocated_amount > 0);
 
-        let settledInvoice = null;
-        if (normalizedAllocations.length === 1) {
-            const allocation = normalizedAllocations[0];
+        const invoiceAllocationDetails = [];
+        let totalAllocatedRequested = 0;
+
+        for (const allocation of normalizedAllocations) {
             const invoiceRes = await client.query(`
-                SELECT sales_invoice_id, invoice_number, outstanding_amount, paid_amount, net_total_amount, payment_status, sales_ledger_id
-                FROM sales_invoices
-                WHERE sales_invoice_id = $1
-                  AND customer_id = $2
-                  AND company_id = $3
-                FOR UPDATE
+                SELECT si.sales_invoice_id, si.invoice_number, si.outstanding_amount, si.paid_amount,
+                       si.net_total_amount, si.total_taxable_amount, si.total_cgst_amount,
+                       si.total_sgst_amount, si.total_igst_amount, si.freight_charges,
+                       si.other_charges, si.round_off_amount, si.payment_status,
+                       si.sales_ledger_id, si.accounting_voucher_id,
+                       COALESCE(v.is_posted, FALSE) AS invoice_voucher_posted
+                FROM sales_invoices si
+                LEFT JOIN vouchers v ON v.voucher_id = si.accounting_voucher_id
+                WHERE si.sales_invoice_id = $1
+                  AND si.customer_id = $2
+                  AND si.company_id = $3
+                FOR UPDATE OF si
             `, [allocation.invoice_id, cleanCustomerId, companyId]);
 
             if (invoiceRes.rows.length === 0) {
@@ -686,9 +787,9 @@ export const recordReceiptSettlement = async (req, res) => {
                 });
             }
 
-            settledInvoice = invoiceRes.rows[0];
-            const outstandingAmount = Number(settledInvoice.outstanding_amount) || 0;
-            if (settledInvoice.payment_status === 'PAID' || outstandingAmount <= 0) {
+            const inv = invoiceRes.rows[0];
+            const outstandingAmount = Number(inv.outstanding_amount) || 0;
+            if (inv.payment_status === 'PAID' || outstandingAmount <= 0) {
                 await client.query('ROLLBACK');
                 return res.status(400).json({
                     success: false,
@@ -704,14 +805,30 @@ export const recordReceiptSettlement = async (req, res) => {
                 });
             }
 
-            if (Math.abs(allocation.allocated_amount - receiptAmount) > 0.01) {
-                await client.query('ROLLBACK');
-                return res.status(400).json({
-                    success: false,
-                    message: 'The invoice allocation must equal the receipt amount.'
-                });
-            }
+            totalAllocatedRequested = round2(totalAllocatedRequested + allocation.allocated_amount);
+            invoiceAllocationDetails.push({
+                invoice: inv,
+                allocated_amount: allocation.allocated_amount
+            });
         }
+
+        if (normalizedAllocations.length === 1 && Math.abs(totalAllocatedRequested - receiptAmount) > 0.01) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+                success: false,
+                message: 'The invoice allocation must equal the receipt amount.'
+            });
+        }
+
+        if (totalAllocatedRequested > receiptAmount + 0.01) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+                success: false,
+                message: 'Total invoice allocations cannot exceed the receipt amount.'
+            });
+        }
+
+        const settledInvoice = invoiceAllocationDetails[0]?.invoice || null;
 
         // Resolve Bank or Cash Payment Ledger
         let targetPaymentLedgerId = null;
@@ -890,7 +1007,87 @@ export const recordReceiptSettlement = async (req, res) => {
         ]);
         const voucher = voucherRes.rows[0];
 
-        // 2. Line 1: DEBIT Bank / Cash Ledger (Adds money to Bank or Cash in Hand)
+        // 2. Compute Credit Split (Sales Income Ex-Tax vs Output GST Liabilities vs Customer Settlement)
+        let lineNo = 1;
+        const touchedLedgers = new Set([targetPaymentLedgerId]);
+        const salesRevenueByLedger = new Map(); // salesLedgerId -> ex-tax amount
+        let customerSettlementCredit = 0;
+        let receiptCgstTotal = 0;
+        let receiptSgstTotal = 0;
+        let receiptIgstTotal = 0;
+        let receiptRoundOffTotal = 0;
+        let allocatedTotal = 0;
+
+        for (const item of invoiceAllocationDetails) {
+            const inv = item.invoice;
+            const allocAmt = item.allocated_amount;
+            allocatedTotal = round2(allocatedTotal + allocAmt);
+
+            if (inv.invoice_voucher_posted) {
+                // Sales Invoice voucher was already posted at billing time -> settle Customer Receivable
+                customerSettlementCredit = round2(customerSettlementCredit + allocAmt);
+            } else {
+                // Revenue & tax are recognized on collection -> separate ex-tax sales from GST output liabilities
+                const split = splitReceiptAllocationByTax(inv, allocAmt);
+                const invSalesLedgerId = inv.sales_ledger_id || targetSalesLedgerId;
+                salesRevenueByLedger.set(
+                    invSalesLedgerId,
+                    round2((salesRevenueByLedger.get(invSalesLedgerId) || 0) + split.salesRevenue)
+                );
+                receiptCgstTotal = round2(receiptCgstTotal + split.cgst);
+                receiptSgstTotal = round2(receiptSgstTotal + split.sgst);
+                receiptIgstTotal = round2(receiptIgstTotal + split.igst);
+                receiptRoundOffTotal = round2(receiptRoundOffTotal + split.roundOff);
+            }
+        }
+
+        const unallocatedAmount = Math.max(0, round2(receiptAmount - allocatedTotal));
+        if (unallocatedAmount > 0.005) {
+            const explicitTaxRate = parseFloat(req.body.tax_rate || 0);
+            const explicitCgst = round2(req.body.cgst_amount || 0);
+            const explicitSgst = round2(req.body.sgst_amount || 0);
+            const explicitIgst = round2(req.body.igst_amount || 0);
+            const explicitTaxTotal = round2(req.body.tax_amount || (explicitCgst + explicitSgst + explicitIgst));
+
+            if (explicitCgst > 0 || explicitSgst > 0 || explicitIgst > 0) {
+                const taxablePart = round2(unallocatedAmount - explicitCgst - explicitSgst - explicitIgst);
+                salesRevenueByLedger.set(
+                    targetSalesLedgerId,
+                    round2((salesRevenueByLedger.get(targetSalesLedgerId) || 0) + taxablePart)
+                );
+                receiptCgstTotal = round2(receiptCgstTotal + explicitCgst);
+                receiptSgstTotal = round2(receiptSgstTotal + explicitSgst);
+                receiptIgstTotal = round2(receiptIgstTotal + explicitIgst);
+            } else if (explicitTaxTotal > 0 && explicitTaxTotal < unallocatedAmount) {
+                const halfTax = round2(explicitTaxTotal / 2);
+                const otherHalfTax = round2(explicitTaxTotal - halfTax);
+                const taxablePart = round2(unallocatedAmount - explicitTaxTotal);
+                salesRevenueByLedger.set(
+                    targetSalesLedgerId,
+                    round2((salesRevenueByLedger.get(targetSalesLedgerId) || 0) + taxablePart)
+                );
+                receiptCgstTotal = round2(receiptCgstTotal + halfTax);
+                receiptSgstTotal = round2(receiptSgstTotal + otherHalfTax);
+            } else if (explicitTaxRate > 0) {
+                const taxablePart = round2(unallocatedAmount / (1 + explicitTaxRate / 100));
+                const taxPart = round2(unallocatedAmount - taxablePart);
+                const halfTax = round2(taxPart / 2);
+                const otherHalfTax = round2(taxPart - halfTax);
+                salesRevenueByLedger.set(
+                    targetSalesLedgerId,
+                    round2((salesRevenueByLedger.get(targetSalesLedgerId) || 0) + taxablePart)
+                );
+                receiptCgstTotal = round2(receiptCgstTotal + halfTax);
+                receiptSgstTotal = round2(receiptSgstTotal + otherHalfTax);
+            } else {
+                salesRevenueByLedger.set(
+                    targetSalesLedgerId,
+                    round2((salesRevenueByLedger.get(targetSalesLedgerId) || 0) + unallocatedAmount)
+                );
+            }
+        }
+
+        // Line 1: DEBIT Bank / Cash Ledger (Total amount collected)
         const line1Narration = payment_mode === 'BANK' && selectedBankDetails
             ? `Deposited to ${selectedBankDetails.bank_name} (${selectedBankDetails.account_number}) ref: ${instrument_reference_number || vNum}`
             : `Received via ${payment_mode} ref: ${instrument_reference_number || vNum}`;
@@ -898,60 +1095,146 @@ export const recordReceiptSettlement = async (req, res) => {
         await client.query(`
             INSERT INTO voucher_lines (
                 voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
-            ) VALUES ($1, 1, $2, $3, 0.00, $4)
-        `, [voucher.voucher_id, targetPaymentLedgerId, receiptAmount, line1Narration]);
+            ) VALUES ($1, $2, $3, $4, 0.00, $5)
+        `, [voucher.voucher_id, lineNo++, targetPaymentLedgerId, receiptAmount, line1Narration]);
 
-        await applyLedgerBalance(client, companyId, targetPaymentLedgerId, receiptAmount, 0);
+        // Track primary credit line ID for bill allocation linkage
+        let primaryCreditLineId = null;
 
-        // 3. Line 2: CREDIT General Sales / Income Ledger (Recognizes revenue into accounts)
-        const line2Narration = settledInvoice
-            ? `Sales income from ${customer.trade_name} (Inv: ${settledInvoice.invoice_number})`
-            : `Sales income from ${customer.trade_name}`;
-
-        const creditLineRes = await client.query(`
-            INSERT INTO voucher_lines (
-                voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
-            ) VALUES ($1, 2, $2, 0.00, $3, $4) RETURNING line_id
-        `, [voucher.voucher_id, targetSalesLedgerId, receiptAmount, line2Narration]);
-        const creditVoucherLineId = creditLineRes.rows[0].line_id;
-
-        await applyLedgerBalance(client, companyId, targetSalesLedgerId, 0, receiptAmount);
-
-        // 4. Update Invoices & Bill Allocations
-        let allocatedTotal = 0;
-        for (const alloc of normalizedAllocations) {
-            const allocAmt = parseFloat(alloc.allocated_amount);
-            if (alloc.invoice_id && allocAmt > 0) {
-                const invCheck = await client.query(
-                    `SELECT * FROM sales_invoices WHERE sales_invoice_id = $1 FOR UPDATE`,
-                    [alloc.invoice_id]
-                );
-                if (invCheck.rows.length > 0) {
-                    const inv = invCheck.rows[0];
-                    const newPaid = +(parseFloat(inv.paid_amount || 0) + allocAmt).toFixed(2);
-                    const newOutstanding = Math.max(0, +(parseFloat(inv.net_total_amount) - newPaid).toFixed(2));
-                    const newStatus = newOutstanding <= 0.01 ? 'PAID' : 'PARTIALLY_PAID';
-
-                    await client.query(`
-                        UPDATE sales_invoices 
-                        SET paid_amount = $1, outstanding_amount = $2, payment_status = $3, updated_at = CURRENT_TIMESTAMP
-                        WHERE sales_invoice_id = $4
-                    `, [newPaid, newOutstanding, newStatus, alloc.invoice_id]);
-
-                    // Add Bill Allocation record
-                    await client.query(`
-                        INSERT INTO bill_allocations (
-                            voucher_line_id, ledger_id, reference_type, bill_reference_no,
-                            amount, dr_cr
-                        ) VALUES ($1, $2, 'AGST_REF', $3, $4, 'CR')
-                    `, [creditVoucherLineId, customerLedgerId, inv.invoice_number, allocAmt]);
-
-                    allocatedTotal += allocAmt;
-                }
-            }
+        // Ex-Tax Sales Revenue Credit Line(s)
+        for (const [sLedgerId, amountVal] of salesRevenueByLedger.entries()) {
+            const amt = round2(amountVal);
+            if (Math.abs(amt) < 0.005) continue;
+            const salesNarration = settledInvoice
+                ? `Sales income (Ex-Tax) from ${customer.trade_name} (Inv: ${settledInvoice.invoice_number})`
+                : `Sales income (Ex-Tax) from ${customer.trade_name}`;
+            const lineRes = await client.query(`
+                INSERT INTO voucher_lines (
+                    voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
+                ) VALUES ($1, $2, $3, $4, $5, $6) RETURNING line_id
+            `, [
+                voucher.voucher_id,
+                lineNo++,
+                sLedgerId,
+                amt < 0 ? Math.abs(amt) : 0.00,
+                amt > 0 ? amt : 0.00,
+                salesNarration
+            ]);
+            if (!primaryCreditLineId) primaryCreditLineId = lineRes.rows[0].line_id;
+            touchedLedgers.add(sLedgerId);
         }
 
-        const unallocatedAmount = Math.max(0, +(receiptAmount - allocatedTotal).toFixed(2));
+        // Customer Settlement Credit Line (if invoice was already posted on issuance)
+        if (customerSettlementCredit > 0.005) {
+            const custLineRes = await client.query(`
+                INSERT INTO voucher_lines (
+                    voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
+                ) VALUES ($1, $2, $3, 0.00, $4, $5) RETURNING line_id
+            `, [voucher.voucher_id, lineNo++, customerLedgerId, customerSettlementCredit, `Receipt from ${customer.trade_name}`]);
+            if (!primaryCreditLineId) primaryCreditLineId = custLineRes.rows[0].line_id;
+            touchedLedgers.add(customerLedgerId);
+        }
+
+        // Output CGST Liability Line (Excluded from Profit)
+        if (receiptCgstTotal > 0.005) {
+            const cgstLedgerId = await resolveSalesAuxLedger(client, companyId, {
+                primaryCode: 'LED-TAX-OUT-CGST',
+                fallbackCode: 'CGST_OUT',
+                name: 'Output CGST',
+                taxType: 'CGST',
+                groupCodes: ['GRP-TAXES', 'DUTIES_AND_TAXES'],
+                normalSide: 'CR'
+            });
+            const taxLineRes = await client.query(`
+                INSERT INTO voucher_lines (
+                    voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
+                ) VALUES ($1, $2, $3, 0.00, $4, $5) RETURNING line_id
+            `, [voucher.voucher_id, lineNo++, cgstLedgerId, receiptCgstTotal, `Output CGST collected${settledInvoice ? ` (Inv: ${settledInvoice.invoice_number})` : ''}`]);
+            if (!primaryCreditLineId) primaryCreditLineId = taxLineRes.rows[0].line_id;
+            touchedLedgers.add(cgstLedgerId);
+        }
+
+        // Output SGST Liability Line (Excluded from Profit)
+        if (receiptSgstTotal > 0.005) {
+            const sgstLedgerId = await resolveSalesAuxLedger(client, companyId, {
+                primaryCode: 'LED-TAX-OUT-SGST',
+                fallbackCode: 'SGST_OUT',
+                name: 'Output SGST',
+                taxType: 'SGST',
+                groupCodes: ['GRP-TAXES', 'DUTIES_AND_TAXES'],
+                normalSide: 'CR'
+            });
+            const taxLineRes = await client.query(`
+                INSERT INTO voucher_lines (
+                    voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
+                ) VALUES ($1, $2, $3, 0.00, $4, $5) RETURNING line_id
+            `, [voucher.voucher_id, lineNo++, sgstLedgerId, receiptSgstTotal, `Output SGST collected${settledInvoice ? ` (Inv: ${settledInvoice.invoice_number})` : ''}`]);
+            if (!primaryCreditLineId) primaryCreditLineId = taxLineRes.rows[0].line_id;
+            touchedLedgers.add(sgstLedgerId);
+        }
+
+        // Output IGST Liability Line (Excluded from Profit)
+        if (receiptIgstTotal > 0.005) {
+            const igstLedgerId = await resolveSalesAuxLedger(client, companyId, {
+                primaryCode: 'LED-TAX-OUT-IGST',
+                fallbackCode: 'IGST_OUT',
+                name: 'Output IGST',
+                taxType: 'IGST',
+                groupCodes: ['GRP-TAXES', 'DUTIES_AND_TAXES'],
+                normalSide: 'CR'
+            });
+            const taxLineRes = await client.query(`
+                INSERT INTO voucher_lines (
+                    voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
+                ) VALUES ($1, $2, $3, 0.00, $4, $5) RETURNING line_id
+            `, [voucher.voucher_id, lineNo++, igstLedgerId, receiptIgstTotal, `Output IGST collected${settledInvoice ? ` (Inv: ${settledInvoice.invoice_number})` : ''}`]);
+            if (!primaryCreditLineId) primaryCreditLineId = taxLineRes.rows[0].line_id;
+            touchedLedgers.add(igstLedgerId);
+        }
+
+        // Round Off Line (if any)
+        if (Math.abs(receiptRoundOffTotal) >= 0.005) {
+            const roLedgerId = await resolveSalesAuxLedger(client, companyId, {
+                primaryCode: 'LED-ROUND-OFF',
+                fallbackCode: 'ROUND_OFF',
+                name: 'Round Off Account',
+                taxType: 'NONE',
+                groupCodes: ['GRP-INDIR-EXP', 'INDIRECT_EXPENSES', 'GRP-TAXES'],
+                normalSide: 'DR'
+            });
+            const roDr = receiptRoundOffTotal < 0 ? Math.abs(receiptRoundOffTotal) : 0.00;
+            const roCr = receiptRoundOffTotal > 0 ? receiptRoundOffTotal : 0.00;
+            await client.query(`
+                INSERT INTO voucher_lines (
+                    voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
+                ) VALUES ($1, $2, $3, $4, $5, 'Round Off')
+            `, [voucher.voucher_id, lineNo++, roLedgerId, roDr, roCr]);
+            touchedLedgers.add(roLedgerId);
+        }
+
+        // 4. Update Invoices & Bill Allocations
+        for (const item of invoiceAllocationDetails) {
+            const inv = item.invoice;
+            const allocAmt = item.allocated_amount;
+            const newPaid = +(parseFloat(inv.paid_amount || 0) + allocAmt).toFixed(2);
+            const newOutstanding = Math.max(0, +(parseFloat(inv.net_total_amount) - newPaid).toFixed(2));
+            const newStatus = newOutstanding <= 0.01 ? 'PAID' : 'PARTIALLY_PAID';
+
+            await client.query(`
+                UPDATE sales_invoices 
+                SET paid_amount = $1, outstanding_amount = $2, payment_status = $3, updated_at = CURRENT_TIMESTAMP
+                WHERE sales_invoice_id = $4
+            `, [newPaid, newOutstanding, newStatus, inv.sales_invoice_id]);
+
+            if (primaryCreditLineId && customerLedgerId) {
+                await client.query(`
+                    INSERT INTO bill_allocations (
+                        voucher_line_id, ledger_id, reference_type, bill_reference_no,
+                        amount, dr_cr
+                    ) VALUES ($1, $2, 'AGST_REF', $3, $4, 'CR')
+                `, [primaryCreditLineId, customerLedgerId, inv.invoice_number, allocAmt]);
+            }
+        }
 
         // 5. Insert Settlement Voucher Record
         const settlementRes = await client.query(`
@@ -973,22 +1256,34 @@ export const recordReceiptSettlement = async (req, res) => {
             voucher.voucher_id, createdBy
         ]);
 
-        // Recalculate balances from audit lines to guarantee consistency
-        await recalculateLedgerBalance(client, targetPaymentLedgerId, companyId);
-        await recalculateLedgerBalance(client, targetSalesLedgerId, companyId);
-        if (customerLedgerId) {
-            await recalculateLedgerBalance(client, customerLedgerId, companyId);
+        // Recalculate balances from posted audit lines for all touched ledgers
+        if (customerLedgerId) touchedLedgers.add(customerLedgerId);
+        touchedLedgers.add(targetSalesLedgerId);
+        for (const lid of touchedLedgers) {
+            await recalculateLedgerBalance(client, lid, companyId);
         }
 
         await client.query('COMMIT');
 
+        const totalSalesRecognized = Array.from(salesRevenueByLedger.values()).reduce((s, v) => round2(s + v), 0);
+        const totalTaxRecognized = round2(receiptCgstTotal + receiptSgstTotal + receiptIgstTotal);
+
         return res.status(201).json({
             success: true,
-            message: 'Receipt recorded, deposited into account, and posted to accounts successfully',
+            message: 'Receipt recorded, deposited into account, and posted to accounts (ex-tax profit, separate GST liability)',
             data: {
                 settlement: settlementRes.rows[0],
                 voucher_id: voucher.voucher_id,
-                voucher_number: voucher.voucher_number
+                voucher_number: voucher.voucher_number,
+                breakdown: {
+                    total_collected: receiptAmount,
+                    sales_revenue: totalSalesRecognized,
+                    cgst: receiptCgstTotal,
+                    sgst: receiptSgstTotal,
+                    igst: receiptIgstTotal,
+                    total_tax: totalTaxRecognized,
+                    round_off: receiptRoundOffTotal
+                }
             }
         });
     } catch (error) {

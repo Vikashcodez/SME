@@ -31,7 +31,7 @@ test('global project inventory is complete', () => {
 
 test('backend package exposes the global test command', () => {
     const packageJson = JSON.parse(read(path.join(backendRoot, 'package.json')));
-    assert.equal(packageJson.scripts.test, 'node --test test/global-project.test.js test/foreign-key-import.test.js');
+    assert.equal(packageJson.scripts.test, 'node --test test/global-project.test.js test/foreign-key-import.test.js test/sales-tax-profit.test.js');
 });
 
 test('frontend package exposes build and lint commands', () => {

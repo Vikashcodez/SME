@@ -158,6 +158,35 @@ const ReceiptManagement = () => {
     return Math.max(0, +(total - totalAllocated).toFixed(2));
   }, [receiptAmount, totalAllocated]);
 
+  const selectedInvoice = useMemo(
+    () => unpaidInvoices.find((inv) => String(inv.sales_invoice_id) === String(selectedInvoiceId)) || null,
+    [unpaidInvoices, selectedInvoiceId]
+  );
+
+  const postingPreview = useMemo(() => {
+    const total = Math.round(((parseFloat(receiptAmount) || 0) + Number.EPSILON) * 100) / 100;
+    if (total <= 0) return { total: 0, salesRevenue: 0, totalTax: 0, cgst: 0, sgst: 0, igst: 0, roundOff: 0 };
+    if (!selectedInvoice) return { total, salesRevenue: total, totalTax: 0, cgst: 0, sgst: 0, igst: 0, roundOff: 0 };
+
+    const r2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+    const netTotal = r2(selectedInvoice.net_total_amount);
+    if (netTotal <= 0) return { total, salesRevenue: total, totalTax: 0, cgst: 0, sgst: 0, igst: 0, roundOff: 0 };
+
+    const alloc = Math.min(total, parseFloat(allocations[selectedInvoiceId] || total) || total);
+    const prevPaid = r2(selectedInvoice.paid_amount);
+    const newPaid = r2(prevPaid + alloc);
+    const prevRatio = Math.min(1, Math.max(0, prevPaid / netTotal));
+    const newRatio = newPaid >= netTotal - 0.01 ? 1 : Math.min(1, Math.max(0, newPaid / netTotal));
+
+    const cgst = r2(r2(selectedInvoice.total_cgst_amount * newRatio) - r2(selectedInvoice.total_cgst_amount * prevRatio));
+    const sgst = r2(r2(selectedInvoice.total_sgst_amount * newRatio) - r2(selectedInvoice.total_sgst_amount * prevRatio));
+    const igst = r2(r2(selectedInvoice.total_igst_amount * newRatio) - r2(selectedInvoice.total_igst_amount * prevRatio));
+    const roundOff = r2(r2(selectedInvoice.round_off_amount * newRatio) - r2(selectedInvoice.round_off_amount * prevRatio));
+    const totalTax = r2(cgst + sgst + igst);
+    const salesRevenue = r2(total - totalTax - roundOff);
+    return { total, salesRevenue, totalTax, cgst, sgst, igst, roundOff };
+  }, [receiptAmount, selectedInvoice, selectedInvoiceId, allocations]);
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     const amt = parseFloat(receiptAmount);
@@ -465,8 +494,25 @@ const ReceiptManagement = () => {
             {/* Posting Summary Box */}
             <div className="bg-indigo-50/60 p-3 rounded-xl border border-indigo-100 text-xs space-y-1 font-mono">
               <div className="font-bold text-indigo-900 mb-1">Auto Double-Entry Posting:</div>
-              <div className="text-slate-700">DR: {paymentMode === 'CASH' ? 'Cash in Hand' : 'Selected Bank Account'} ₹{parseFloat(receiptAmount || 0).toFixed(2)}</div>
-              <div className="text-slate-700">CR: General Sales Account (Income) ₹{parseFloat(receiptAmount || 0).toFixed(2)}</div>
+              <div className="text-slate-700">DR: {paymentMode === 'CASH' ? 'Cash in Hand' : 'Selected Bank Account'} ₹{postingPreview.total.toFixed(2)}</div>
+              <div className="text-emerald-700 font-semibold">CR: General Sales Account (Ex-Tax Income) ₹{postingPreview.salesRevenue.toFixed(2)}</div>
+              {postingPreview.cgst > 0 && (
+                <div className="text-amber-700">CR: Output CGST (Tax Liability) ₹{postingPreview.cgst.toFixed(2)}</div>
+              )}
+              {postingPreview.sgst > 0 && (
+                <div className="text-amber-700">CR: Output SGST (Tax Liability) ₹{postingPreview.sgst.toFixed(2)}</div>
+              )}
+              {postingPreview.igst > 0 && (
+                <div className="text-amber-700">CR: Output IGST (Tax Liability) ₹{postingPreview.igst.toFixed(2)}</div>
+              )}
+              {postingPreview.roundOff !== 0 && (
+                <div className="text-slate-600">{postingPreview.roundOff > 0 ? 'CR' : 'DR'}: Round Off Account ₹{Math.abs(postingPreview.roundOff).toFixed(2)}</div>
+              )}
+              {postingPreview.totalTax > 0 && (
+                <div className="text-[11px] font-sans text-slate-500 pt-1 border-t border-indigo-100">
+                  GST tax (₹{postingPreview.totalTax.toFixed(2)}) is posted to Duties &amp; Taxes and excluded from profit.
+                </div>
+              )}
             </div>
 
             <button
