@@ -76,6 +76,63 @@ const TutorialChatbot = () => {
   // Comprehensive Beginner Tutorials Knowledge Base
   const TUTORIALS = useMemo(() => [
     {
+      id: 'unified-tally-voucher-entry',
+      title: 'How to Enter GRN, Sales, Purchase, Stock In/Out in One Place (Tally)',
+      category: 'Finance & Accounting (Tally)',
+      icon: BookOpen,
+      nav: {
+        companyAdmin: {
+          parentMenu: 'Overview',
+          subMenu: 'Tally Voucher Entry',
+          path: '/voucher-entry'
+        },
+        branchAdmin: {
+          parentMenu: 'Overview',
+          subMenu: 'Tally Voucher Entry',
+          path: '/branch/voucher-entry'
+        }
+      },
+      route: '/voucher-entry',
+      pageName: 'Tally Voucher Entry Gateway',
+      button: {
+        label: 'F9 / F8 / F6 / F5 / Alt+F7 / F4',
+        style: 'bg-slate-900 text-white font-semibold',
+        location: 'Top Voucher Type Gateway Bar (or press F4-F9 keyboard shortcuts)'
+      },
+      modalTitle: 'Switch Voucher Types in One Screen',
+      keywords: [
+        'voucher entry', 'tally voucher', 'all in one', 'one place', 'stock inward',
+        'stock outward', 'purchase inward', 'grn', 'sales outward', 'f9', 'f8', 'f6', 'f5', 'f4', 'f7'
+      ],
+      sections: [
+        {
+          title: 'How to Use All Voucher Types on One Tally Page',
+          steps: [
+            {
+              stepNum: 1,
+              title: 'Open Tally Voucher Entry',
+              detail: isBranchAdmin
+                ? 'Click "Overview" -> "Tally Voucher Entry" (or "Finance & Accounting" -> "Tally Voucher Entry (All)").'
+                : 'Click "Overview" -> "Tally Voucher Entry" in the Left Sidebar.',
+              hasAction: true
+            },
+            {
+              stepNum: 2,
+              title: 'Select Voucher Type (Click Card or Press F-Key)',
+              detail: 'Use F9 for Purchase/GRN Inward, F8 for Sales Outward (with optional immediate collection), F6 for Receipt, F5 for Supplier Payment, Alt+F7 for Stock Inward/Outward & Mfg Conversion, and F7/F4 for Journal & Contra.',
+              hasAction: false
+            },
+            {
+              stepNum: 3,
+              title: 'Review Unified Register Below',
+              detail: 'Switch between Accounting Vouchers, GRN Inwards, Sales Outward, Purchase Bills, and Stock Movements at the bottom of the same page without switching screens.',
+              hasAction: false
+            }
+          ]
+        }
+      ]
+    },
+    {
       id: 'current-asset-liability',
       title: 'How to Enter Current Assets and Current Liabilities',
       category: 'Finance & Accounting (Tally)',

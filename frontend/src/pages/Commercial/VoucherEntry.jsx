@@ -1,0 +1,2329 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { useAuth } from '../../context/AuthContext';
+import {
+  sales as salesApi,
+  purchases as purchaseApi,
+  grn as grnApi,
+  rawMaterials as rawMaterialsApi,
+  rawMaterialInventory as rawMaterialInventoryApi,
+  products as productsApi,
+  services as servicesApi,
+  vendors as vendorsApi,
+  parties as partyApi,
+  customers as customersApi,
+  taxes as taxApi,
+  branches as branchesApi,
+  accounting as accountingApi,
+  manufacturingAccounting as mfgApi
+} from '../../services/api';
+import toast from 'react-hot-toast';
+import {
+  BookOpen,
+  Truck,
+  Receipt,
+  CreditCard,
+  DollarSign,
+  ArrowRightLeft,
+  Boxes,
+  Plus,
+  Trash2,
+  RefreshCw,
+  CheckCircle2,
+  FileText,
+  Calendar,
+  Building2,
+  Wallet,
+  Eye,
+  X,
+  ArrowDownLeft,
+  ArrowUpRight,
+  Layers,
+  Cpu,
+  Keyboard
+} from 'lucide-react';
+
+const VOUCHER_MODES = [
+  {
+    id: 'PURCHASE_INWARD',
+    shortcut: 'F9',
+    label: 'Purchase / GRN Inward',
+    sublabel: 'GRN Stock + Supplier Bill',
+    color: 'blue',
+    icon: Truck
+  },
+  {
+    id: 'SALES_OUTWARD',
+    shortcut: 'F8',
+    label: 'Sales Outward',
+    sublabel: 'Tax Invoice + Collect',
+    color: 'indigo',
+    icon: Receipt
+  },
+  {
+    id: 'RECEIPT',
+    shortcut: 'F6',
+    label: 'Receipt (Collect)',
+    sublabel: 'Customer Payment In',
+    color: 'emerald',
+    icon: DollarSign
+  },
+  {
+    id: 'PAYMENT',
+    shortcut: 'F5',
+    label: 'Payment (Pay)',
+    sublabel: 'Vendor Bill Settlement',
+    color: 'amber',
+    icon: CreditCard
+  },
+  {
+    id: 'STOCK_MOVEMENT',
+    shortcut: 'Alt+F7',
+    label: 'Stock In / Out',
+    sublabel: 'Raw Stock & Mfg Journal',
+    color: 'purple',
+    icon: Boxes
+  },
+  {
+    id: 'ACCOUNTING_VOUCHER',
+    shortcut: 'F7 / F4',
+    label: 'Journal / Contra',
+    sublabel: 'Double-Entry Dr/Cr',
+    color: 'slate',
+    icon: ArrowRightLeft
+  }
+];
+
+const round2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+const todayStr = () => new Date().toISOString().split('T')[0];
+const plusDaysStr = (days) => new Date(Date.now() + days * 86400000).toISOString().split('T')[0];
+const generateBatchCode = () => `BATCH-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+const VoucherEntry = () => {
+  const { user } = useAuth();
+  const companyId = user?.company_id;
+
+  // Active Tally Voucher Type
+  const [activeMode, setActiveMode] = useState('PURCHASE_INWARD');
+  const [selectedBranchId, setSelectedBranchId] = useState(user?.branch_id || '');
+  const [submitting, setSubmitting] = useState(false);
+
+  // Master Data Lists
+  const [branchesList, setBranchesList] = useState([]);
+  const [vendorsList, setVendorsList] = useState([]);       // For GRN (vendors table IDs)
+  const [supplierParties, setSupplierParties] = useState([]); // For Purchase Invoices / Vendor Payments
+  const [customerParties, setCustomerParties] = useState([]); // For Sales Invoices / Receipts
+  const [rawMaterialsList, setRawMaterialsList] = useState([]);
+  const [productsList, setProductsList] = useState([]);
+  const [servicesList, setServicesList] = useState([]);
+  const [taxesList, setTaxesList] = useState([]);
+  const [ledgersList, setLedgersList] = useState([]);
+  const [bankAccounts, setBankAccounts] = useState([]);
+  const [cashLedgers, setCashLedgers] = useState([]);
+  const [pendingGrns, setPendingGrns] = useState([]);
+
+  // Bottom Register Data
+  const [registerTab, setRegisterTab] = useState('vouchers'); // 'vouchers' | 'grn' | 'sales' | 'purchases' | 'stock'
+  const [loadingRegister, setLoadingRegister] = useState(false);
+  const [dayBookVouchers, setDayBookVouchers] = useState([]);
+  const [recentGrns, setRecentGrns] = useState([]);
+  const [recentSales, setRecentSales] = useState([]);
+  const [recentPurchases, setRecentPurchases] = useState([]);
+  const [recentStockMovements, setRecentStockMovements] = useState([]);
+  const [inspectVoucher, setInspectVoucher] = useState(null);
+
+  // -----------------------------------------------------------------------
+  // F9: Purchase / GRN Inward State
+  // -----------------------------------------------------------------------
+  const [purchaseSubMode, setPurchaseSubMode] = useState('GRN_INWARD'); // 'GRN_INWARD' | 'DIRECT_BILL'
+  const [grnForm, setGrnForm] = useState({
+    vendor_id: '',
+    invoice_number: '',
+    invoice_date: todayStr(),
+    received_date: todayStr(),
+    remarks: '',
+    invoice_file: null,
+    items: [
+      { raw_material_id: '', batch_number: generateBatchCode(), received_quantity: 1, free_quantity: 0, unit_cost: '', gst_rate: 18, warehouse_location: 'Main Store' }
+    ]
+  });
+  const [purchaseBillForm, setPurchaseBillForm] = useState({
+    vendor_id: '',
+    grn_id: '',
+    supplier_invoice_number: '',
+    supplier_invoice_date: todayStr(),
+    due_date: plusDaysStr(30),
+    other_charges: 0,
+    items: [
+      { raw_material_id: '', quantity: 1, unit_rate: 0, tax_rate: 18, unit_of_measure: 'PCS', batch_number: '' }
+    ]
+  });
+
+  // -----------------------------------------------------------------------
+  // F8: Sales Outward State
+  // -----------------------------------------------------------------------
+  const [salesForm, setSalesForm] = useState({
+    customer_id: '',
+    invoice_date: todayStr(),
+    due_date: plusDaysStr(30),
+    freight_charges: 0,
+    other_charges: 0,
+    collect_immediately: false,
+    payment_mode: 'BANK',
+    bank_account_id: '',
+    payment_ledger_id: '',
+    instrument_type: 'NEFT',
+    instrument_reference_number: '',
+    items: [
+      { item_type: 'PRODUCT', product_id: '', service_id: '', quantity: 1, unit_rate: 0, unit_of_measure: 'PCS', discount_percentage: 0, tax_rate: 18, hsn_sac_code: '' }
+    ]
+  });
+
+  // -----------------------------------------------------------------------
+  // F6: Receipt (Collect) State
+  // -----------------------------------------------------------------------
+  const [receiptForm, setReceiptForm] = useState({
+    customer_id: '',
+    amount: '',
+    payment_mode: 'BANK',
+    bank_account_id: '',
+    payment_ledger_id: '',
+    instrument_type: 'NEFT',
+    instrument_reference_number: '',
+    settlement_date: todayStr(),
+    narration: '',
+    selected_invoice_id: ''
+  });
+  const [unpaidSalesInvoices, setUnpaidSalesInvoices] = useState([]);
+
+  // -----------------------------------------------------------------------
+  // F5: Payment (Vendor Settlement) State
+  // -----------------------------------------------------------------------
+  const [paymentForm, setPaymentForm] = useState({
+    vendor_id: '',
+    amount: '',
+    payment_mode: 'BANK',
+    bank_account_id: '',
+    payment_ledger_id: '',
+    instrument_type: 'NEFT',
+    instrument_reference_number: '',
+    payment_date: todayStr(),
+    narration: '',
+    selected_bill_id: ''
+  });
+  const [unpaidPurchaseBills, setUnpaidPurchaseBills] = useState([]);
+
+  // -----------------------------------------------------------------------
+  // Alt+F7: Stock Inward / Outward & Mfg Conversion State
+  // -----------------------------------------------------------------------
+  const [stockSubMode, setStockSubMode] = useState('STOCK_IN'); // 'STOCK_IN' | 'STOCK_OUT' | 'MFG_JOURNAL'
+  const [stockMovementForm, setStockMovementForm] = useState({
+    material_id: '',
+    quantity: 1,
+    unit_cost: '',
+    vendor_id: '',
+    warehouse_location: 'Main Store',
+    batch_no: generateBatchCode(),
+    reference_no: '',
+    notes: ''
+  });
+  const [mfgJournalForm, setMfgJournalForm] = useState({
+    voucher_date: todayStr(),
+    source_items: [{ raw_material_id: '', quantity: 1, unit_cost: 0 }],
+    destination_items: [{ product_id: '', quantity: 1, unit_cost: 0 }],
+    additional_costs: 0,
+    narration: ''
+  });
+
+  // -----------------------------------------------------------------------
+  // F7 / F4: Accounting Double-Entry Voucher State
+  // -----------------------------------------------------------------------
+  const [acctVoucherForm, setAcctVoucherForm] = useState({
+    voucher_type_code: 'JOURNAL', // JOURNAL | CONTRA | CREDIT_NOTE | DEBIT_NOTE
+    voucher_date: todayStr(),
+    reference_number: '',
+    narration: '',
+    lines: [
+      { ledger_id: '', debit_amount: '', credit_amount: '', narration: '' },
+      { ledger_id: '', debit_amount: '', credit_amount: '', narration: '' }
+    ]
+  });
+
+  // -----------------------------------------------------------------------
+  // Tally Keyboard Shortcuts (F4..F9, Alt+F7)
+  // -----------------------------------------------------------------------
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.key === 'F9') {
+        e.preventDefault();
+        setActiveMode('PURCHASE_INWARD');
+      } else if (e.key === 'F8') {
+        e.preventDefault();
+        setActiveMode('SALES_OUTWARD');
+      } else if (e.key === 'F6') {
+        e.preventDefault();
+        setActiveMode('RECEIPT');
+      } else if (e.key === 'F5') {
+        e.preventDefault();
+        setActiveMode('PAYMENT');
+      } else if (e.key === 'F7' && e.altKey) {
+        e.preventDefault();
+        setActiveMode('STOCK_MOVEMENT');
+      } else if (e.key === 'F7') {
+        e.preventDefault();
+        setActiveMode('ACCOUNTING_VOUCHER');
+        setAcctVoucherForm(prev => ({ ...prev, voucher_type_code: 'JOURNAL' }));
+      } else if (e.key === 'F4') {
+        e.preventDefault();
+        setActiveMode('ACCOUNTING_VOUCHER');
+        setAcctVoucherForm(prev => ({ ...prev, voucher_type_code: 'CONTRA' }));
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+  // Load Master Data
+  const fetchMasters = async () => {
+    if (!companyId) return;
+    try {
+      const [
+        brRes, vRes, supRes, custRes, custFallbackRes,
+        rmRes, prodRes, srvRes, taxRes, ledRes, bankRes, cashRes, pGrnRes
+      ] = await Promise.allSettled([
+        branchesApi.getAll({ company_id: companyId }),
+        vendorsApi.getAll({ company_id: companyId }),
+        partyApi.getAll({ company_id: companyId, role: 'SUPPLIER' }),
+        partyApi.getAll({ company_id: companyId, role: 'CUSTOMER' }),
+        customersApi.getAll({ company_id: companyId }),
+        rawMaterialsApi.getAll({ company_id: companyId }),
+        productsApi.getAll({ company_id: companyId }),
+        servicesApi.getAll({ company_id: companyId, status: 'Active' }),
+        taxApi.getAll({ company_id: companyId }),
+        accountingApi.getLedgers({ company_id: companyId }),
+        accountingApi.getBankAccounts({ company_id: companyId }),
+        accountingApi.getLedgers({ company_id: companyId, group_code: 'GRP-CASH,CASH_IN_HAND' }),
+        purchaseApi.getPendingGrns({ company_id: companyId })
+      ]);
+
+      const brList = brRes.status === 'fulfilled' ? (brRes.value.data?.data || []) : [];
+      setBranchesList(brList);
+      if (!selectedBranchId && brList.length > 0) {
+        setSelectedBranchId(String(brList[0].branch_id));
+      }
+
+      if (vRes.status === 'fulfilled') setVendorsList(vRes.value.data?.data || []);
+      if (supRes.status === 'fulfilled') setSupplierParties(supRes.value.data?.data || []);
+
+      const custs = (custRes.status === 'fulfilled' && custRes.value.data?.data?.length > 0)
+        ? custRes.value.data.data
+        : (custFallbackRes.status === 'fulfilled' ? (custFallbackRes.value.data?.data || []) : []);
+      setCustomerParties(custs);
+
+      if (rmRes.status === 'fulfilled') setRawMaterialsList(rmRes.value.data?.data || rmRes.value.data || []);
+      if (prodRes.status === 'fulfilled') setProductsList(prodRes.value.data?.data || prodRes.value.data || []);
+      if (srvRes.status === 'fulfilled') setServicesList(srvRes.value.data?.data || []);
+      if (taxRes.status === 'fulfilled') setTaxesList((taxRes.value.data?.data || []).filter(t => t.is_active));
+      if (pGrnRes.status === 'fulfilled') setPendingGrns(pGrnRes.value.data?.data || []);
+
+      const allLedgers = ledRes.status === 'fulfilled' ? (ledRes.value.data?.data || []) : [];
+      setLedgersList(allLedgers);
+
+      let banks = bankRes.status === 'fulfilled' ? (bankRes.value.data?.data || []) : [];
+      if (banks.length === 0 && allLedgers.length > 0) {
+        banks = allLedgers
+          .filter(l => ['GRP-BANK', 'BANK_ACCOUNTS'].includes(l.group_code))
+          .map(l => ({
+            bank_account_id: l.ledger_id,
+            ledger_id: l.ledger_id,
+            bank_name: l.ledger_name,
+            account_number: l.ledger_code,
+            current_balance: l.current_balance,
+            current_balance_type: l.current_balance_type || 'DR'
+          }));
+      }
+      setBankAccounts(banks);
+
+      let cashList = cashRes.status === 'fulfilled' ? (cashRes.value.data?.data || []) : [];
+      if (cashList.length === 0 && allLedgers.length > 0) {
+        cashList = allLedgers.filter(l => ['GRP-CASH', 'CASH_IN_HAND'].includes(l.group_code));
+      }
+      setCashLedgers(cashList);
+
+      const defaultBank = banks.find(b => parseFloat(b.current_balance || 0) > 0) || banks[0];
+      const defaultCash = cashList.find(c => parseFloat(c.current_balance || 0) > 0) || cashList[0];
+
+      if (defaultBank) {
+        const bId = String(defaultBank.bank_account_id);
+        setSalesForm(p => p.bank_account_id ? p : { ...p, bank_account_id: bId });
+        setReceiptForm(p => p.bank_account_id ? p : { ...p, bank_account_id: bId });
+        setPaymentForm(p => p.bank_account_id ? p : { ...p, bank_account_id: bId });
+      }
+      if (defaultCash) {
+        const cId = String(defaultCash.ledger_id);
+        setSalesForm(p => p.payment_ledger_id ? p : { ...p, payment_ledger_id: cId });
+        setReceiptForm(p => p.payment_ledger_id ? p : { ...p, payment_ledger_id: cId });
+        setPaymentForm(p => p.payment_ledger_id ? p : { ...p, payment_ledger_id: cId });
+      }
+    } catch (err) {
+      console.error('Error fetching masters:', err);
+    }
+  };
+
+  // Load Recent Activity Register
+  const fetchRegister = async () => {
+    if (!companyId) return;
+    setLoadingRegister(true);
+    try {
+      const fiscalYearStart = `${new Date().getMonth() >= 3 ? new Date().getFullYear() : new Date().getFullYear() - 1}-04-01`;
+      const [dbRes, gRes, sRes, pRes, mRes] = await Promise.allSettled([
+        accountingApi.getDayBook({ company_id: companyId, from_date: fiscalYearStart, to_date: todayStr() }),
+        grnApi.getAll({ company_id: companyId, limit: 25 }),
+        salesApi.getInvoices({ company_id: companyId }),
+        purchaseApi.getInvoices({ company_id: companyId }),
+        rawMaterialInventoryApi.getMovements({ company_id: companyId })
+      ]);
+
+      if (dbRes.status === 'fulfilled') setDayBookVouchers(dbRes.value.data?.data?.vouchers || []);
+      if (gRes.status === 'fulfilled') setRecentGrns(gRes.value.data?.data || []);
+      if (sRes.status === 'fulfilled') setRecentSales(sRes.value.data?.data || []);
+      if (pRes.status === 'fulfilled') setRecentPurchases(pRes.value.data?.data || []);
+      if (mRes.status === 'fulfilled') setRecentStockMovements(mRes.value.data?.data || []);
+    } catch (err) {
+      console.error('Error loading register:', err);
+    } finally {
+      setLoadingRegister(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchMasters();
+    fetchRegister();
+  }, [companyId]);
+
+  // Load Customer's Unpaid Sales Invoices for Receipt Mode
+  useEffect(() => {
+    if (!receiptForm.customer_id || !companyId) {
+      setUnpaidSalesInvoices([]);
+      return;
+    }
+    salesApi.getInvoices({ company_id: companyId, customer_id: receiptForm.customer_id })
+      .then(res => {
+        const due = (res.data?.data || []).filter(i => i.payment_status !== 'PAID' && parseFloat(i.outstanding_amount || 0) > 0);
+        setUnpaidSalesInvoices(due);
+      })
+      .catch(() => setUnpaidSalesInvoices([]));
+  }, [receiptForm.customer_id, companyId]);
+
+  // Load Vendor's Unpaid Purchase Bills for Payment Mode
+  useEffect(() => {
+    if (!paymentForm.vendor_id || !companyId) {
+      setUnpaidPurchaseBills([]);
+      return;
+    }
+    purchaseApi.getVendorBillsDue(paymentForm.vendor_id, { company_id: companyId })
+      .then(res => setUnpaidPurchaseBills(res.data?.data || []))
+      .catch(() => setUnpaidPurchaseBills([]));
+  }, [paymentForm.vendor_id, companyId]);
+
+  // -----------------------------------------------------------------------
+  // Computations & Previews
+  // -----------------------------------------------------------------------
+  const grnTotals = useMemo(() => {
+    return grnForm.items.reduce((acc, it) => {
+      const qty = parseFloat(it.received_quantity) || 0;
+      const cost = parseFloat(it.unit_cost) || 0;
+      const gst = parseFloat(it.gst_rate ?? 0) || 0;
+      const taxable = round2(qty * cost);
+      const tax = round2(taxable * (gst / 100));
+      return {
+        taxable: round2(acc.taxable + taxable),
+        tax: round2(acc.tax + tax),
+        grand: round2(acc.grand + taxable + tax)
+      };
+    }, { taxable: 0, tax: 0, grand: 0 });
+  }, [grnForm.items]);
+
+  const directBillTotals = useMemo(() => {
+    const lineSums = purchaseBillForm.items.reduce((acc, it) => {
+      const qty = parseFloat(it.quantity) || 0;
+      const rate = parseFloat(it.unit_rate) || 0;
+      const gst = parseFloat(it.tax_rate ?? 18) || 0;
+      const taxable = round2(qty * rate);
+      const tax = round2(taxable * (gst / 100));
+      return { taxable: round2(acc.taxable + taxable), tax: round2(acc.tax + tax) };
+    }, { taxable: 0, tax: 0 });
+    const other = round2(purchaseBillForm.other_charges || 0);
+    const sub = round2(lineSums.taxable + lineSums.tax + other);
+    return { ...lineSums, other, net: Math.round(sub) };
+  }, [purchaseBillForm.items, purchaseBillForm.other_charges]);
+
+  const salesTotals = useMemo(() => {
+    const selectedCust = customerParties.find(c => String(c.customer_id) === String(salesForm.customer_id));
+    const isIntra = !selectedCust?.billing_state_code || selectedCust.billing_state_code === '27';
+    let taxable = 0, cgst = 0, sgst = 0, igst = 0;
+
+    for (const it of salesForm.items) {
+      const qty = parseFloat(it.quantity) || 0;
+      const rate = parseFloat(it.unit_rate) || 0;
+      const disc = parseFloat(it.discount_percentage) || 0;
+      const lineTaxable = round2((qty * rate) * (1 - disc / 100));
+      const gst = parseFloat(it.tax_rate ?? 18) || 0;
+      taxable = round2(taxable + lineTaxable);
+      if (isIntra) {
+        cgst = round2(cgst + lineTaxable * (gst / 2 / 100));
+        sgst = round2(sgst + lineTaxable * (gst / 2 / 100));
+      } else {
+        igst = round2(igst + lineTaxable * (gst / 100));
+      }
+    }
+    const freight = round2(salesForm.freight_charges || 0);
+    const other = round2(salesForm.other_charges || 0);
+    const sub = round2(taxable + cgst + sgst + igst + freight + other);
+    const net = Math.round(sub);
+    return { taxable, cgst, sgst, igst, totalTax: round2(cgst + sgst + igst), freight, other, roundOff: round2(net - sub), net, isIntra };
+  }, [salesForm.items, salesForm.freight_charges, salesForm.other_charges, salesForm.customer_id, customerParties]);
+
+  const selectedReceiptInvoice = useMemo(
+    () => unpaidSalesInvoices.find(i => String(i.sales_invoice_id) === String(receiptForm.selected_invoice_id)) || null,
+    [unpaidSalesInvoices, receiptForm.selected_invoice_id]
+  );
+
+  const receiptPreview = useMemo(() => {
+    const total = round2(receiptForm.amount);
+    if (total <= 0) return { total: 0, salesRevenue: 0, totalTax: 0, cgst: 0, sgst: 0, igst: 0, roundOff: 0 };
+    if (!selectedReceiptInvoice) return { total, salesRevenue: total, totalTax: 0, cgst: 0, sgst: 0, igst: 0, roundOff: 0 };
+
+    const netTotal = round2(selectedReceiptInvoice.net_total_amount);
+    if (netTotal <= 0) return { total, salesRevenue: total, totalTax: 0, cgst: 0, sgst: 0, igst: 0, roundOff: 0 };
+
+    const prevPaid = round2(selectedReceiptInvoice.paid_amount);
+    const newPaid = round2(prevPaid + total);
+    const prevRatio = Math.min(1, Math.max(0, prevPaid / netTotal));
+    const newRatio = newPaid >= netTotal - 0.01 ? 1 : Math.min(1, Math.max(0, newPaid / netTotal));
+
+    const cgst = round2(round2(selectedReceiptInvoice.total_cgst_amount * newRatio) - round2(selectedReceiptInvoice.total_cgst_amount * prevRatio));
+    const sgst = round2(round2(selectedReceiptInvoice.total_sgst_amount * newRatio) - round2(selectedReceiptInvoice.total_sgst_amount * prevRatio));
+    const igst = round2(round2(selectedReceiptInvoice.total_igst_amount * newRatio) - round2(selectedReceiptInvoice.total_igst_amount * prevRatio));
+    const roundOff = round2(round2(selectedReceiptInvoice.round_off_amount * newRatio) - round2(selectedReceiptInvoice.round_off_amount * prevRatio));
+    const totalTax = round2(cgst + sgst + igst);
+    const salesRevenue = round2(total - totalTax - roundOff);
+    return { total, salesRevenue, totalTax, cgst, sgst, igst, roundOff };
+  }, [receiptForm.amount, selectedReceiptInvoice]);
+
+  const acctTotals = useMemo(() => {
+    const dr = acctVoucherForm.lines.reduce((s, l) => s + (parseFloat(l.debit_amount) || 0), 0);
+    const cr = acctVoucherForm.lines.reduce((s, l) => s + (parseFloat(l.credit_amount) || 0), 0);
+    return { dr: round2(dr), cr: round2(cr), balanced: dr > 0 && Math.abs(dr - cr) < 0.01 };
+  }, [acctVoucherForm.lines]);
+
+  // -----------------------------------------------------------------------
+  // Submit Handlers (Delegating directly to Existing Domain APIs)
+  // -----------------------------------------------------------------------
+  const refreshAll = async () => {
+    await Promise.all([fetchMasters(), fetchRegister()]);
+  };
+
+  // Submit F9: GRN Inward or Direct Purchase Bill
+  const handleSubmitPurchase = async (e) => {
+    e.preventDefault();
+    setSubmitting(true);
+    try {
+      if (purchaseSubMode === 'GRN_INWARD') {
+        if (!grnForm.vendor_id) {
+          toast.error('Please select a Supplier / Vendor');
+          return;
+        }
+        for (let i = 0; i < grnForm.items.length; i++) {
+          const it = grnForm.items[i];
+          if (!it.raw_material_id || !(parseFloat(it.received_quantity) > 0)) {
+            toast.error(`Row ${i + 1}: Select Raw Material and enter a positive quantity.`);
+            return;
+          }
+        }
+        const fd = new FormData();
+        fd.append('company_id', companyId || '');
+        fd.append('branch_id', selectedBranchId || user?.branch_id || '');
+        fd.append('vendor_id', grnForm.vendor_id);
+        fd.append('invoice_number', grnForm.invoice_number);
+        fd.append('invoice_date', grnForm.invoice_date);
+        fd.append('received_date', grnForm.received_date);
+        fd.append('remarks', grnForm.remarks || 'Recorded via Unified Tally Voucher Entry');
+        fd.append('items', JSON.stringify(grnForm.items.map((it, idx) => ({
+          ...it,
+          batch_number: it.batch_number?.trim() || `${generateBatchCode()}-${idx + 1}`
+        }))));
+        if (grnForm.invoice_file) fd.append('invoice_file', grnForm.invoice_file);
+
+        const res = await grnApi.create(fd);
+        if (res.data?.success) {
+          toast.success(res.data.message || 'GRN Stock Inward & Purchase Bill posted!');
+          setGrnForm({
+            vendor_id: '',
+            invoice_number: '',
+            invoice_date: todayStr(),
+            received_date: todayStr(),
+            remarks: '',
+            invoice_file: null,
+            items: [{ raw_material_id: '', batch_number: generateBatchCode(), received_quantity: 1, free_quantity: 0, unit_cost: '', gst_rate: 18, warehouse_location: 'Main Store' }]
+          });
+          await refreshAll();
+        } else {
+          toast.error(res.data?.warning || res.data?.message || 'GRN recorded with warning.');
+        }
+      } else {
+        if (!purchaseBillForm.vendor_id || !purchaseBillForm.supplier_invoice_number) {
+          toast.error('Supplier and Supplier Bill Number are required.');
+          return;
+        }
+        const res = await purchaseApi.createInvoice({
+          ...purchaseBillForm,
+          company_id: companyId,
+          branch_id: selectedBranchId || user?.branch_id || null,
+          grn_id: purchaseBillForm.grn_id || null,
+          items: purchaseBillForm.grn_id ? [] : purchaseBillForm.items
+        });
+        toast.success(res.data?.message || 'Purchase Bill posted successfully!');
+        setPurchaseBillForm({
+          vendor_id: '',
+          grn_id: '',
+          supplier_invoice_number: '',
+          supplier_invoice_date: todayStr(),
+          due_date: plusDaysStr(30),
+          other_charges: 0,
+          items: [{ raw_material_id: '', quantity: 1, unit_rate: 0, tax_rate: 18, unit_of_measure: 'PCS', batch_number: '' }]
+        });
+        await refreshAll();
+      }
+    } catch (err) {
+      toast.error(err.response?.data?.message || err.message || 'Failed to record purchase voucher');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Submit F8: Sales Outward
+  const handleSubmitSales = async (e) => {
+    e.preventDefault();
+    if (!salesForm.customer_id) {
+      toast.error('Please select a Customer');
+      return;
+    }
+    if (salesForm.items.some(it => !(it.item_type === 'SERVICE' ? it.service_id : it.product_id) || !(parseFloat(it.quantity) > 0))) {
+      toast.error('All items must have a Product/Service and valid quantity.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const invRes = await salesApi.createInvoice({
+        customer_id: salesForm.customer_id,
+        invoice_date: salesForm.invoice_date,
+        due_date: salesForm.due_date,
+        freight_charges: salesForm.freight_charges,
+        other_charges: salesForm.other_charges,
+        company_id: companyId,
+        branch_id: selectedBranchId || user?.branch_id || null,
+        items: salesForm.items.map(it => ({
+          ...it,
+          product_id: it.product_id || null,
+          service_id: it.service_id || null
+        }))
+      });
+
+      const createdInvoice = invRes.data?.data;
+
+      if (salesForm.collect_immediately && createdInvoice?.sales_invoice_id) {
+        await salesApi.recordReceipt({
+          company_id: companyId,
+          branch_id: selectedBranchId || user?.branch_id || null,
+          customer_id: parseInt(salesForm.customer_id),
+          amount: parseFloat(createdInvoice.net_total_amount),
+          payment_mode: salesForm.payment_mode,
+          bank_account_id: salesForm.payment_mode === 'BANK' ? salesForm.bank_account_id : null,
+          payment_ledger_id: salesForm.payment_mode === 'CASH' ? salesForm.payment_ledger_id : null,
+          payment_instrument_type: salesForm.instrument_type,
+          instrument_reference_number: salesForm.instrument_reference_number,
+          settlement_date: salesForm.invoice_date,
+          narration: `Immediate collection on Sales Invoice ${createdInvoice.invoice_number}`,
+          allocations: [{
+            invoice_id: createdInvoice.sales_invoice_id,
+            allocated_amount: parseFloat(createdInvoice.net_total_amount)
+          }]
+        });
+        toast.success(`Sales Invoice ${createdInvoice.invoice_number} created & payment collected (Ex-Tax Profit + Output GST posted)!`);
+      } else {
+        toast.success(`Sales Invoice ${createdInvoice?.invoice_number || ''} created! Collect payment via F6 Receipt to realize profit.`);
+      }
+
+      setSalesForm(prev => ({
+        ...prev,
+        customer_id: '',
+        freight_charges: 0,
+        other_charges: 0,
+        instrument_reference_number: '',
+        items: [{ item_type: 'PRODUCT', product_id: '', service_id: '', quantity: 1, unit_rate: 0, unit_of_measure: 'PCS', discount_percentage: 0, tax_rate: 18, hsn_sac_code: '' }]
+      }));
+      await refreshAll();
+    } catch (err) {
+      toast.error(err.response?.data?.message || err.message || 'Failed to create sales voucher');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Submit F6: Receipt (Collection)
+  const handleSubmitReceipt = async (e) => {
+    e.preventDefault();
+    const amt = parseFloat(receiptForm.amount);
+    if (!receiptForm.customer_id || !amt || amt <= 0) {
+      toast.error('Please select a Customer and enter a valid Receipt Amount.');
+      return;
+    }
+    if (unpaidSalesInvoices.length > 0 && !receiptForm.selected_invoice_id) {
+      toast.error('Select an unpaid invoice to settle against this collection.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const allocs = receiptForm.selected_invoice_id
+        ? [{ invoice_id: parseInt(receiptForm.selected_invoice_id), allocated_amount: amt }]
+        : [];
+      const res = await salesApi.recordReceipt({
+        company_id: companyId,
+        branch_id: selectedBranchId || user?.branch_id || null,
+        customer_id: parseInt(receiptForm.customer_id),
+        amount: amt,
+        payment_mode: receiptForm.payment_mode,
+        bank_account_id: receiptForm.payment_mode === 'BANK' ? receiptForm.bank_account_id : null,
+        payment_ledger_id: receiptForm.payment_mode === 'CASH' ? receiptForm.payment_ledger_id : null,
+        payment_instrument_type: receiptForm.instrument_type,
+        instrument_reference_number: receiptForm.instrument_reference_number,
+        settlement_date: receiptForm.settlement_date,
+        narration: receiptForm.narration,
+        allocations: allocs
+      });
+      toast.success(res.data?.message || 'Receipt voucher posted successfully!');
+      setReceiptForm(prev => ({ ...prev, amount: '', instrument_reference_number: '', narration: '', selected_invoice_id: '' }));
+      await refreshAll();
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to record receipt');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Submit F5: Vendor Payment
+  const handleSubmitPayment = async (e) => {
+    e.preventDefault();
+    const amt = parseFloat(paymentForm.amount);
+    if (!paymentForm.vendor_id || !amt || amt <= 0) {
+      toast.error('Please select a Supplier and enter a valid Payment Amount.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const settleList = paymentForm.selected_bill_id
+        ? [{ purchase_invoice_id: parseInt(paymentForm.selected_bill_id), amount: amt }]
+        : [];
+      await purchaseApi.recordPayment({
+        company_id: companyId,
+        branch_id: selectedBranchId || user?.branch_id || null,
+        vendor_id: paymentForm.vendor_id,
+        amount: amt,
+        payment_mode: paymentForm.payment_mode,
+        bank_account_id: paymentForm.payment_mode === 'BANK' ? paymentForm.bank_account_id : null,
+        payment_ledger_id: paymentForm.payment_mode === 'CASH' ? paymentForm.payment_ledger_id : null,
+        instrument_type: paymentForm.instrument_type,
+        instrument_reference_number: paymentForm.instrument_reference_number,
+        payment_date: paymentForm.payment_date,
+        narration: paymentForm.narration,
+        invoices_to_settle: settleList
+      });
+      toast.success('Vendor Payment Voucher posted successfully!');
+      setPaymentForm(prev => ({ ...prev, amount: '', instrument_reference_number: '', narration: '', selected_bill_id: '' }));
+      await refreshAll();
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to record payment');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Submit Alt+F7: Stock Inward / Outward or Mfg Conversion Journal
+  const handleSubmitStock = async (e) => {
+    e.preventDefault();
+    setSubmitting(true);
+    try {
+      if (stockSubMode === 'MFG_JOURNAL') {
+        const res = await mfgApi.recordStockJournal({
+          ...mfgJournalForm,
+          company_id: companyId,
+          branch_id: selectedBranchId || user?.branch_id || null
+        });
+        toast.success(res.data?.message || 'Manufacturing Stock Conversion Journal posted!');
+        setMfgJournalForm({
+          voucher_date: todayStr(),
+          source_items: [{ raw_material_id: '', quantity: 1, unit_cost: 0 }],
+          destination_items: [{ product_id: '', quantity: 1, unit_cost: 0 }],
+          additional_costs: 0,
+          narration: ''
+        });
+      } else {
+        const effBranch = selectedBranchId || user?.branch_id;
+        if (!effBranch) {
+          toast.error('Please select a Branch for Stock Inward / Outward');
+          return;
+        }
+        if (!stockMovementForm.material_id || !(parseFloat(stockMovementForm.quantity) > 0)) {
+          toast.error('Please select Raw Material and enter positive quantity.');
+          return;
+        }
+        const fd = new FormData();
+        fd.append('company_id', companyId || '');
+        fd.append('branch_id', effBranch);
+        fd.append('item_type', 'Raw Material');
+        fd.append('movement_type', stockSubMode === 'STOCK_IN' ? 'Stock In / GRN' : 'Stock Out / Issue');
+        fd.append('material_id', stockMovementForm.material_id);
+        fd.append('quantity', stockMovementForm.quantity);
+        fd.append('unit_cost', stockMovementForm.unit_cost || '0');
+        fd.append('warehouse_location', stockMovementForm.warehouse_location || 'Main Store');
+        fd.append('batch_no', stockMovementForm.batch_no || '');
+        fd.append('reference_no', stockMovementForm.reference_no || '');
+        fd.append('notes', stockMovementForm.notes || '');
+        if (stockMovementForm.vendor_id) fd.append('vendor_id', stockMovementForm.vendor_id);
+
+        const res = await rawMaterialInventoryApi.recordMovement(fd);
+        toast.success(res.data?.message || `Stock ${stockSubMode === 'STOCK_IN' ? 'Inward' : 'Outward'} recorded!`);
+        setStockMovementForm(p => ({ ...p, material_id: '', quantity: 1, unit_cost: '', reference_no: '', notes: '', batch_no: generateBatchCode() }));
+      }
+      await refreshAll();
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to post stock voucher');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Submit F7 / F4: Double-Entry Journal / Contra
+  const handleSubmitAccountingVoucher = async (e) => {
+    e.preventDefault();
+    const parsedLines = acctVoucherForm.lines
+      .filter(l => l.ledger_id && (parseFloat(l.debit_amount) > 0 || parseFloat(l.credit_amount) > 0))
+      .map(l => ({
+        ledger_id: parseInt(l.ledger_id),
+        debit_amount: parseFloat(l.debit_amount) || 0,
+        credit_amount: parseFloat(l.credit_amount) || 0,
+        narration: l.narration
+      }));
+
+    if (parsedLines.length < 2) {
+      toast.error('A double-entry voucher needs at least 2 ledger lines.');
+      return;
+    }
+    if (!acctTotals.balanced) {
+      toast.error(`Debit (₹${acctTotals.dr.toFixed(2)}) must equal Credit (₹${acctTotals.cr.toFixed(2)})`);
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await accountingApi.createVoucher({
+        ...acctVoucherForm,
+        company_id: companyId,
+        branch_id: selectedBranchId || user?.branch_id || null,
+        lines: parsedLines
+      });
+      toast.success(`${acctVoucherForm.voucher_type_code} voucher posted!`);
+      setAcctVoucherForm(p => ({
+        ...p,
+        reference_number: '',
+        narration: '',
+        lines: [
+          { ledger_id: '', debit_amount: '', credit_amount: '', narration: '' },
+          { ledger_id: '', debit_amount: '', credit_amount: '', narration: '' }
+        ]
+      }));
+      await refreshAll();
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to post voucher');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-5">
+      {/* Header & Branch Scope */}
+      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="p-3 bg-indigo-50 text-indigo-600 rounded-xl border border-indigo-100">
+              <BookOpen className="w-6 h-6" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
+                  Tally Voucher Entry Gateway
+                </h1>
+                <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-bold">
+                  All-in-One Transactions
+                </span>
+              </div>
+              <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
+                Record GRN Purchase Inward, Sales Outward, Collections, Payments, Stock In/Out &amp; Journal Vouchers from one unified page.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 flex-wrap">
+            {branchesList.length > 0 && (
+              <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs">
+                <Building2 className="w-3.5 h-3.5 text-slate-500" />
+                <span className="text-slate-400">Branch:</span>
+                <select
+                  value={selectedBranchId}
+                  onChange={(e) => setSelectedBranchId(e.target.value)}
+                  className="bg-transparent font-semibold text-slate-700 focus:outline-none"
+                >
+                  {branchesList.map(b => (
+                    <option key={b.branch_id} value={b.branch_id}>{b.branch_name}</option>
+                  ))}
+                </select>
+              </div>
+            )}
+            <button
+              onClick={refreshAll}
+              className="p-2.5 border border-slate-200 hover:bg-slate-50 rounded-xl text-slate-600 transition"
+              title="Refresh Masters & Register"
+            >
+              <RefreshCw className={`w-4 h-4 ${loadingRegister ? 'animate-spin text-indigo-600' : ''}`} />
+            </button>
+          </div>
+        </div>
+
+        {/* Tally Voucher Type Bar (Function Keys) */}
+        <div className="mt-5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+          {VOUCHER_MODES.map((m) => {
+            const Icon = m.icon;
+            const active = activeMode === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setActiveMode(m.id)}
+                className={`p-3 rounded-xl border text-left transition relative overflow-hidden ${
+                  active
+                    ? 'bg-slate-900 border-slate-900 text-white shadow-md ring-2 ring-indigo-500/30'
+                    : 'bg-slate-50/70 border-slate-200 hover:bg-white hover:border-indigo-300 text-slate-700'
+                }`}
+              >
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
+                    active ? 'bg-indigo-500 text-white' : 'bg-white border border-slate-200 text-slate-600'
+                  }`}>
+                    {m.shortcut}
+                  </span>
+                  <Icon className={`w-4 h-4 ${active ? 'text-emerald-400' : 'text-slate-400'}`} />
+                </div>
+                <div className="text-xs font-bold leading-tight">{m.label}</div>
+                <div className={`text-[10px] mt-0.5 truncate ${active ? 'text-slate-300' : 'text-slate-400'}`}>
+                  {m.sublabel}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* ================================================================= */}
+      {/* ACTIVE VOUCHER WORKSPACE                                          */}
+      {/* ================================================================= */}
+      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+        {/* --------------------------------------------------------------- */}
+        {/* F9: PURCHASE / GRN INWARD                                       */}
+        {/* --------------------------------------------------------------- */}
+        {activeMode === 'PURCHASE_INWARD' && (
+          <form onSubmit={handleSubmitPurchase} className="p-6 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                  <Truck className="w-5 h-5 text-blue-600" />
+                  Purchase / GRN Stock Inward Voucher (F9)
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Receive raw materials into warehouse inventory and auto-post Purchase Invoice &amp; Input GST credit.
+                </p>
+              </div>
+              <div className="flex p-1 bg-slate-100 rounded-xl border border-slate-200 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setPurchaseSubMode('GRN_INWARD')}
+                  className={`px-3 py-1.5 rounded-lg font-semibold transition ${
+                    purchaseSubMode === 'GRN_INWARD' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  GRN Stock Inward + Auto Bill
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPurchaseSubMode('DIRECT_BILL')}
+                  className={`px-3 py-1.5 rounded-lg font-semibold transition ${
+                    purchaseSubMode === 'DIRECT_BILL' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  Direct Purchase Bill / Pending GRN
+                </button>
+              </div>
+            </div>
+
+            {purchaseSubMode === 'GRN_INWARD' ? (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Supplier / Vendor *</label>
+                    <select
+                      required
+                      value={grnForm.vendor_id}
+                      onChange={(e) => setGrnForm({ ...grnForm, vendor_id: e.target.value })}
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                    >
+                      <option value="">Select Vendor...</option>
+                      {vendorsList.map(v => (
+                        <option key={v.vendor_id} value={v.vendor_id}>{v.vendor_name} {v.vendor_code ? `(${v.vendor_code})` : ''}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Supplier Invoice / Challan #</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. SUP-INV-2026-01"
+                      value={grnForm.invoice_number}
+                      onChange={(e) => setGrnForm({ ...grnForm, invoice_number: e.target.value })}
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Invoice Date</label>
+                    <input
+                      type="date"
+                      value={grnForm.invoice_date}
+                      onChange={(e) => setGrnForm({ ...grnForm, invoice_date: e.target.value })}
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Received Date</label>
+                    <input
+                      type="date"
+                      value={grnForm.received_date}
+                      onChange={(e) => setGrnForm({ ...grnForm, received_date: e.target.value })}
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                    />
+                  </div>
+                </div>
+
+                {/* Items Table */}
+                <div className="border border-slate-200 rounded-xl overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                      <tr>
+                        <th className="p-2.5">Raw Material *</th>
+                        <th className="p-2.5 w-32">Batch #</th>
+                        <th className="p-2.5 w-24 text-right">Qty *</th>
+                        <th className="p-2.5 w-20 text-right">Free</th>
+                        <th className="p-2.5 w-28 text-right">Unit Cost (₹)</th>
+                        <th className="p-2.5 w-24 text-right">GST %</th>
+                        <th className="p-2.5 w-28 text-right">Line Total</th>
+                        <th className="p-2.5 w-10"></th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {grnForm.items.map((row, idx) => {
+                        const taxable = round2((parseFloat(row.received_quantity) || 0) * (parseFloat(row.unit_cost) || 0));
+                        const taxAmt = round2(taxable * ((parseFloat(row.gst_rate) || 0) / 100));
+                        return (
+                          <tr key={idx}>
+                            <td className="p-2">
+                              <select
+                                required
+                                value={row.raw_material_id}
+                                onChange={(e) => {
+                                  const mat = rawMaterialsList.find(m => String(m.material_id) === String(e.target.value));
+                                  const next = [...grnForm.items];
+                                  next[idx] = {
+                                    ...next[idx],
+                                    raw_material_id: e.target.value,
+                                    unit_cost: mat ? parseFloat(mat.unit_price || mat.standard_cost || 0) : next[idx].unit_cost,
+                                    gst_rate: mat?.gst_rate !== undefined ? parseFloat(mat.gst_rate) : next[idx].gst_rate
+                                  };
+                                  setGrnForm({ ...grnForm, items: next });
+                                }}
+                                className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"
+                              >
+                                <option value="">Select Material...</option>
+                                {rawMaterialsList.map(m => (
+                                  <option key={m.material_id} value={m.material_id}>{m.material_name} ({m.material_code})</option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="p-2">
+                              <input
+                                type="text"
+                                value={row.batch_number}
+                                onChange={(e) => {
+                                  const next = [...grnForm.items];
+                                  next[idx].batch_number = e.target.value;
+                                  setGrnForm({ ...grnForm, items: next });
+                                }}
+                                className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                              />
+                            </td>
+                            <td className="p-2">
+                              <input
+                                type="number" min="0.01" step="0.01" required
+                                value={row.received_quantity}
+                                onChange={(e) => {
+                                  const next = [...grnForm.items];
+                                  next[idx].received_quantity = e.target.value;
+                                  setGrnForm({ ...grnForm, items: next });
+                                }}
+                                className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono"
+                              />
+                            </td>
+                            <td className="p-2">
+                              <input
+                                type="number" min="0" step="0.01"
+                                value={row.free_quantity}
+                                onChange={(e) => {
+                                  const next = [...grnForm.items];
+                                  next[idx].free_quantity = e.target.value;
+                                  setGrnForm({ ...grnForm, items: next });
+                                }}
+                                className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono"
+                              />
+                            </td>
+                            <td className="p-2">
+                              <input
+                                type="number" min="0" step="0.01"
+                                value={row.unit_cost}
+                                onChange={(e) => {
+                                  const next = [...grnForm.items];
+                                  next[idx].unit_cost = e.target.value;
+                                  setGrnForm({ ...grnForm, items: next });
+                                }}
+                                className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono"
+                              />
+                            </td>
+                            <td className="p-2">
+                              <input
+                                type="number" min="0" step="0.01"
+                                value={row.gst_rate}
+                                onChange={(e) => {
+                                  const next = [...grnForm.items];
+                                  next[idx].gst_rate = e.target.value;
+                                  setGrnForm({ ...grnForm, items: next });
+                                }}
+                                className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono"
+                              />
+                            </td>
+                            <td className="p-2 text-right font-bold text-slate-900 font-mono">
+                              ₹{(taxable + taxAmt).toFixed(2)}
+                            </td>
+                            <td className="p-2 text-center">
+                              {grnForm.items.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setGrnForm({ ...grnForm, items: grnForm.items.filter((_, i) => i !== idx) })}
+                                  className="p-1 text-rose-500 hover:bg-rose-50 rounded"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+                  <button
+                    type="button"
+                    onClick={() => setGrnForm({
+                      ...grnForm,
+                      items: [...grnForm.items, { raw_material_id: '', batch_number: generateBatchCode(), received_quantity: 1, free_quantity: 0, unit_cost: '', gst_rate: 18, warehouse_location: 'Main Store' }]
+                    })}
+                    className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold inline-flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add Material Row
+                  </button>
+
+                  <div className="flex items-center gap-4 bg-blue-50/70 border border-blue-100 px-4 py-2.5 rounded-xl text-xs">
+                    <div><span className="text-slate-500">Taxable Purchase:</span> <strong className="font-mono text-slate-900">₹{grnTotals.taxable.toFixed(2)}</strong></div>
+                    <div><span className="text-slate-500">Input GST Credit:</span> <strong className="font-mono text-emerald-700">₹{grnTotals.tax.toFixed(2)}</strong></div>
+                    <div><span className="text-slate-500">Total Payable:</span> <strong className="font-mono text-blue-700 text-sm">₹{grnTotals.grand.toFixed(2)}</strong></div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Remarks / Narration</label>
+                    <input
+                      type="text"
+                      value={grnForm.remarks}
+                      onChange={(e) => setGrnForm({ ...grnForm, remarks: e.target.value })}
+                      placeholder="Goods received note remarks"
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                    />
+                  </div>
+                  <div className="flex items-end justify-end">
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50"
+                    >
+                      {submitting ? 'Posting GRN & Bill...' : 'Post GRN Inward & Auto Purchase Bill'}
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Pending GRN (Optional)</label>
+                    <select
+                      value={purchaseBillForm.grn_id}
+                      onChange={(e) => {
+                        const grn = pendingGrns.find(g => String(g.id) === String(e.target.value));
+                        setPurchaseBillForm(p => ({
+                          ...p,
+                          grn_id: e.target.value,
+                          vendor_id: grn?.vendor_id ? String(grn.vendor_id) : p.vendor_id,
+                          supplier_invoice_number: grn?.invoice_number || p.supplier_invoice_number
+                        }));
+                      }}
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                    >
+                      <option value="">Manual Bill Entry</option>
+                      {pendingGrns.map(g => (
+                        <option key={g.id} value={g.id}>{g.grn_number} - {g.vendor_name}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Supplier *</label>
+                    <select
+                      required
+                      value={purchaseBillForm.vendor_id}
+                      onChange={(e) => setPurchaseBillForm({ ...purchaseBillForm, vendor_id: e.target.value })}
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                    >
+                      <option value="">Select Supplier...</option>
+                      {supplierParties.map(s => (
+                        <option key={s.party_id} value={s.vendor_profile_id || s.existing_vendor_id || s.party_id}>
+                          {s.party_name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Supplier Bill # *</label>
+                    <input
+                      type="text" required
+                      value={purchaseBillForm.supplier_invoice_number}
+                      onChange={(e) => setPurchaseBillForm({ ...purchaseBillForm, supplier_invoice_number: e.target.value })}
+                      placeholder="BILL-001"
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Bill Date</label>
+                    <input
+                      type="date"
+                      value={purchaseBillForm.supplier_invoice_date}
+                      onChange={(e) => setPurchaseBillForm({ ...purchaseBillForm, supplier_invoice_date: e.target.value })}
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                    />
+                  </div>
+                </div>
+
+                {!purchaseBillForm.grn_id && (
+                  <div className="border border-slate-200 rounded-xl overflow-x-auto">
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                        <tr>
+                          <th className="p-2.5">Material</th>
+                          <th className="p-2.5 w-24 text-right">Qty</th>
+                          <th className="p-2.5 w-28 text-right">Rate (₹)</th>
+                          <th className="p-2.5 w-24 text-right">GST %</th>
+                          <th className="p-2.5 w-28 text-right">Total</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {purchaseBillForm.items.map((it, idx) => (
+                          <tr key={idx}>
+                            <td className="p-2">
+                              <select
+                                value={it.raw_material_id}
+                                onChange={(e) => {
+                                  const mat = rawMaterialsList.find(m => String(m.material_id) === String(e.target.value));
+                                  const next = [...purchaseBillForm.items];
+                                  next[idx] = { ...next[idx], raw_material_id: e.target.value, unit_rate: mat?.unit_price || 0, tax_rate: mat?.gst_rate ?? 18 };
+                                  setPurchaseBillForm({ ...purchaseBillForm, items: next });
+                                }}
+                                className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"
+                              >
+                                <option value="">Select Material...</option>
+                                {rawMaterialsList.map(m => <option key={m.material_id} value={m.material_id}>{m.material_name}</option>)}
+                              </select>
+                            </td>
+                            <td className="p-2">
+                              <input type="number" min="1" step="0.01" value={it.quantity} onChange={(e) => { const n = [...purchaseBillForm.items]; n[idx].quantity = e.target.value; setPurchaseBillForm({ ...purchaseBillForm, items: n }); }} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono" />
+                            </td>
+                            <td className="p-2">
+                              <input type="number" min="0" step="0.01" value={it.unit_rate} onChange={(e) => { const n = [...purchaseBillForm.items]; n[idx].unit_rate = e.target.value; setPurchaseBillForm({ ...purchaseBillForm, items: n }); }} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono" />
+                            </td>
+                            <td className="p-2">
+                              <input type="number" min="0" step="0.01" value={it.tax_rate} onChange={(e) => { const n = [...purchaseBillForm.items]; n[idx].tax_rate = e.target.value; setPurchaseBillForm({ ...purchaseBillForm, items: n }); }} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono" />
+                            </td>
+                            <td className="p-2 text-right font-bold font-mono">
+                              ₹{round2((parseFloat(it.quantity) || 0) * (parseFloat(it.unit_rate) || 0) * (1 + (parseFloat(it.tax_rate) || 0) / 100)).toFixed(2)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                <div className="flex justify-between items-center pt-2">
+                  <div className="text-xs text-slate-600">
+                    Bill Total: <strong className="font-mono text-slate-900">₹{directBillTotals.net.toFixed(2)}</strong>
+                  </div>
+                  <button type="submit" disabled={submitting} className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50">
+                    {submitting ? 'Posting Bill...' : 'Post Purchase Bill Voucher'}
+                  </button>
+                </div>
+              </>
+            )}
+          </form>
+        )}
+
+        {/* --------------------------------------------------------------- */}
+        {/* F8: SALES OUTWARD                                               */}
+        {/* --------------------------------------------------------------- */}
+        {activeMode === 'SALES_OUTWARD' && (
+          <form onSubmit={handleSubmitSales} className="p-6 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                  <Receipt className="w-5 h-5 text-indigo-600" />
+                  Sales Outward / Tax Invoice Voucher (F8)
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Bill customer on credit or collect immediately. GST tax is strictly separated into Duties &amp; Taxes Liability, never added to Profit.
+                </p>
+              </div>
+              <label className="flex items-center gap-2 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-xl text-xs font-bold text-emerald-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={salesForm.collect_immediately}
+                  onChange={(e) => setSalesForm({ ...salesForm, collect_immediately: e.target.checked })}
+                  className="rounded accent-emerald-600"
+                />
+                Collect Payment Immediately (Cash / Bank Sale)
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Customer *</label>
+                <select
+                  required
+                  value={salesForm.customer_id}
+                  onChange={(e) => setSalesForm({ ...salesForm, customer_id: e.target.value })}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                >
+                  <option value="">Select Customer...</option>
+                  {customerParties.map(c => (
+                    <option key={c.customer_id} value={c.customer_id}>{c.party_name || c.trade_name}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Invoice Date</label>
+                <input
+                  type="date"
+                  value={salesForm.invoice_date}
+                  onChange={(e) => setSalesForm({ ...salesForm, invoice_date: e.target.value })}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Due Date</label>
+                <input
+                  type="date"
+                  value={salesForm.due_date}
+                  onChange={(e) => setSalesForm({ ...salesForm, due_date: e.target.value })}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Freight / Other Charges (₹)</label>
+                <input
+                  type="number" min="0" step="0.01"
+                  value={salesForm.freight_charges}
+                  onChange={(e) => setSalesForm({ ...salesForm, freight_charges: e.target.value })}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            {salesForm.collect_immediately && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-4 bg-emerald-50/50 border border-emerald-200 rounded-xl">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Deposit Mode</label>
+                  <select
+                    value={salesForm.payment_mode}
+                    onChange={(e) => setSalesForm({ ...salesForm, payment_mode: e.target.value, instrument_type: e.target.value === 'CASH' ? 'CASH' : 'NEFT' })}
+                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs"
+                  >
+                    <option value="BANK">Bank Account</option>
+                    <option value="CASH">Cash in Hand</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    {salesForm.payment_mode === 'BANK' ? 'Bank Account *' : 'Cash Ledger *'}
+                  </label>
+                  {salesForm.payment_mode === 'BANK' ? (
+                    <select
+                      value={salesForm.bank_account_id}
+                      onChange={(e) => setSalesForm({ ...salesForm, bank_account_id: e.target.value })}
+                      className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs"
+                    >
+                      {bankAccounts.map(b => <option key={b.bank_account_id} value={b.bank_account_id}>{b.bank_name} - {b.account_number}</option>)}
+                    </select>
+                  ) : (
+                    <select
+                      value={salesForm.payment_ledger_id}
+                      onChange={(e) => setSalesForm({ ...salesForm, payment_ledger_id: e.target.value })}
+                      className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs"
+                    >
+                      {cashLedgers.map(c => <option key={c.ledger_id} value={c.ledger_id}>{c.ledger_name}</option>)}
+                    </select>
+                  )}
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Ref / UTR Number</label>
+                  <input
+                    type="text"
+                    value={salesForm.instrument_reference_number}
+                    onChange={(e) => setSalesForm({ ...salesForm, instrument_reference_number: e.target.value })}
+                    placeholder="Optional"
+                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-mono"
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Sales Line Items Table */}
+            <div className="border border-slate-200 rounded-xl overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                  <tr>
+                    <th className="p-2.5 w-28">Type</th>
+                    <th className="p-2.5">Product / Service *</th>
+                    <th className="p-2.5 w-20 text-right">Qty *</th>
+                    <th className="p-2.5 w-28 text-right">Rate (₹)</th>
+                    <th className="p-2.5 w-20 text-right">Disc %</th>
+                    <th className="p-2.5 w-24 text-right">GST %</th>
+                    <th className="p-2.5 w-28 text-right">Total</th>
+                    <th className="p-2.5 w-10"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {salesForm.items.map((row, idx) => {
+                    const lineTaxable = round2((parseFloat(row.quantity) || 0) * (parseFloat(row.unit_rate) || 0) * (1 - (parseFloat(row.discount_percentage) || 0) / 100));
+                    const lineTax = round2(lineTaxable * ((parseFloat(row.tax_rate) || 0) / 100));
+                    return (
+                      <tr key={idx}>
+                        <td className="p-2">
+                          <select
+                            value={row.item_type}
+                            onChange={(e) => {
+                              const next = [...salesForm.items];
+                              next[idx] = { ...next[idx], item_type: e.target.value, product_id: '', service_id: '', unit_rate: 0 };
+                              setSalesForm({ ...salesForm, items: next });
+                            }}
+                            className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-semibold"
+                          >
+                            <option value="PRODUCT">Product</option>
+                            <option value="SERVICE">Service</option>
+                          </select>
+                        </td>
+                        <td className="p-2">
+                          {row.item_type === 'SERVICE' ? (
+                            <select
+                              required
+                              value={row.service_id}
+                              onChange={(e) => {
+                                const srv = servicesList.find(s => String(s.service_id) === String(e.target.value));
+                                const next = [...salesForm.items];
+                                next[idx] = { ...next[idx], service_id: e.target.value, unit_rate: parseFloat(srv?.service_charge || srv?.selling_price || 0), tax_rate: parseFloat(srv?.gst_rate ?? 18) };
+                                setSalesForm({ ...salesForm, items: next });
+                              }}
+                              className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"
+                            >
+                              <option value="">Select Service...</option>
+                              {servicesList.map(s => <option key={s.service_id} value={s.service_id}>{s.service_name}</option>)}
+                            </select>
+                          ) : (
+                            <select
+                              required
+                              value={row.product_id}
+                              onChange={(e) => {
+                                const prod = productsList.find(p => String(p.product_id) === String(e.target.value));
+                                const next = [...salesForm.items];
+                                next[idx] = { ...next[idx], product_id: e.target.value, unit_rate: parseFloat(prod?.selling_price || 0), tax_rate: parseFloat(prod?.gst_rate ?? 18) };
+                                setSalesForm({ ...salesForm, items: next });
+                              }}
+                              className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"
+                            >
+                              <option value="">Select Product...</option>
+                              {productsList.map(p => <option key={p.product_id} value={p.product_id}>{p.product_name} ({p.product_code})</option>)}
+                            </select>
+                          )}
+                        </td>
+                        <td className="p-2">
+                          <input type="number" min="0.01" step="0.01" required value={row.quantity} onChange={(e) => { const n = [...salesForm.items]; n[idx].quantity = e.target.value; setSalesForm({ ...salesForm, items: n }); }} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono" />
+                        </td>
+                        <td className="p-2">
+                          <input type="number" min="0" step="0.01" value={row.unit_rate} onChange={(e) => { const n = [...salesForm.items]; n[idx].unit_rate = e.target.value; setSalesForm({ ...salesForm, items: n }); }} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono" />
+                        </td>
+                        <td className="p-2">
+                          <input type="number" min="0" max="100" step="0.01" value={row.discount_percentage} onChange={(e) => { const n = [...salesForm.items]; n[idx].discount_percentage = e.target.value; setSalesForm({ ...salesForm, items: n }); }} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono" />
+                        </td>
+                        <td className="p-2">
+                          <input type="number" min="0" step="0.01" value={row.tax_rate} onChange={(e) => { const n = [...salesForm.items]; n[idx].tax_rate = e.target.value; setSalesForm({ ...salesForm, items: n }); }} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono" />
+                        </td>
+                        <td className="p-2 text-right font-bold font-mono text-slate-900">
+                          ₹{(lineTaxable + lineTax).toFixed(2)}
+                        </td>
+                        <td className="p-2 text-center">
+                          {salesForm.items.length > 1 && (
+                            <button type="button" onClick={() => setSalesForm({ ...salesForm, items: salesForm.items.filter((_, i) => i !== idx) })} className="p-1 text-rose-500 hover:bg-rose-50 rounded">
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+              <button
+                type="button"
+                onClick={() => setSalesForm({
+                  ...salesForm,
+                  items: [...salesForm.items, { item_type: 'PRODUCT', product_id: '', service_id: '', quantity: 1, unit_rate: 0, unit_of_measure: 'PCS', discount_percentage: 0, tax_rate: 18, hsn_sac_code: '' }]
+                })}
+                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold inline-flex items-center gap-1"
+              >
+                <Plus className="w-3.5 h-3.5" /> Add Item Row
+              </button>
+
+              <div className="flex flex-wrap items-center gap-4 bg-indigo-50/70 border border-indigo-100 px-4 py-2.5 rounded-xl text-xs">
+                <div><span className="text-slate-500">Ex-Tax Revenue (Profit):</span> <strong className="font-mono text-emerald-700">₹{(salesTotals.taxable + salesTotals.freight + salesTotals.other).toFixed(2)}</strong></div>
+                <div><span className="text-slate-500">Output GST (Tax Liability):</span> <strong className="font-mono text-amber-700">₹{salesTotals.totalTax.toFixed(2)}</strong></div>
+                <div><span className="text-slate-500">Invoice Total:</span> <strong className="font-mono text-indigo-700 text-sm">₹{salesTotals.net.toFixed(2)}</strong></div>
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={submitting}
+                className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50"
+              >
+                {submitting ? 'Posting Sales Voucher...' : (salesForm.collect_immediately ? 'Post Sales & Collect Immediately' : 'Post Sales Outward Invoice')}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* --------------------------------------------------------------- */}
+        {/* F6: RECEIPT (MONEY COLLECTION)                                  */}
+        {/* --------------------------------------------------------------- */}
+        {activeMode === 'RECEIPT' && (
+          <form onSubmit={handleSubmitReceipt} className="p-6 space-y-5">
+            <div className="border-b border-slate-100 pb-4">
+              <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                <DollarSign className="w-5 h-5 text-emerald-600" />
+                Receipt Voucher — Customer Collection (F6)
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Collect customer payments. Automatically splits ex-tax Sales Income (Profit) from Output GST Tax Liability.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Customer *</label>
+                  <select
+                    required
+                    value={receiptForm.customer_id}
+                    onChange={(e) => setReceiptForm({ ...receiptForm, customer_id: e.target.value, selected_invoice_id: '' })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                  >
+                    <option value="">Select Customer...</option>
+                    {customerParties.map(c => (
+                      <option key={c.customer_id} value={c.customer_id}>{c.party_name || c.trade_name}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Amount Collected (₹) *</label>
+                  <input
+                    type="number" min="0.01" step="0.01" required
+                    value={receiptForm.amount}
+                    onChange={(e) => setReceiptForm({ ...receiptForm, amount: e.target.value })}
+                    placeholder="0.00"
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold font-mono"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button type="button" onClick={() => setReceiptForm({ ...receiptForm, payment_mode: 'BANK', instrument_type: 'NEFT' })} className={`py-2 rounded-xl text-xs font-semibold border ${receiptForm.payment_mode === 'BANK' ? 'bg-indigo-50 border-indigo-300 text-indigo-700' : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
+                    Bank Account
+                  </button>
+                  <button type="button" onClick={() => setReceiptForm({ ...receiptForm, payment_mode: 'CASH', instrument_type: 'CASH' })} className={`py-2 rounded-xl text-xs font-semibold border ${receiptForm.payment_mode === 'CASH' ? 'bg-emerald-50 border-emerald-300 text-emerald-700' : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
+                    Cash in Hand
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    {receiptForm.payment_mode === 'BANK' ? 'Deposit Bank Account *' : 'Cash Ledger *'}
+                  </label>
+                  {receiptForm.payment_mode === 'BANK' ? (
+                    <select value={receiptForm.bank_account_id} onChange={(e) => setReceiptForm({ ...receiptForm, bank_account_id: e.target.value })} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs">
+                      {bankAccounts.map(b => <option key={b.bank_account_id} value={b.bank_account_id}>{b.bank_name} - {b.account_number}</option>)}
+                    </select>
+                  ) : (
+                    <select value={receiptForm.payment_ledger_id} onChange={(e) => setReceiptForm({ ...receiptForm, payment_ledger_id: e.target.value })} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs">
+                      {cashLedgers.map(c => <option key={c.ledger_id} value={c.ledger_id}>{c.ledger_name}</option>)}
+                    </select>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Date</label>
+                    <input type="date" value={receiptForm.settlement_date} onChange={(e) => setReceiptForm({ ...receiptForm, settlement_date: e.target.value })} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs" />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Ref / UTR</label>
+                    <input type="text" value={receiptForm.instrument_reference_number} onChange={(e) => setReceiptForm({ ...receiptForm, instrument_reference_number: e.target.value })} placeholder="UTR / Chq" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono" />
+                  </div>
+                </div>
+              </div>
+
+              <div className="lg:col-span-2 space-y-4">
+                <div className="border border-slate-200 rounded-xl overflow-hidden">
+                  <div className="bg-slate-50 px-4 py-2.5 border-b border-slate-200 text-xs font-bold text-slate-700">
+                    Pending Invoices (Select Bill to Settle)
+                  </div>
+                  {unpaidSalesInvoices.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-400">
+                      {receiptForm.customer_id ? 'No pending unpaid invoices for this customer.' : 'Select a customer to view pending invoices.'}
+                    </div>
+                  ) : (
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-slate-50/70 text-slate-500 border-b border-slate-200">
+                        <tr>
+                          <th className="p-2.5 w-8">Pay</th>
+                          <th className="p-2.5">Invoice #</th>
+                          <th className="p-2.5 text-right">Taxable</th>
+                          <th className="p-2.5 text-right">Total</th>
+                          <th className="p-2.5 text-right">Due</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {unpaidSalesInvoices.map(inv => {
+                          const isSel = String(receiptForm.selected_invoice_id) === String(inv.sales_invoice_id);
+                          return (
+                            <tr key={inv.sales_invoice_id} className={isSel ? 'bg-emerald-50/50' : ''}>
+                              <td className="p-2.5">
+                                <input
+                                  type="radio"
+                                  name="tally-receipt-inv"
+                                  checked={isSel}
+                                  onChange={() => setReceiptForm({
+                                    ...receiptForm,
+                                    selected_invoice_id: String(inv.sales_invoice_id),
+                                    amount: receiptForm.amount || String(parseFloat(inv.outstanding_amount || 0))
+                                  })}
+                                  className="accent-emerald-600"
+                                />
+                              </td>
+                              <td className="p-2.5 font-mono font-bold text-slate-800">{inv.invoice_number}</td>
+                              <td className="p-2.5 text-right font-mono">₹{parseFloat(inv.total_taxable_amount || 0).toFixed(2)}</td>
+                              <td className="p-2.5 text-right font-mono">₹{parseFloat(inv.net_total_amount || 0).toFixed(2)}</td>
+                              <td className="p-2.5 text-right font-mono font-bold text-amber-600">₹{parseFloat(inv.outstanding_amount || 0).toFixed(2)}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+
+                <div className="bg-indigo-50/60 p-4 rounded-xl border border-indigo-100 text-xs font-mono space-y-1">
+                  <div className="font-bold text-indigo-900">Double-Entry Preview (Tax Excluded from Profit):</div>
+                  <div>DR Bank/Cash: ₹{receiptPreview.total.toFixed(2)}</div>
+                  <div className="text-emerald-700 font-bold">CR General Sales Account (Ex-Tax Income/Profit): ₹{receiptPreview.salesRevenue.toFixed(2)}</div>
+                  {receiptPreview.totalTax > 0 && (
+                    <div className="text-amber-700 font-semibold">
+                      CR Output GST Liability (Excluded from Profit): ₹{receiptPreview.totalTax.toFixed(2)}
+                      {' '}(CGST ₹{receiptPreview.cgst.toFixed(2)} + SGST ₹{receiptPreview.sgst.toFixed(2)} + IGST ₹{receiptPreview.igst.toFixed(2)})
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex justify-end">
+                  <button type="submit" disabled={submitting} className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50">
+                    {submitting ? 'Posting Receipt...' : 'Post Receipt Voucher'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </form>
+        )}
+
+        {/* --------------------------------------------------------------- */}
+        {/* F5: PAYMENT (VENDOR OUTWARD SETTLEMENT)                         */}
+        {/* --------------------------------------------------------------- */}
+        {activeMode === 'PAYMENT' && (
+          <form onSubmit={handleSubmitPayment} className="p-6 space-y-5">
+            <div className="border-b border-slate-100 pb-4">
+              <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                <CreditCard className="w-5 h-5 text-amber-600" />
+                Payment Voucher — Supplier Settlement (F5)
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Pay suppliers against Purchase Bills or on account via Bank or Cash.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Supplier *</label>
+                  <select
+                    required
+                    value={paymentForm.vendor_id}
+                    onChange={(e) => setPaymentForm({ ...paymentForm, vendor_id: e.target.value, selected_bill_id: '' })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                  >
+                    <option value="">Select Supplier...</option>
+                    {supplierParties.map(s => (
+                      <option key={s.party_id} value={s.vendor_profile_id || s.existing_vendor_id || s.party_id}>{s.party_name}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Amount (₹) *</label>
+                  <input type="number" min="0.01" step="0.01" required value={paymentForm.amount} onChange={(e) => setPaymentForm({ ...paymentForm, amount: e.target.value })} placeholder="0.00" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold font-mono" />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button type="button" onClick={() => setPaymentForm({ ...paymentForm, payment_mode: 'BANK', instrument_type: 'NEFT' })} className={`py-2 rounded-xl text-xs font-semibold border ${paymentForm.payment_mode === 'BANK' ? 'bg-indigo-50 border-indigo-300 text-indigo-700' : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
+                    Bank Account
+                  </button>
+                  <button type="button" onClick={() => setPaymentForm({ ...paymentForm, payment_mode: 'CASH', instrument_type: 'CASH' })} className={`py-2 rounded-xl text-xs font-semibold border ${paymentForm.payment_mode === 'CASH' ? 'bg-emerald-50 border-emerald-300 text-emerald-700' : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
+                    Cash in Hand
+                  </button>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Pay From Account *</label>
+                  {paymentForm.payment_mode === 'BANK' ? (
+                    <select value={paymentForm.bank_account_id} onChange={(e) => setPaymentForm({ ...paymentForm, bank_account_id: e.target.value })} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs">
+                      {bankAccounts.map(b => <option key={b.bank_account_id} value={b.bank_account_id}>{b.bank_name} (Bal: ₹{parseFloat(b.current_balance || 0).toFixed(2)})</option>)}
+                    </select>
+                  ) : (
+                    <select value={paymentForm.payment_ledger_id} onChange={(e) => setPaymentForm({ ...paymentForm, payment_ledger_id: e.target.value })} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs">
+                      {cashLedgers.map(c => <option key={c.ledger_id} value={c.ledger_id}>{c.ledger_name} (Bal: ₹{parseFloat(c.current_balance || 0).toFixed(2)})</option>)}
+                    </select>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Date</label>
+                    <input type="date" value={paymentForm.payment_date} onChange={(e) => setPaymentForm({ ...paymentForm, payment_date: e.target.value })} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs" />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">UTR / Ref</label>
+                    <input type="text" value={paymentForm.instrument_reference_number} onChange={(e) => setPaymentForm({ ...paymentForm, instrument_reference_number: e.target.value })} placeholder="Ref #" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono" />
+                  </div>
+                </div>
+              </div>
+
+              <div className="lg:col-span-2 space-y-4">
+                <div className="border border-slate-200 rounded-xl overflow-hidden">
+                  <div className="bg-slate-50 px-4 py-2.5 border-b border-slate-200 text-xs font-bold text-slate-700">
+                    Outstanding Supplier Bills (Auto FIFO if none selected)
+                  </div>
+                  {unpaidPurchaseBills.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-400">
+                      {paymentForm.vendor_id ? 'No pending unpaid bills for this supplier.' : 'Select a supplier to view unpaid bills.'}
+                    </div>
+                  ) : (
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-slate-50/70 text-slate-500 border-b border-slate-200">
+                        <tr>
+                          <th className="p-2.5 w-8">Select</th>
+                          <th className="p-2.5">Bill #</th>
+                          <th className="p-2.5 text-right">Bill Total</th>
+                          <th className="p-2.5 text-right">Due</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {unpaidPurchaseBills.map(b => {
+                          const isSel = String(paymentForm.selected_bill_id) === String(b.purchase_invoice_id);
+                          return (
+                            <tr key={b.purchase_invoice_id} className={isSel ? 'bg-amber-50/50' : ''}>
+                              <td className="p-2.5">
+                                <input
+                                  type="radio"
+                                  name="tally-pay-bill"
+                                  checked={isSel}
+                                  onChange={() => setPaymentForm({
+                                    ...paymentForm,
+                                    selected_bill_id: String(b.purchase_invoice_id),
+                                    amount: paymentForm.amount || String(parseFloat(b.outstanding_amount || 0))
+                                  })}
+                                  className="accent-amber-600"
+                                />
+                              </td>
+                              <td className="p-2.5 font-mono font-bold text-slate-800">{b.supplier_invoice_number}</td>
+                              <td className="p-2.5 text-right font-mono">₹{parseFloat(b.net_total_amount || 0).toFixed(2)}</td>
+                              <td className="p-2.5 text-right font-mono font-bold text-rose-600">₹{parseFloat(b.outstanding_amount || 0).toFixed(2)}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+
+                <div className="flex justify-end">
+                  <button type="submit" disabled={submitting} className="px-6 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50">
+                    {submitting ? 'Posting Payment...' : 'Post Payment Voucher'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </form>
+        )}
+
+        {/* --------------------------------------------------------------- */}
+        {/* Alt+F7: STOCK INWARD / OUTWARD & MANUFACTURING JOURNAL         */}
+        {/* --------------------------------------------------------------- */}
+        {activeMode === 'STOCK_MOVEMENT' && (
+          <form onSubmit={handleSubmitStock} className="p-6 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                  <Boxes className="w-5 h-5 text-purple-600" />
+                  Stock Inward / Outward &amp; Manufacturing Journal (Alt+F7)
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Move stock in or out of warehouse bins, or convert Raw Materials into Finished Goods.
+                </p>
+              </div>
+              <div className="flex p-1 bg-slate-100 rounded-xl border border-slate-200 text-xs">
+                <button type="button" onClick={() => setStockSubMode('STOCK_IN')} className={`px-3 py-1.5 rounded-lg font-semibold ${stockSubMode === 'STOCK_IN' ? 'bg-white text-emerald-700 shadow-xs' : 'text-slate-600'}`}>
+                  Stock Inward
+                </button>
+                <button type="button" onClick={() => setStockSubMode('STOCK_OUT')} className={`px-3 py-1.5 rounded-lg font-semibold ${stockSubMode === 'STOCK_OUT' ? 'bg-white text-rose-700 shadow-xs' : 'text-slate-600'}`}>
+                  Stock Outward / Issue
+                </button>
+                <button type="button" onClick={() => setStockSubMode('MFG_JOURNAL')} className={`px-3 py-1.5 rounded-lg font-semibold ${stockSubMode === 'MFG_JOURNAL' ? 'bg-white text-purple-700 shadow-xs' : 'text-slate-600'}`}>
+                  Mfg Stock Conversion
+                </button>
+              </div>
+            </div>
+
+            {stockSubMode === 'MFG_JOURNAL' ? (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <div className="border border-slate-200 rounded-xl p-4 space-y-3">
+                    <div className="text-xs font-bold text-rose-700 uppercase">Source / Consumption (Outward Raw Materials)</div>
+                    {mfgJournalForm.source_items.map((it, idx) => (
+                      <div key={idx} className="grid grid-cols-3 gap-2">
+                        <select
+                          value={it.raw_material_id}
+                          onChange={(e) => {
+                            const mat = rawMaterialsList.find(m => String(m.material_id) === String(e.target.value));
+                            const next = [...mfgJournalForm.source_items];
+                            next[idx] = { ...next[idx], raw_material_id: e.target.value, unit_cost: parseFloat(mat?.unit_price || 0) };
+                            setMfgJournalForm({ ...mfgJournalForm, source_items: next });
+                          }}
+                          className="col-span-1 px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs"
+                        >
+                          <option value="">Material...</option>
+                          {rawMaterialsList.map(m => <option key={m.material_id} value={m.material_id}>{m.material_name}</option>)}
+                        </select>
+                        <input type="number" min="0.01" step="0.01" placeholder="Qty" value={it.quantity} onChange={(e) => { const n = [...mfgJournalForm.source_items]; n[idx].quantity = e.target.value; setMfgJournalForm({ ...mfgJournalForm, source_items: n }); }} className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono text-right" />
+                        <input type="number" min="0" step="0.01" placeholder="Unit Cost" value={it.unit_cost} onChange={(e) => { const n = [...mfgJournalForm.source_items]; n[idx].unit_cost = e.target.value; setMfgJournalForm({ ...mfgJournalForm, source_items: n }); }} className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono text-right" />
+                      </div>
+                    ))}
+                  </div>
+                  <div className="border border-slate-200 rounded-xl p-4 space-y-3">
+                    <div className="text-xs font-bold text-emerald-700 uppercase">Destination / Production (Inward Finished Goods)</div>
+                    {mfgJournalForm.destination_items.map((it, idx) => (
+                      <div key={idx} className="grid grid-cols-3 gap-2">
+                        <select
+                          value={it.product_id}
+                          onChange={(e) => {
+                            const prod = productsList.find(p => String(p.product_id) === String(e.target.value));
+                            const next = [...mfgJournalForm.destination_items];
+                            next[idx] = { ...next[idx], product_id: e.target.value, unit_cost: parseFloat(prod?.cost_price || 0) };
+                            setMfgJournalForm({ ...mfgJournalForm, destination_items: next });
+                          }}
+                          className="col-span-1 px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs"
+                        >
+                          <option value="">Product...</option>
+                          {productsList.map(p => <option key={p.product_id} value={p.product_id}>{p.product_name}</option>)}
+                        </select>
+                        <input type="number" min="0.01" step="0.01" placeholder="Qty" value={it.quantity} onChange={(e) => { const n = [...mfgJournalForm.destination_items]; n[idx].quantity = e.target.value; setMfgJournalForm({ ...mfgJournalForm, destination_items: n }); }} className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono text-right" />
+                        <input type="number" min="0" step="0.01" placeholder="Unit Cost" value={it.unit_cost} onChange={(e) => { const n = [...mfgJournalForm.destination_items]; n[idx].unit_cost = e.target.value; setMfgJournalForm({ ...mfgJournalForm, destination_items: n }); }} className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono text-right" />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex justify-end">
+                  <button type="submit" disabled={submitting} className="px-6 py-2.5 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50">
+                    {submitting ? 'Posting...' : 'Post Stock Conversion Journal'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Raw Material *</label>
+                    <select
+                      required
+                      value={stockMovementForm.material_id}
+                      onChange={(e) => {
+                        const mat = rawMaterialsList.find(m => String(m.material_id) === String(e.target.value));
+                        setStockMovementForm({ ...stockMovementForm, material_id: e.target.value, unit_cost: mat ? String(mat.unit_price || 0) : stockMovementForm.unit_cost });
+                      }}
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                    >
+                      <option value="">Select Material...</option>
+                      {rawMaterialsList.map(m => <option key={m.material_id} value={m.material_id}>{m.material_name} ({m.material_code})</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Quantity *</label>
+                    <input type="number" min="0.01" step="0.01" required value={stockMovementForm.quantity} onChange={(e) => setStockMovementForm({ ...stockMovementForm, quantity: e.target.value })} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono" />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Unit Cost (₹)</label>
+                    <input type="number" min="0" step="0.01" value={stockMovementForm.unit_cost} onChange={(e) => setStockMovementForm({ ...stockMovementForm, unit_cost: e.target.value })} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono" />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Warehouse / Rack</label>
+                    <input type="text" value={stockMovementForm.warehouse_location} onChange={(e) => setStockMovementForm({ ...stockMovementForm, warehouse_location: e.target.value })} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs" />
+                  </div>
+                </div>
+                <div className="flex justify-end">
+                  <button type="submit" disabled={submitting} className={`px-6 py-2.5 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50 ${stockSubMode === 'STOCK_IN' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-rose-600 hover:bg-rose-700'}`}>
+                    {submitting ? 'Recording...' : (stockSubMode === 'STOCK_IN' ? 'Post Stock Inward' : 'Post Stock Outward / Issue')}
+                  </button>
+                </div>
+              </div>
+            )}
+          </form>
+        )}
+
+        {/* --------------------------------------------------------------- */}
+        {/* F7 / F4: ACCOUNTING DOUBLE-ENTRY JOURNAL / CONTRA               */}
+        {/* --------------------------------------------------------------- */}
+        {activeMode === 'ACCOUNTING_VOUCHER' && (
+          <form onSubmit={handleSubmitAccountingVoucher} className="p-6 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                  <ArrowRightLeft className="w-5 h-5 text-slate-700" />
+                  Double-Entry Accounting Voucher (F7 Journal / F4 Contra)
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Post manual Contra (Cash/Bank transfer), Journal Adjustments, Credit Notes, or Debit Notes.
+                </p>
+              </div>
+              <div className="flex gap-1.5 flex-wrap text-xs">
+                {['JOURNAL', 'CONTRA', 'PAYMENT', 'RECEIPT', 'DEBIT_NOTE', 'CREDIT_NOTE'].map(vt => (
+                  <button
+                    key={vt}
+                    type="button"
+                    onClick={() => setAcctVoucherForm({ ...acctVoucherForm, voucher_type_code: vt })}
+                    className={`px-3 py-1.5 rounded-lg font-semibold border ${
+                      acctVoucherForm.voucher_type_code === vt ? 'bg-slate-900 text-white border-slate-900' : 'bg-slate-50 text-slate-600 border-slate-200'
+                    }`}
+                  >
+                    {vt.replace('_', ' ')}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Voucher Date *</label>
+                <input type="date" required value={acctVoucherForm.voucher_date} onChange={(e) => setAcctVoucherForm({ ...acctVoucherForm, voucher_date: e.target.value })} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Reference #</label>
+                <input type="text" value={acctVoucherForm.reference_number} onChange={(e) => setAcctVoucherForm({ ...acctVoucherForm, reference_number: e.target.value })} placeholder="Optional ref" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Narration</label>
+                <input type="text" value={acctVoucherForm.narration} onChange={(e) => setAcctVoucherForm({ ...acctVoucherForm, narration: e.target.value })} placeholder="Entry description" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs" />
+              </div>
+            </div>
+
+            <div className="border border-slate-200 rounded-xl overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                  <tr>
+                    <th className="p-2.5">Account Ledger *</th>
+                    <th className="p-2.5 w-36 text-right">Debit (₹)</th>
+                    <th className="p-2.5 w-36 text-right">Credit (₹)</th>
+                    <th className="p-2.5">Line Narration</th>
+                    <th className="p-2.5 w-10"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {acctVoucherForm.lines.map((l, idx) => (
+                    <tr key={idx}>
+                      <td className="p-2">
+                        <select
+                          value={l.ledger_id}
+                          onChange={(e) => {
+                            const next = [...acctVoucherForm.lines];
+                            next[idx].ledger_id = e.target.value;
+                            setAcctVoucherForm({ ...acctVoucherForm, lines: next });
+                          }}
+                          className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"
+                        >
+                          <option value="">Select Ledger...</option>
+                          {ledgersList.map(led => (
+                            <option key={led.ledger_id} value={led.ledger_id}>{led.ledger_name} ({led.group_name})</option>
+                          ))}
+                        </select>
+                      </td>
+                      <td className="p-2">
+                        <input
+                          type="number" min="0" step="0.01"
+                          value={l.debit_amount}
+                          onChange={(e) => {
+                            const next = [...acctVoucherForm.lines];
+                            next[idx].debit_amount = e.target.value;
+                            if (parseFloat(e.target.value) > 0) next[idx].credit_amount = '';
+                            setAcctVoucherForm({ ...acctVoucherForm, lines: next });
+                          }}
+                          placeholder="0.00"
+                          className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono"
+                        />
+                      </td>
+                      <td className="p-2">
+                        <input
+                          type="number" min="0" step="0.01"
+                          value={l.credit_amount}
+                          onChange={(e) => {
+                            const next = [...acctVoucherForm.lines];
+                            next[idx].credit_amount = e.target.value;
+                            if (parseFloat(e.target.value) > 0) next[idx].debit_amount = '';
+                            setAcctVoucherForm({ ...acctVoucherForm, lines: next });
+                          }}
+                          placeholder="0.00"
+                          className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono"
+                        />
+                      </td>
+                      <td className="p-2">
+                        <input type="text" value={l.narration} onChange={(e) => { const n = [...acctVoucherForm.lines]; n[idx].narration = e.target.value; setAcctVoucherForm({ ...acctVoucherForm, lines: n }); }} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg" />
+                      </td>
+                      <td className="p-2 text-center">
+                        {acctVoucherForm.lines.length > 2 && (
+                          <button type="button" onClick={() => setAcctVoucherForm({ ...acctVoucherForm, lines: acctVoucherForm.lines.filter((_, i) => i !== idx) })} className="p-1 text-rose-500 hover:bg-rose-50 rounded">
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex flex-col sm:flex-row justify-between items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setAcctVoucherForm({ ...acctVoucherForm, lines: [...acctVoucherForm.lines, { ledger_id: '', debit_amount: '', credit_amount: '', narration: '' }] })}
+                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold inline-flex items-center gap-1"
+              >
+                <Plus className="w-3.5 h-3.5" /> Add Voucher Line
+              </button>
+
+              <div className="flex items-center gap-4 text-xs font-mono">
+                <span>Total Dr: <strong>₹{acctTotals.dr.toFixed(2)}</strong></span>
+                <span>Total Cr: <strong>₹{acctTotals.cr.toFixed(2)}</strong></span>
+                <span className={`px-2 py-0.5 rounded-full font-bold ${acctTotals.balanced ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
+                  {acctTotals.balanced ? 'Balanced' : 'Unbalanced'}
+                </span>
+                <button type="submit" disabled={submitting || !acctTotals.balanced} className="px-6 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl font-sans font-bold shadow-sm disabled:opacity-50">
+                  {submitting ? 'Posting...' : `Post ${acctVoucherForm.voucher_type_code}`}
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+      </div>
+
+      {/* ================================================================= */}
+      {/* UNIFIED ALL-IN-ONE VOUCHER & MOVEMENT REGISTER                    */}
+      {/* ================================================================= */}
+      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50/70">
+          <h3 className="text-sm font-bold text-slate-900">Unified Voucher &amp; Stock Register</h3>
+          <div className="flex gap-1.5 flex-wrap text-xs">
+            {[
+              { id: 'vouchers', label: `Accounting Vouchers (${dayBookVouchers.length})` },
+              { id: 'grn', label: `GRN Inwards (${recentGrns.length})` },
+              { id: 'sales', label: `Sales Outward (${recentSales.length})` },
+              { id: 'purchases', label: `Purchase Bills (${recentPurchases.length})` },
+              { id: 'stock', label: `Stock Movements (${recentStockMovements.length})` }
+            ].map(tab => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setRegisterTab(tab.id)}
+                className={`px-3 py-1.5 rounded-lg font-semibold transition ${
+                  registerTab === tab.id ? 'bg-indigo-600 text-white shadow-xs' : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          {registerTab === 'vouchers' && (
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold">
+                <tr>
+                  <th className="p-3">Date</th>
+                  <th className="p-3">Voucher #</th>
+                  <th className="p-3">Type</th>
+                  <th className="p-3">Particulars / Narration</th>
+                  <th className="p-3 text-right">Amount (₹)</th>
+                  <th className="p-3 text-center">Details</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {dayBookVouchers.length === 0 ? (
+                  <tr><td colSpan={6} className="p-8 text-center text-slate-400">No vouchers posted yet.</td></tr>
+                ) : dayBookVouchers.slice(0, 20).map(v => (
+                  <tr key={v.voucher_id} className="hover:bg-slate-50/50">
+                    <td className="p-3 text-slate-500">{new Date(v.voucher_date).toLocaleDateString()}</td>
+                    <td className="p-3 font-mono font-bold text-slate-900">{v.voucher_number}</td>
+                    <td className="p-3"><span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">{v.base_category}</span></td>
+                    <td className="p-3 text-slate-600 max-w-md truncate">{v.particulars} — {v.narration}</td>
+                    <td className="p-3 text-right font-mono font-bold">₹{parseFloat(v.total_debit || 0).toFixed(2)}</td>
+                    <td className="p-3 text-center">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await accountingApi.getVoucherById(v.voucher_id);
+                          setInspectVoucher(res.data?.data);
+                        }}
+                        className="p-1 text-indigo-600 hover:bg-indigo-50 rounded"
+                      >
+                        <Eye className="w-4 h-4" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
+          {registerTab === 'grn' && (
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold">
+                <tr>
+                  <th className="p-3">GRN #</th>
+                  <th className="p-3">Vendor</th>
+                  <th className="p-3">Invoice #</th>
+                  <th className="p-3">Received Date</th>
+                  <th className="p-3 text-right">Value (₹)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {recentGrns.length === 0 ? (
+                  <tr><td colSpan={5} className="p-8 text-center text-slate-400">No GRNs recorded yet.</td></tr>
+                ) : recentGrns.slice(0, 20).map(g => (
+                  <tr key={g.id} className="hover:bg-slate-50/50">
+                    <td className="p-3 font-mono font-bold text-blue-700">{g.grn_number}</td>
+                    <td className="p-3 font-medium text-slate-800">{g.vendor_name}</td>
+                    <td className="p-3 font-mono text-slate-500">{g.invoice_number || '—'}</td>
+                    <td className="p-3 text-slate-500">{g.received_date ? new Date(g.received_date).toLocaleDateString() : '—'}</td>
+                    <td className="p-3 text-right font-mono font-bold">₹{parseFloat(g.total_value || 0).toFixed(2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
+          {registerTab === 'sales' && (
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold">
+                <tr>
+                  <th className="p-3">Invoice #</th>
+                  <th className="p-3">Customer</th>
+                  <th className="p-3 text-right">Taxable</th>
+                  <th className="p-3 text-right">Net Total</th>
+                  <th className="p-3 text-right">Due</th>
+                  <th className="p-3">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {recentSales.length === 0 ? (
+                  <tr><td colSpan={6} className="p-8 text-center text-slate-400">No sales invoices recorded yet.</td></tr>
+                ) : recentSales.slice(0, 20).map(s => (
+                  <tr key={s.sales_invoice_id} className="hover:bg-slate-50/50">
+                    <td className="p-3 font-mono font-bold text-indigo-700">{s.invoice_number}</td>
+                    <td className="p-3 font-medium text-slate-800">{s.customer_name}</td>
+                    <td className="p-3 text-right font-mono">₹{parseFloat(s.total_taxable_amount || 0).toFixed(2)}</td>
+                    <td className="p-3 text-right font-mono font-bold">₹{parseFloat(s.net_total_amount || 0).toFixed(2)}</td>
+                    <td className="p-3 text-right font-mono text-amber-600">₹{parseFloat(s.outstanding_amount || 0).toFixed(2)}</td>
+                    <td className="p-3"><span className="px-2 py-0.5 rounded bg-slate-100 font-semibold">{s.payment_status}</span></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
+          {registerTab === 'purchases' && (
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold">
+                <tr>
+                  <th className="p-3">Entry #</th>
+                  <th className="p-3">Supplier</th>
+                  <th className="p-3">Bill #</th>
+                  <th className="p-3 text-right">Net Total</th>
+                  <th className="p-3 text-right">Due</th>
+                  <th className="p-3">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {recentPurchases.length === 0 ? (
+                  <tr><td colSpan={6} className="p-8 text-center text-slate-400">No purchase bills recorded yet.</td></tr>
+                ) : recentPurchases.slice(0, 20).map(p => (
+                  <tr key={p.purchase_invoice_id} className="hover:bg-slate-50/50">
+                    <td className="p-3 font-mono font-bold text-blue-700">{p.internal_entry_number}</td>
+                    <td className="p-3 font-medium text-slate-800">{p.vendor_trade_name}</td>
+                    <td className="p-3 font-mono text-slate-500">{p.supplier_invoice_number}</td>
+                    <td className="p-3 text-right font-mono font-bold">₹{parseFloat(p.net_total_amount || 0).toFixed(2)}</td>
+                    <td className="p-3 text-right font-mono text-rose-600">₹{parseFloat(p.outstanding_amount || 0).toFixed(2)}</td>
+                    <td className="p-3"><span className="px-2 py-0.5 rounded bg-slate-100 font-semibold">{p.payment_status}</span></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
+          {registerTab === 'stock' && (
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold">
+                <tr>
+                  <th className="p-3">Type</th>
+                  <th className="p-3">Material / Item</th>
+                  <th className="p-3">Batch / Ref</th>
+                  <th className="p-3 text-right">Qty</th>
+                  <th className="p-3 text-right">Total Cost (₹)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {recentStockMovements.length === 0 ? (
+                  <tr><td colSpan={5} className="p-8 text-center text-slate-400">No stock movements recorded yet.</td></tr>
+                ) : recentStockMovements.slice(0, 20).map(m => (
+                  <tr key={m.movement_id} className="hover:bg-slate-50/50">
+                    <td className="p-3"><span className="px-2 py-0.5 rounded bg-purple-50 text-purple-700 font-semibold">{m.movement_type}</span></td>
+                    <td className="p-3 font-medium text-slate-800">{m.material_name || m.asset_name || m.item_type}</td>
+                    <td className="p-3 font-mono text-slate-500">{m.batch_no || m.reference_no || '—'}</td>
+                    <td className="p-3 text-right font-mono">{parseFloat(m.quantity || 0)}</td>
+                    <td className="p-3 text-right font-mono font-bold">₹{parseFloat(m.total_cost || 0).toFixed(2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
+      {/* Inspect Voucher Lines Modal */}
+      {inspectVoucher && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm">
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-2xl overflow-hidden border border-slate-200">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-50/50">
+              <h3 className="text-base font-bold text-slate-900 font-mono">{inspectVoucher.voucher_number} · Double-Entry Lines</h3>
+              <button onClick={() => setInspectVoucher(null)} className="p-1 text-slate-400 hover:text-slate-600 rounded">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-6 space-y-4">
+              <div className="text-xs text-slate-600">{inspectVoucher.narration}</div>
+              <table className="w-full text-xs text-left border border-slate-200 rounded-xl overflow-hidden">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="p-2.5">Ledger</th>
+                    <th className="p-2.5">Narration</th>
+                    <th className="p-2.5 text-right">Debit (₹)</th>
+                    <th className="p-2.5 text-right">Credit (₹)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {inspectVoucher.lines?.map(l => (
+                    <tr key={l.line_id}>
+                      <td className="p-2.5 font-semibold text-slate-800">{l.ledger_name}</td>
+                      <td className="p-2.5 text-slate-500">{l.narration}</td>
+                      <td className="p-2.5 text-right font-mono text-emerald-700">{parseFloat(l.debit_amount) > 0 ? parseFloat(l.debit_amount).toFixed(2) : '—'}</td>
+                      <td className="p-2.5 text-right font-mono text-indigo-700">{parseFloat(l.credit_amount) > 0 ? parseFloat(l.credit_amount).toFixed(2) : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default VoucherEntry;

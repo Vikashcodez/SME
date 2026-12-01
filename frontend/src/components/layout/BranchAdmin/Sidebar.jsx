@@ -14,12 +14,14 @@ const Sidebar = ({ isCollapsed, onToggleCollapse }) => {
       label: 'Overview',
       items: [
         { path: '/branch-dashboard', label: 'Branch Dashboard' },
+        { path: '/branch/voucher-entry', label: 'Tally Voucher Entry' },
         { path: '/branch/data-import-export', label: 'Import & Export Hub' },
       ]
     },
     {
       label: 'Finance & Accounting',
       items: [
+        { path: '/branch/voucher-entry', label: 'Tally Voucher Entry (All)' },
         { path: '/branch/ledger-management', label: 'Ledger & Banking' },
         { path: '/branch/chart-of-accounts', label: 'Chart of Accounts' },
         { path: '/branch/tax-master', label: 'Tax Master' },

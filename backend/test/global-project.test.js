@@ -177,3 +177,16 @@ test('GRN and Spreadsheet Excel import contracts: foreign key resolution and bul
     assert.match(grnPage, /handleBulkImportGrn/);
     assert.match(grnPage, /Import Data/);
 });
+
+test('unified Tally Voucher Entry page supports GRN/Purchase, Sales, Receipt, Payment, Stock In/Out, and Journal/Contra', () => {
+    const voucherPage = read(path.join(frontendSourceRoot, 'pages', 'Commercial', 'VoucherEntry.jsx'));
+    const appSource = read(path.join(frontendSourceRoot, 'App.jsx'));
+    assert.match(voucherPage, /PURCHASE_INWARD/);
+    assert.match(voucherPage, /SALES_OUTWARD/);
+    assert.match(voucherPage, /STOCK_MOVEMENT/);
+    assert.match(voucherPage, /ACCOUNTING_VOUCHER/);
+    assert.match(voucherPage, /RECEIPT/);
+    assert.match(voucherPage, /PAYMENT/);
+    assert.match(appSource, /\/voucher-entry/);
+    assert.match(appSource, /\/branch\/voucher-entry/);
+});

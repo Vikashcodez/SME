@@ -39,6 +39,7 @@ import ProfitAndLoss from './pages/Commercial/ProfitAndLoss';
 import BalanceSheet from './pages/Commercial/BalanceSheet';
 import PurchaseInvoiceManagement from './pages/Commercial/PurchaseInvoiceManagement';
 import ManufacturingJournal from './pages/Commercial/ManufacturingJournal';
+import VoucherEntry from './pages/Commercial/VoucherEntry';
 import Compliance from './pages/Commercial/Compliance';
 import LedgerManagement from './pages/Commercial/LedgerManagement';
 import TaxMaster from './pages/Master Data/TaxMaster';
@@ -106,6 +107,17 @@ const AppContent = () => {
           <ProtectedRoute requiredRole="company_admin">
             <CompanyAdminLayout>
               <DataImportExportHub />
+            </CompanyAdminLayout>
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
+        path="/voucher-entry"
+        element={
+          <ProtectedRoute requiredRole="company_admin">
+            <CompanyAdminLayout>
+              <VoucherEntry />
             </CompanyAdminLayout>
           </ProtectedRoute>
         }
@@ -459,6 +471,17 @@ const AppContent = () => {
           <ProtectedRoute requiredRole="branch_admin">
             <BranchAdminLayout>
               <DataImportExportHub />
+            </BranchAdminLayout>
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
+        path="/branch/voucher-entry"
+        element={
+          <ProtectedRoute requiredRole="branch_admin">
+            <BranchAdminLayout>
+              <VoucherEntry />
             </BranchAdminLayout>
           </ProtectedRoute>
         }

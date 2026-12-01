@@ -12,6 +12,7 @@ const Sidebar = ({ isCollapsed, onToggleCollapse }) => {
       label: 'Overview',
       items: [
         { path: '/company-dashboard', label: 'Dashboard' },
+        { path: '/voucher-entry', label: 'Tally Voucher Entry', badge: 'F4-F9' },
         { path: '/data-import-export', label: 'Import & Export Hub', badge: 'Excel' },
         { path: '/ledger-management', label: 'Ledger & Banking' },
         { path: '/branch', label: 'Branches' },
@@ -35,6 +36,7 @@ const Sidebar = ({ isCollapsed, onToggleCollapse }) => {
     {
       label: 'Commercial & Accounting (Tally)',
       items: [
+        { path: '/voucher-entry', label: 'Tally Voucher Entry (All)' },
         { path: '/sales-invoices', label: 'Sales Invoices & Billing' },
         { path: '/purchase-invoices', label: 'Purchase Invoices & Bills' },
         { path: '/quotations-orders', label: 'Quotations' },
