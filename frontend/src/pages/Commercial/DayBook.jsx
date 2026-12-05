@@ -1,10 +1,13 @@
 import { useState, useEffect, useMemo } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
+import { useFinancialYear } from '../../context/FinancialYearContext';
 import { accounting as accountingApi } from '../../services/api';
 import toast from 'react-hot-toast';
 import {
   BookOpen,
   Calendar,
+  CalendarRange,
   Filter,
   Eye,
   Plus,
@@ -12,11 +15,16 @@ import {
   Printer,
   ArrowDownLeft,
   ArrowUpRight,
+  ArrowLeft,
   CheckCircle2,
   X,
   BarChart3,
   MousePointer2,
-  Edit2
+  Edit2,
+  TrendingUp,
+  Lock,
+  ChevronRight,
+  Settings
 } from 'lucide-react';
 
 const VOUCHER_TYPE_COLORS = {
@@ -49,14 +57,31 @@ const getIncomeAmount = (voucher) => {
 };
 
 const DayBook = () => {
-  const { user } = useAuth();
+  const { user, isBranchAdmin } = useAuth();
+  const { financialYears, activeFY, switchFinancialYear } = useFinancialYear();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const companyId = user?.company_id;
 
-  const [fromDate, setFromDate] = useState(new Date().toISOString().split('T')[0]);
-  const [toDate, setToDate] = useState(new Date().toISOString().split('T')[0]);
+  const urlFy = searchParams.get('fy');
+  const urlFrom = searchParams.get('from');
+  const urlTo = searchParams.get('to');
+  const urlMonth = searchParams.get('month');
+
+  const [viewMode, setViewMode] = useState(urlFrom && urlTo ? 'VOUCHERS' : 'MONTHLY_OVERVIEW'); // 'MONTHLY_OVERVIEW' | 'VOUCHERS'
+  const [selectedFyId, setSelectedFyId] = useState(urlFy || '');
+  const [selectedMonthLabel, setSelectedMonthLabel] = useState(urlMonth || '');
+  const [fromDate, setFromDate] = useState(urlFrom || activeFY?.start_date || new Date().toISOString().split('T')[0]);
+  const [toDate, setToDate] = useState(urlTo || activeFY?.end_date || new Date().toISOString().split('T')[0]);
   const [selectedType, setSelectedType] = useState('');
   const [selectedGraphDate, setSelectedGraphDate] = useState('');
   const [loading, setLoading] = useState(false);
+  const [monthlyLoading, setMonthlyLoading] = useState(false);
+  const [monthlySummary, setMonthlySummary] = useState({
+    financial_year: null,
+    months: [],
+    pnl_overview: null
+  });
   const [dayBookData, setDayBookData] = useState({
     count: 0,
     total_amount: '0.00',
@@ -89,12 +114,50 @@ const DayBook = () => {
   });
   const [ledgersList, setLedgersList] = useState([]);
 
+  const effectiveFyId = selectedFyId || activeFY?.financial_year_id || '';
+  const currentFyObj = useMemo(
+    () => financialYears.find(f => String(f.financial_year_id) === String(effectiveFyId)) || monthlySummary.financial_year || activeFY,
+    [financialYears, effectiveFyId, monthlySummary.financial_year, activeFY]
+  );
+
+  // Sync date range when switching FY without URL lock
+  useEffect(() => {
+    if (activeFY && !selectedFyId && !urlFy) {
+      setSelectedFyId(String(activeFY.financial_year_id));
+      if (!urlFrom && !urlTo && !selectedMonthLabel) {
+        setFromDate(activeFY.start_date);
+        setToDate(activeFY.end_date);
+      }
+    }
+  }, [activeFY]);
+
+  const fetchMonthlyOverview = async () => {
+    if (!companyId) return;
+    try {
+      setMonthlyLoading(true);
+      const res = await accountingApi.getDayBookMonthlySummary({
+        company_id: companyId,
+        financial_year_id: effectiveFyId || undefined,
+        voucher_type: selectedType || undefined
+      });
+      if (res.data?.data) {
+        setMonthlySummary(res.data.data);
+      }
+    } catch (err) {
+      console.error(err);
+      toast.error('Failed to load Financial Year monthly overview');
+    } finally {
+      setMonthlyLoading(false);
+    }
+  };
+
   const fetchDayBook = async () => {
     if (!companyId) return;
     try {
       setLoading(true);
       const res = await accountingApi.getDayBook({
         company_id: companyId,
+        financial_year_id: effectiveFyId || undefined,
         from_date: fromDate,
         to_date: toDate,
         voucher_type: selectedType || undefined
@@ -117,14 +180,15 @@ const DayBook = () => {
 
   const fetchChartData = async () => {
     if (!companyId) return;
-    const today = new Date();
-    const financialYearStart = `${today.getMonth() >= 3 ? today.getFullYear() : today.getFullYear() - 1}-04-01`;
+    const fyStart = currentFyObj?.start_date || `${new Date().getMonth() >= 3 ? new Date().getFullYear() : new Date().getFullYear() - 1}-04-01`;
+    const fyEnd = currentFyObj?.end_date || new Date().toISOString().split('T')[0];
 
     try {
       const res = await accountingApi.getDayBook({
         company_id: companyId,
-        from_date: financialYearStart,
-        to_date: today.toISOString().split('T')[0],
+        financial_year_id: effectiveFyId || undefined,
+        from_date: fyStart,
+        to_date: fyEnd,
         voucher_type: selectedType || undefined
       });
       setChartVouchers(res.data.data?.vouchers || []);
@@ -147,15 +211,46 @@ const DayBook = () => {
 
   useEffect(() => {
     fetchDayBook();
-  }, [companyId, fromDate, toDate, selectedType]);
+  }, [companyId, fromDate, toDate, selectedType, effectiveFyId]);
 
   useEffect(() => {
     fetchChartData();
-  }, [companyId, selectedType]);
+    fetchMonthlyOverview();
+  }, [companyId, selectedType, effectiveFyId]);
 
   useEffect(() => {
     fetchLedgers();
   }, [companyId]);
+
+  const handleSelectFinancialYear = async (fyId) => {
+    const chosen = financialYears.find(f => String(f.financial_year_id) === String(fyId));
+    setSelectedFyId(String(fyId));
+    setSelectedMonthLabel('');
+    setSelectedGraphDate('');
+    if (chosen) {
+      setFromDate(chosen.start_date);
+      setToDate(chosen.end_date);
+    }
+    await switchFinancialYear(fyId, true);
+  };
+
+  const handleDrillDownMonth = (month) => {
+    setFromDate(month.start_date);
+    setToDate(month.end_date);
+    setSelectedMonthLabel(month.month_label);
+    setSelectedGraphDate('');
+    setViewMode('VOUCHERS');
+  };
+
+  const handleOpenFullYearVouchers = () => {
+    if (currentFyObj) {
+      setFromDate(currentFyObj.start_date);
+      setToDate(currentFyObj.end_date);
+    }
+    setSelectedMonthLabel(currentFyObj ? `${currentFyObj.year_label} (Full Year)` : 'Full Year');
+    setSelectedGraphDate('');
+    setViewMode('VOUCHERS');
+  };
 
   const handleOpenVoucherModal = async (v) => {
     try {
@@ -207,6 +302,7 @@ const DayBook = () => {
       });
       fetchDayBook();
       fetchChartData();
+      fetchMonthlyOverview();
     } catch (err) {
       console.error(err);
       toast.error(err.response?.data?.message || 'Failed to create voucher');
@@ -284,6 +380,7 @@ const DayBook = () => {
       setEditVoucherForm(null);
       fetchDayBook();
       fetchChartData();
+      fetchMonthlyOverview();
     } catch (err) {
       console.error(err);
       toast.error(err.response?.data?.message || 'Failed to update voucher');
@@ -346,6 +443,12 @@ const DayBook = () => {
   const activeDailyBalances = selectedGraphDate ? chartDailyBalances : (dayBookData.daily_balances || []);
   const selectedDailyBalance = activeDailyBalances.find((balance) => balance.date === selectedGraphDate);
   const chartMax = Math.max(...dailySummaries.flatMap((summary) => [summary.income, summary.expense]), 1);
+  const monthlyChartMax = Math.max(
+    ...(monthlySummary.months || []).flatMap((m) => [parseFloat(m.income) || 0, parseFloat(m.expense) || 0]),
+    1
+  );
+  const fyConfigRoute = isBranchAdmin ? '/branch/financial-year' : '/financial-year';
+  const plRoute = isBranchAdmin ? '/branch/profit-and-loss' : '/profit-and-loss';
   const formatDate = (date) => new Date(`${date}T00:00:00`).toLocaleDateString('en-IN', {
     day: '2-digit',
     month: 'short'
@@ -353,70 +456,84 @@ const DayBook = () => {
 
   return (
     <div className="p-4 sm:p-5 max-w-7xl mx-auto space-y-4">
-      {/* Header */}
-      <div className="bg-white rounded-xl border border-slate-200 shadow-sm">
-        <div className="px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      {/* Header & Tally Gateway Financial Year Controls */}
+      <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div className="px-4 py-3 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div className="p-2 bg-indigo-50 text-indigo-600 rounded-lg">
               <BookOpen className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-lg font-bold text-slate-900">Day Book</h1>
-                <span className="hidden sm:inline-flex px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h1 className="text-lg font-bold text-slate-900">Tally Gateway · Day Book</h1>
+                <span className="inline-flex px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide">
                   Double-entry verified
                 </span>
+                {currentFyObj && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-[10px] font-bold border border-indigo-200">
+                    <CalendarRange className="w-3 h-3" />
+                    {currentFyObj.year_label}
+                  </span>
+                )}
               </div>
-              <p className="text-xs text-slate-500">Daily transaction register</p>
+              <p className="text-xs text-slate-500">
+                {viewMode === 'MONTHLY_OVERVIEW'
+                  ? 'Financial Year monthly Income, Expense & Profit overview — click any month to open Day Book entries'
+                  : `Showing transactions${selectedMonthLabel ? ` · ${selectedMonthLabel}` : ''}`}
+              </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-2 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs">
-              <Calendar className="w-3.5 h-3.5 text-slate-400" />
-              <label className="text-slate-400">From</label>
-              <input
-                type="date"
-                value={fromDate}
-                onChange={(e) => {
-                  setFromDate(e.target.value);
-                  setSelectedGraphDate('');
-                }}
-                className="w-[125px] bg-transparent border-none text-slate-700 font-medium focus:outline-none"
-              />
-              <label className="text-slate-400">To</label>
-              <input
-                type="date"
-                value={toDate}
-                min={fromDate}
-                onChange={(e) => {
-                  setToDate(e.target.value);
-                  setSelectedGraphDate('');
-                }}
-                className="w-[125px] bg-transparent border-none text-slate-700 font-medium focus:outline-none"
-              />
-            </div>
+            {/* Financial Year Switcher */}
+            {financialYears.length > 0 && (
+              <div className="flex items-center gap-1.5 px-2.5 py-1.5 bg-indigo-50/70 border border-indigo-200 rounded-lg text-xs">
+                <CalendarRange className="w-3.5 h-3.5 text-indigo-600" />
+                <span className="text-indigo-500 font-semibold">FY:</span>
+                <select
+                  value={effectiveFyId}
+                  onChange={(e) => handleSelectFinancialYear(e.target.value)}
+                  className="bg-transparent font-bold text-indigo-900 focus:outline-none cursor-pointer"
+                >
+                  {financialYears.map((fy) => (
+                    <option key={fy.financial_year_id} value={fy.financial_year_id}>
+                      {fy.year_label} ({fy.start_date} → {fy.end_date}){fy.is_current ? ' ★ Active' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
-            <div className="flex items-center gap-2 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs">
-              <Filter className="w-3.5 h-3.5 text-slate-400" />
-              <select
-                value={selectedType}
-                onChange={(e) => {
-                  setSelectedType(e.target.value);
-                  setSelectedGraphDate('');
-                }}
-                className="max-w-[145px] bg-transparent border-none text-slate-700 font-medium focus:outline-none"
+            <button
+              type="button"
+              onClick={() => navigate(fyConfigRoute)}
+              className="flex items-center gap-1 px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition"
+              title="Configure Financial Years & Period Locks"
+            >
+              <Settings className="w-3.5 h-3.5" />
+              Configure FY
+            </button>
+
+            {/* View Switcher: Monthly P&L Overview vs Detailed Vouchers */}
+            <div className="flex p-0.5 bg-slate-100 rounded-lg border border-slate-200 text-xs">
+              <button
+                type="button"
+                onClick={() => setViewMode('MONTHLY_OVERVIEW')}
+                className={`px-2.5 py-1 rounded-md font-semibold transition ${
+                  viewMode === 'MONTHLY_OVERVIEW' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600'
+                }`}
               >
-                <option value="">All Voucher Types</option>
-                <option value="VCH-SALES">Sales Invoice</option>
-                <option value="VCH-PURCHASE">Purchase Invoice</option>
-                <option value="VCH-RECEIPT">Receipt Voucher</option>
-                <option value="VCH-PAYMENT">Payment Voucher</option>
-                <option value="VCH-CONTRA">Contra Voucher</option>
-                <option value="VCH-JOURNAL">Journal Voucher</option>
-                <option value="VCH-CRNOTE">Credit Note</option>
-                <option value="VCH-DRNOTE">Debit Note</option>
-              </select>
+                Monthly P&amp;L Overview
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('VOUCHERS')}
+                className={`px-2.5 py-1 rounded-md font-semibold transition ${
+                  viewMode === 'VOUCHERS' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                Day Book Details
+              </button>
             </div>
 
             <button
@@ -436,7 +553,317 @@ const DayBook = () => {
             </button>
           </div>
         </div>
+
+        {/* Filter Sub-bar (Date Range + Voucher Type) */}
+        <div className="px-4 py-2.5 bg-slate-50/70 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            {viewMode === 'VOUCHERS' && (
+              <button
+                type="button"
+                onClick={() => setViewMode('MONTHLY_OVERVIEW')}
+                className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-slate-200 hover:bg-indigo-50 hover:text-indigo-700 rounded-lg font-semibold text-slate-700 transition"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Back to FY Months
+              </button>
+            )}
+            <div className="flex items-center gap-2 px-2.5 py-1 bg-white border border-slate-200 rounded-lg">
+              <Calendar className="w-3.5 h-3.5 text-slate-400" />
+              <label className="text-slate-400">From</label>
+              <input
+                type="date"
+                value={fromDate}
+                onChange={(e) => {
+                  setFromDate(e.target.value);
+                  setSelectedGraphDate('');
+                  setSelectedMonthLabel('');
+                  setViewMode('VOUCHERS');
+                }}
+                className="w-[120px] bg-transparent border-none text-slate-700 font-medium focus:outline-none"
+              />
+              <label className="text-slate-400">To</label>
+              <input
+                type="date"
+                value={toDate}
+                min={fromDate}
+                onChange={(e) => {
+                  setToDate(e.target.value);
+                  setSelectedGraphDate('');
+                  setSelectedMonthLabel('');
+                  setViewMode('VOUCHERS');
+                }}
+                className="w-[120px] bg-transparent border-none text-slate-700 font-medium focus:outline-none"
+              />
+            </div>
+
+            <div className="flex items-center gap-2 px-2.5 py-1 bg-white border border-slate-200 rounded-lg">
+              <Filter className="w-3.5 h-3.5 text-slate-400" />
+              <select
+                value={selectedType}
+                onChange={(e) => {
+                  setSelectedType(e.target.value);
+                  setSelectedGraphDate('');
+                }}
+                className="max-w-[155px] bg-transparent border-none text-slate-700 font-medium focus:outline-none"
+              >
+                <option value="">All Voucher Types</option>
+                <option value="VCH-SALES">Sales Invoice</option>
+                <option value="VCH-PURCHASE">Purchase Invoice</option>
+                <option value="VCH-RECEIPT">Receipt Voucher</option>
+                <option value="VCH-PAYMENT">Payment Voucher</option>
+                <option value="VCH-CONTRA">Contra Voucher</option>
+                <option value="VCH-JOURNAL">Journal Voucher</option>
+                <option value="VCH-CRNOTE">Credit Note</option>
+                <option value="VCH-DRNOTE">Debit Note</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleOpenFullYearVouchers}
+              className="px-2.5 py-1 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg font-semibold text-slate-700"
+            >
+              View All FY Vouchers ({monthlySummary.pnl_overview?.total_vouchers ?? 0})
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate(plRoute)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 text-emerald-700 rounded-lg font-semibold"
+            >
+              <TrendingUp className="w-3.5 h-3.5" />
+              Full P&amp;L Statement
+            </button>
+          </div>
+        </div>
       </div>
+
+      {/* ================================================================= */}
+      {/* VIEW 1: TALLY FINANCIAL YEAR MONTHLY P&L OVERVIEW (DEFAULT)       */}
+      {/* ================================================================= */}
+      {viewMode === 'MONTHLY_OVERVIEW' && (
+        <div className="space-y-4">
+          {/* Financial Year Income & Expense Overview KPI Strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="bg-white p-4 rounded-xl border border-slate-200/80 shadow-sm">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                FY Total Income (Ex-Tax)
+              </p>
+              <p className="text-2xl font-bold text-emerald-600 mt-1 font-mono">
+                ₹{parseFloat(monthlySummary.pnl_overview?.total_income || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+              </p>
+              <p className="text-[11px] text-slate-400 mt-1">
+                {currentFyObj?.year_label || 'Active FY'} · Direct &amp; Indirect Income
+              </p>
+            </div>
+
+            <div className="bg-white p-4 rounded-xl border border-slate-200/80 shadow-sm">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                FY Total Expense
+              </p>
+              <p className="text-2xl font-bold text-rose-600 mt-1 font-mono">
+                ₹{parseFloat(monthlySummary.pnl_overview?.total_expense || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+              </p>
+              <p className="text-[11px] text-slate-400 mt-1">
+                Purchases, Direct &amp; Indirect Expenses
+              </p>
+            </div>
+
+            <div className="bg-white p-4 rounded-xl border border-slate-200/80 shadow-sm">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                Operating Profit / (Loss)
+              </p>
+              <p className={`text-2xl font-bold mt-1 font-mono ${monthlySummary.pnl_overview?.is_operating_profit !== false ? 'text-indigo-700' : 'text-rose-700'}`}>
+                ₹{parseFloat(monthlySummary.pnl_overview?.operating_net_profit || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+              </p>
+              <p className="text-[11px] text-slate-400 mt-1">
+                Income − Expense (Excludes GST Tax)
+              </p>
+            </div>
+
+            <div className="bg-white p-4 rounded-xl border border-slate-200/80 shadow-sm">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                GST &amp; Closing Stock Info
+              </p>
+              <p className="text-lg font-bold text-slate-900 mt-1 font-mono">
+                Stock: ₹{parseFloat(monthlySummary.pnl_overview?.closing_stock || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+              </p>
+              <p className="text-[11px] text-amber-700 font-medium mt-1">
+                Output GST: ₹{parseFloat(monthlySummary.pnl_overview?.output_gst_collected || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+              </p>
+            </div>
+          </div>
+
+          {/* 12-Month Interactive Bar Chart (Income vs Expense) */}
+          <div className="bg-white rounded-xl border border-slate-200/80 shadow-sm overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h2 className="font-bold text-slate-900 text-sm flex items-center gap-2">
+                  <BarChart3 className="w-4 h-4 text-indigo-600" />
+                  Month-wise Profit &amp; Loss Overview ({currentFyObj?.year_label || 'Financial Year'})
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Click any month bar or table row below to drill straight into that month&apos;s Day Book vouchers
+                </p>
+              </div>
+              <div className="flex items-center gap-3 text-xs font-semibold">
+                <span className="flex items-center gap-1.5 text-emerald-700">
+                  <span className="w-2.5 h-2.5 rounded-sm bg-emerald-500" /> Income
+                </span>
+                <span className="flex items-center gap-1.5 text-rose-700">
+                  <span className="w-2.5 h-2.5 rounded-sm bg-rose-500" /> Expense
+                </span>
+              </div>
+            </div>
+
+            <div className="p-4">
+              {monthlyLoading ? (
+                <div className="h-44 flex items-center justify-center text-xs text-slate-400">
+                  <RefreshCw className="w-5 h-5 animate-spin mr-2 text-indigo-600" />
+                  Loading financial year monthly summary...
+                </div>
+              ) : (monthlySummary.months || []).length === 0 ? (
+                <div className="h-36 flex items-center justify-center text-sm text-slate-400">
+                  No accounting months configured for this Financial Year.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <div className="min-w-[680px]">
+                    <div className="h-44 flex items-end gap-2 border-b border-slate-200 px-2">
+                      {(monthlySummary.months || []).map((m) => {
+                        const inc = parseFloat(m.income) || 0;
+                        const exp = parseFloat(m.expense) || 0;
+                        const incH = inc > 0 ? Math.max((inc / monthlyChartMax) * 100, 6) : 0;
+                        const expH = exp > 0 ? Math.max((exp / monthlyChartMax) * 100, 6) : 0;
+                        return (
+                          <button
+                            type="button"
+                            key={m.period_id || m.month_label}
+                            onClick={() => handleDrillDownMonth(m)}
+                            className="group flex-1 h-full flex flex-col justify-end items-center rounded-lg px-1 pt-2 hover:bg-indigo-50/70 transition focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                            title={`${m.month_label} · ${m.voucher_count} vouchers · Income ₹${inc.toLocaleString('en-IN')} · Expense ₹${exp.toLocaleString('en-IN')} · Net ₹${parseFloat(m.net_profit_loss).toLocaleString('en-IN')}`}
+                          >
+                            <div className="flex items-end justify-center gap-1 h-full w-full">
+                              <span
+                                className="w-1/2 max-w-5 rounded-t-sm bg-emerald-500 group-hover:bg-emerald-600 transition-all"
+                                style={{ height: `${incH}%` }}
+                              />
+                              <span
+                                className="w-1/2 max-w-5 rounded-t-sm bg-rose-500 group-hover:bg-rose-600 transition-all"
+                                style={{ height: `${expH}%` }}
+                              />
+                            </div>
+                            <span className="text-[10px] font-semibold text-slate-600 group-hover:text-indigo-700 mt-2 whitespace-nowrap">
+                              {m.month_label.split(' ')[0]}
+                            </span>
+                            <span className="text-[9px] text-slate-400">
+                              {m.voucher_count > 0 ? `${m.voucher_count} vch` : '—'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 12-Month Tally Monthly Summary & P&L Drill-Down Table */}
+          <div className="bg-white rounded-xl border border-slate-200/80 shadow-sm overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 bg-white flex items-center justify-between">
+              <div>
+                <h2 className="font-bold text-slate-900 text-sm">
+                  Tally Monthly Summary · {currentFyObj?.year_label || 'Current Financial Year'}
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Click any month row to open its full Day Book vouchers and double-entry ledger lines
+                </p>
+              </div>
+              <span className="text-xs font-mono text-slate-500">
+                {currentFyObj?.start_date} → {currentFyObj?.end_date}
+              </span>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs sm:text-sm text-slate-600 border-collapse">
+                <thead className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase font-semibold text-slate-500 tracking-wider">
+                  <tr>
+                    <th className="py-3 px-4">Month</th>
+                    <th className="py-3 px-4">Period</th>
+                    <th className="py-3 px-4 text-center">Vouchers</th>
+                    <th className="py-3 px-4 text-right">Income (Cr)</th>
+                    <th className="py-3 px-4 text-right">Expense (Dr)</th>
+                    <th className="py-3 px-4 text-right">Net Profit / (Loss)</th>
+                    <th className="py-3 px-4 text-right">Closing Cash/Bank</th>
+                    <th className="py-3 px-4 text-center">Drill-Down</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {(monthlySummary.months || []).map((m) => {
+                    const netVal = parseFloat(m.net_profit_loss) || 0;
+                    const hasActivity = m.voucher_count > 0 || parseFloat(m.income) !== 0 || parseFloat(m.expense) !== 0;
+                    return (
+                      <tr
+                        key={m.period_id || m.month_label}
+                        onClick={() => handleDrillDownMonth(m)}
+                        className={`cursor-pointer transition ${
+                          hasActivity ? 'hover:bg-indigo-50/70 bg-white' : 'hover:bg-slate-50 bg-slate-50/30 text-slate-400'
+                        }`}
+                      >
+                        <td className="py-3 px-4 font-bold text-slate-900 flex items-center gap-2">
+                          <span>{m.month_label}</span>
+                          {m.is_locked && (
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-semibold">
+                              <Lock className="w-2.5 h-2.5" /> Locked
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-xs text-slate-500">
+                          {m.start_date} → {m.end_date}
+                        </td>
+                        <td className="py-3 px-4 text-center font-semibold">
+                          <span className={`px-2 py-0.5 rounded-full text-xs ${
+                            m.voucher_count > 0 ? 'bg-indigo-50 text-indigo-700' : 'bg-slate-100 text-slate-400'
+                          }`}>
+                            {m.voucher_count}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono font-semibold text-emerald-700">
+                          ₹{parseFloat(m.income || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono font-semibold text-rose-700">
+                          ₹{parseFloat(m.expense || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                        </td>
+                        <td className={`py-3 px-4 text-right font-mono font-bold ${
+                          netVal > 0 ? 'text-emerald-700' : netVal < 0 ? 'text-rose-700' : 'text-slate-400'
+                        }`}>
+                          {netVal < 0 ? '-' : ''}₹{Math.abs(netVal).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono text-xs text-slate-600">
+                          ₹{parseFloat(m.closing_cash_bank || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })} {m.closing_cash_bank_type}
+                        </td>
+                        <td className="py-3 px-4 text-center">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 text-xs font-semibold">
+                            Open <ChevronRight className="w-3.5 h-3.5" />
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* VIEW 2: DETAILED DAY BOOK VOUCHERS (DRILL-DOWN & DAY CHART)      */}
+      {/* ================================================================= */}
+      {viewMode === 'VOUCHERS' && (
+        <>
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -703,6 +1130,8 @@ const DayBook = () => {
           )}
         </div>
       </div>
+      </>
+      )}
 
       {/* Voucher Detail Modal */}
       {isModalOpen && selectedVoucher && (

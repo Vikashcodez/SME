@@ -152,6 +152,8 @@ export const initAccountingSchema = async (dbPool) => {
                 year_label VARCHAR(20) NOT NULL,
                 start_date DATE NOT NULL,
                 end_date DATE NOT NULL,
+                books_beginning_from DATE,
+                is_current BOOLEAN NOT NULL DEFAULT FALSE,
                 is_closed BOOLEAN NOT NULL DEFAULT FALSE,
                 closed_at TIMESTAMP WITH TIME ZONE,
                 closed_by BIGINT REFERENCES employees(employee_id),
@@ -159,6 +161,8 @@ export const initAccountingSchema = async (dbPool) => {
                 CONSTRAINT uq_company_fy_dates UNIQUE (company_id, start_date, end_date),
                 CONSTRAINT uq_company_fy_label UNIQUE (company_id, year_label)
             );
+            ALTER TABLE financial_years ADD COLUMN IF NOT EXISTS books_beginning_from DATE;
+            ALTER TABLE financial_years ADD COLUMN IF NOT EXISTS is_current BOOLEAN NOT NULL DEFAULT FALSE;
             CREATE INDEX IF NOT EXISTS idx_fy_company_dates ON financial_years(company_id, start_date, end_date);
 
             CREATE TABLE IF NOT EXISTS accounting_periods (
@@ -1162,16 +1166,55 @@ export const seedStandardAccountingMasters = async (client) => {
             }
         }
 
-        // Seed default current Financial Year if none exists
+        // Seed default current Financial Year if none exists, and ensure monthly accounting periods exist
         const fyRes = await client.query('SELECT COUNT(*) FROM financial_years WHERE company_id = $1', [cId]);
         if (parseInt(fyRes.rows[0].count, 10) === 0) {
             const currentYear = new Date().getFullYear();
             const startYear = new Date().getMonth() >= 3 ? currentYear : currentYear - 1;
             const endYear = startYear + 1;
             await client.query(`
-                INSERT INTO financial_years (company_id, year_label, start_date, end_date)
-                VALUES ($1, $2, $3, $4)
+                INSERT INTO financial_years (company_id, year_label, start_date, end_date, books_beginning_from, is_current)
+                VALUES ($1, $2, $3, $4, $3, TRUE)
             `, [cId, `FY ${startYear}-${endYear}`, `${startYear}-04-01`, `${endYear}-03-31`]);
+        }
+
+        // Ensure at least one active/current FY exists per company and backfill 12 monthly periods
+        await client.query(`
+            UPDATE financial_years fy
+            SET is_current = TRUE,
+                books_beginning_from = COALESCE(fy.books_beginning_from, fy.start_date)
+            WHERE fy.company_id = $1
+              AND fy.financial_year_id = (
+                  SELECT financial_year_id FROM financial_years
+                  WHERE company_id = $1
+                  ORDER BY (CURRENT_DATE BETWEEN start_date AND end_date) DESC, start_date DESC
+                  LIMIT 1
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM financial_years WHERE company_id = $1 AND is_current = TRUE
+              )
+        `, [cId]);
+
+        await client.query(`
+            UPDATE financial_years
+            SET books_beginning_from = start_date
+            WHERE company_id = $1 AND books_beginning_from IS NULL
+        `, [cId]);
+
+        const companyFys = await client.query(
+            `SELECT financial_year_id, TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date, TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date FROM financial_years WHERE company_id = $1`,
+            [cId]
+        );
+        for (const fyRow of companyFys.rows) {
+            await client.query(`
+                INSERT INTO accounting_periods (financial_year_id, period_number, start_date, end_date)
+                SELECT $1, month_no,
+                       GREATEST($2::date, ($2::date + ((month_no - 1) || ' months')::interval)::date),
+                       LEAST($3::date, (($2::date + (month_no || ' months')::interval) - interval '1 day')::date)
+                FROM generate_series(1, 12) AS month_no
+                WHERE ($2::date + ((month_no - 1) || ' months')::interval)::date <= $3::date
+                ON CONFLICT (financial_year_id, period_number) DO NOTHING
+            `, [fyRow.financial_year_id, fyRow.start_date, fyRow.end_date]);
         }
     }
 };

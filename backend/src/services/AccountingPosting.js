@@ -81,6 +81,107 @@ export const applyLedgerBalance = async (client, companyId, ledgerId, debit, cre
     );
 };
 
+export const ensureAccountingPeriodsForYear = async (client, financialYearId, startDateStr, endDateStr) => {
+    await client.query(`
+        INSERT INTO accounting_periods (financial_year_id, period_number, start_date, end_date)
+        SELECT $1, month_no,
+               GREATEST($2::date, ($2::date + ((month_no - 1) || ' months')::interval)::date),
+               LEAST($3::date, (($2::date + (month_no || ' months')::interval) - interval '1 day')::date)
+        FROM generate_series(1, 12) AS month_no
+        WHERE ($2::date + ((month_no - 1) || ' months')::interval)::date <= $3::date
+        ON CONFLICT (financial_year_id, period_number) DO NOTHING
+    `, [financialYearId, startDateStr, endDateStr]);
+};
+
+export const resolveFinancialYearForDate = async (client, companyId, rawDate, options = {}) => {
+    const { enforceOpen = true } = options;
+    const dateStr = rawDate
+        ? (typeof rawDate === 'string' ? rawDate.split('T')[0] : new Date(rawDate).toISOString().split('T')[0])
+        : new Date().toISOString().split('T')[0];
+
+    let fyRes = await client.query(`
+        SELECT financial_year_id, company_id, year_label,
+               TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date,
+               TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
+               TO_CHAR(COALESCE(books_beginning_from, start_date), 'YYYY-MM-DD') AS books_beginning_from,
+               is_current, is_closed
+        FROM financial_years
+        WHERE company_id = $1 AND $2::date BETWEEN start_date AND end_date
+        ORDER BY start_date DESC
+        LIMIT 1
+    `, [companyId, dateStr]);
+
+    let fy = fyRes.rows[0];
+
+    if (!fy) {
+        const countRes = await client.query(
+            `SELECT COUNT(*)::int AS cnt FROM financial_years WHERE company_id = $1`,
+            [companyId]
+        );
+        if (countRes.rows[0].cnt === 0) {
+            const dt = new Date(`${dateStr}T00:00:00Z`);
+            const yr = dt.getUTCFullYear();
+            const startYr = dt.getUTCMonth() >= 3 ? yr : yr - 1;
+            const endYr = startYr + 1;
+            const sDate = `${startYr}-04-01`;
+            const eDate = `${endYr}-03-31`;
+            const label = `FY ${startYr}-${endYr}`;
+            const inserted = await client.query(`
+                INSERT INTO financial_years (company_id, year_label, start_date, end_date, books_beginning_from, is_current)
+                VALUES ($1, $2, $3, $4, $3, TRUE)
+                RETURNING financial_year_id, company_id, year_label,
+                          TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date,
+                          TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
+                          TO_CHAR(COALESCE(books_beginning_from, start_date), 'YYYY-MM-DD') AS books_beginning_from,
+                          is_current, is_closed
+            `, [companyId, label, sDate, eDate]);
+            fy = inserted.rows[0];
+            await ensureAccountingPeriodsForYear(client, fy.financial_year_id, sDate, eDate);
+        } else {
+            const err = new Error(`Transaction date ${dateStr} does not belong to any configured Financial Year. Please configure a Financial Year covering this date.`);
+            err.statusCode = 400;
+            throw err;
+        }
+    }
+
+    if (enforceOpen && fy.is_closed) {
+        const err = new Error(`Financial Year ${fy.year_label} is CLOSED. Reopen it in Financial Year Configuration to post entries on ${dateStr}.`);
+        err.statusCode = 400;
+        throw err;
+    }
+
+    if (enforceOpen && fy.books_beginning_from && dateStr < fy.books_beginning_from) {
+        const err = new Error(`Date ${dateStr} is before Books Beginning From (${fy.books_beginning_from}) in ${fy.year_label}.`);
+        err.statusCode = 400;
+        throw err;
+    }
+
+    await ensureAccountingPeriodsForYear(client, fy.financial_year_id, fy.start_date, fy.end_date);
+
+    const periodRes = await client.query(`
+        SELECT period_id, period_number, is_locked,
+               TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date,
+               TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date
+        FROM accounting_periods
+        WHERE financial_year_id = $1 AND $2::date BETWEEN start_date AND end_date
+        LIMIT 1
+    `, [fy.financial_year_id, dateStr]);
+    const period = periodRes.rows[0] || null;
+
+    if (enforceOpen && period?.is_locked) {
+        const err = new Error(`Accounting period (${period.start_date} to ${period.end_date}) in ${fy.year_label} is LOCKED.`);
+        err.statusCode = 400;
+        throw err;
+    }
+
+    return {
+        financial_year_id: fy.financial_year_id,
+        year_label: fy.year_label,
+        period_id: period?.period_id || null,
+        financialYear: fy
+    };
+};
+
 export const postAccountingVoucher = async (client, {
     companyId,
     branchId,
@@ -92,6 +193,7 @@ export const postAccountingVoucher = async (client, {
     narration,
     lines
 }) => {
+    const fyContext = await resolveFinancialYearForDate(client, companyId, voucherDate);
     const totalDebit = lines.reduce((sum, line) => sum + Number(line.debit || 0), 0);
     const totalCredit = lines.reduce((sum, line) => sum + Number(line.credit || 0), 0);
     if (!lines.length || Math.abs(totalDebit - totalCredit) > 0.01 || totalDebit <= 0) {
@@ -115,11 +217,11 @@ export const postAccountingVoucher = async (client, {
     const voucherNumber = `${prefix}${new Date(voucherDate).getFullYear()}-${String(sequence.rows[0].count + 1).padStart(6, '0')}`;
     const voucher = await client.query(`
         INSERT INTO vouchers (
-            company_id, branch_id, voucher_type_id, voucher_number, voucher_date,
+            company_id, branch_id, financial_year_id, voucher_type_id, voucher_number, voucher_date,
             narration, reference_number, reference_date, source_module, source_document_id, is_posted, posted_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $5, $8, $9, TRUE, CURRENT_TIMESTAMP)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $6, $9, $10, TRUE, CURRENT_TIMESTAMP)
         RETURNING voucher_id, voucher_number
-    `, [companyId, branchId || null, voucherType.rows[0].voucher_type_id, voucherNumber, voucherDate, narration, referenceNumber, sourceModule, sourceDocumentId || null]);
+    `, [companyId, branchId || null, fyContext.financial_year_id, voucherType.rows[0].voucher_type_id, voucherNumber, voucherDate, narration, referenceNumber, sourceModule, sourceDocumentId || null]);
 
     for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index];

@@ -1,5 +1,9 @@
 import React, { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import { useFinancialYear } from '../context/FinancialYearContext';
+import { accounting as accountingApi } from '../services/api';
+import toast from 'react-hot-toast';
 import { 
   Building,
   Users, 
@@ -8,6 +12,7 @@ import {
   TrendingUp, 
   AlertCircle, 
   Calendar, 
+  CalendarRange,
   ArrowUpRight,
   ArrowDownRight,
   UserCheck, 
@@ -18,6 +23,9 @@ import {
   Plus, 
   RefreshCw, 
   FileText, 
+  BookOpen,
+  Settings,
+  Lock,
   Check, 
   X,
   Search,
@@ -30,6 +38,20 @@ import {
 
 const BranchAdminDashboard = () => {
   const { user } = useAuth();
+  const navigate = useNavigate();
+  const { financialYears, activeFY, switchFinancialYear, refreshFinancialYears } = useFinancialYear();
+
+  const [showQuickFyModal, setShowQuickFyModal] = useState(false);
+  const currentYear = new Date().getFullYear();
+  const nextFyStartYr = (new Date().getMonth() >= 3 ? currentYear : currentYear - 1) + 1;
+  const [quickFyForm, setQuickFyForm] = useState({
+    year_label: `FY ${nextFyStartYr}-${nextFyStartYr + 1}`,
+    start_date: `${nextFyStartYr}-04-01`,
+    end_date: `${nextFyStartYr + 1}-03-31`,
+    books_beginning_from: `${nextFyStartYr}-04-01`,
+    set_as_current: true
+  });
+  const [savingQuickFy, setSavingQuickFy] = useState(false);
 
   const [timeRange, setTimeRange] = useState('This Week');
   const [staffSearch, setStaffSearch] = useState('');
@@ -295,6 +317,89 @@ const BranchAdminDashboard = () => {
             >
               <FileText size={14} />
               <span>Branch Report</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Financial Year Configuration & Active Accounting Period Control Area */}
+      <div id="financial-year" className="bg-white border border-indigo-200/80 rounded-2xl p-5 mb-6 shadow-sm">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-start gap-3.5">
+            <div className="w-11 h-11 rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-100 flex items-center justify-center flex-shrink-0">
+              <CalendarRange size={22} />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-sm sm:text-base font-bold text-gray-900 m-0">
+                  Financial Year Configuration (Tally Period)
+                </h2>
+                {activeFY ? (
+                  <span className="px-2.5 py-0.5 text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-full">
+                    Active: {activeFY.year_label}
+                  </span>
+                ) : (
+                  <span className="px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 rounded-full">
+                    Loading Financial Year...
+                  </span>
+                )}
+                {activeFY?.is_closed && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-full">
+                    <Lock size={11} /> Closed
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-gray-500 mt-1">
+                {activeFY
+                  ? `Active Period: ${activeFY.start_date} to ${activeFY.end_date} · Books Beginning From: ${activeFY.books_beginning_from || activeFY.start_date} · ${activeFY.voucher_count || 0} posted vouchers`
+                  : 'Configure or switch Financial Year for branch vouchers, Day Book, and Profit & Loss reporting.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {financialYears.length > 0 && activeFY && (
+              <div className="flex items-center gap-1.5 bg-indigo-50/70 border border-indigo-200 rounded-xl px-3 py-1.5 text-xs">
+                <span className="text-indigo-600 font-semibold">Switch FY:</span>
+                <select
+                  value={String(activeFY.financial_year_id)}
+                  onChange={(e) => switchFinancialYear(e.target.value, true)}
+                  className="bg-transparent font-bold text-indigo-900 focus:outline-none cursor-pointer"
+                >
+                  {financialYears.map((fy) => (
+                    <option key={fy.financial_year_id} value={fy.financial_year_id}>
+                      {fy.year_label} ({fy.start_date} → {fy.end_date})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowQuickFyModal(true)}
+              className="px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 shadow-xs transition"
+            >
+              <Plus size={14} />
+              Define Financial Year
+            </button>
+
+            <button
+              type="button"
+              onClick={() => navigate('/branch/financial-year')}
+              className="px-3 py-2 bg-white border border-gray-200 hover:bg-gray-50 text-gray-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition"
+            >
+              <Settings size={14} className="text-indigo-600" />
+              Period Locks &amp; Config
+            </button>
+
+            <button
+              type="button"
+              onClick={() => navigate('/branch/day-book')}
+              className="px-3 py-2 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 text-emerald-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition"
+            >
+              <BookOpen size={14} />
+              Day Book Monthly P&amp;L
             </button>
           </div>
         </div>
@@ -721,6 +826,113 @@ const BranchAdminDashboard = () => {
                 Close
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Define Financial Year Modal */}
+      {showQuickFyModal && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm animate-in fade-in">
+          <div className="bg-white rounded-2xl shadow-xl max-w-md w-full p-6 border border-[#f0f0f0]">
+            <div className="flex items-center justify-between pb-3 border-b border-[#f0f0f0]">
+              <h3 className="text-sm font-bold text-gray-900 flex items-center gap-2">
+                <CalendarRange size={16} className="text-indigo-600" />
+                Define Financial Year (Branch / Company Books)
+              </h3>
+              <button onClick={() => setShowQuickFyModal(false)} className="text-gray-400 hover:text-gray-600">
+                <X size={16} />
+              </button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                try {
+                  setSavingQuickFy(true);
+                  const res = await accountingApi.createFinancialYear({
+                    ...quickFyForm,
+                    company_id: user?.company_id
+                  });
+                  toast.success(res.data?.message || `Financial Year ${quickFyForm.year_label} created!`);
+                  setShowQuickFyModal(false);
+                  await refreshFinancialYears();
+                } catch (err) {
+                  toast.error(err.response?.data?.message || 'Failed to define financial year');
+                } finally {
+                  setSavingQuickFy(false);
+                }
+              }}
+              className="space-y-3 mt-4 text-xs"
+            >
+              <div>
+                <label className="block text-gray-700 font-semibold mb-1">Year Label *</label>
+                <input
+                  required
+                  value={quickFyForm.year_label}
+                  onChange={(e) => setQuickFyForm({ ...quickFyForm, year_label: e.target.value })}
+                  placeholder="e.g. FY 2027-2028"
+                  className="w-full p-2 bg-[#f9fafb] border border-[#e5e7eb] rounded-lg font-semibold"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-gray-700 font-semibold mb-1">Start Date *</label>
+                  <input
+                    type="date"
+                    required
+                    value={quickFyForm.start_date}
+                    onChange={(e) => setQuickFyForm({ ...quickFyForm, start_date: e.target.value, books_beginning_from: e.target.value })}
+                    className="w-full p-2 bg-[#f9fafb] border border-[#e5e7eb] rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-gray-700 font-semibold mb-1">End Date *</label>
+                  <input
+                    type="date"
+                    required
+                    min={quickFyForm.start_date}
+                    value={quickFyForm.end_date}
+                    onChange={(e) => setQuickFyForm({ ...quickFyForm, end_date: e.target.value })}
+                    className="w-full p-2 bg-[#f9fafb] border border-[#e5e7eb] rounded-lg font-mono"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-gray-700 font-semibold mb-1">Books Beginning From</label>
+                <input
+                  type="date"
+                  min={quickFyForm.start_date}
+                  max={quickFyForm.end_date}
+                  value={quickFyForm.books_beginning_from}
+                  onChange={(e) => setQuickFyForm({ ...quickFyForm, books_beginning_from: e.target.value })}
+                  className="w-full p-2 bg-[#f9fafb] border border-[#e5e7eb] rounded-lg font-mono"
+                />
+              </div>
+              <label className="flex items-center gap-2 font-semibold text-gray-700 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={quickFyForm.set_as_current}
+                  onChange={(e) => setQuickFyForm({ ...quickFyForm, set_as_current: e.target.checked })}
+                  className="rounded accent-indigo-600"
+                />
+                Set as Current Active Financial Year
+              </label>
+              <div className="pt-3 flex gap-2">
+                <button
+                  type="submit"
+                  disabled={savingQuickFy}
+                  className="flex-1 py-2 bg-indigo-600 text-white rounded-lg font-semibold hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  {savingQuickFy ? 'Creating...' : 'Save Financial Year'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowQuickFyModal(false)}
+                  className="px-4 py-2 border border-[#e5e7eb] rounded-lg font-medium text-gray-600 hover:bg-gray-50"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

@@ -133,6 +133,63 @@ const TutorialChatbot = () => {
       ]
     },
     {
+      id: 'financial-year-config',
+      title: 'How to Configure Financial Year & Monthly Day Book P&L Overview (Tally)',
+      category: 'Finance & Accounting (Tally)',
+      icon: BookOpen,
+      nav: {
+        companyAdmin: {
+          parentMenu: 'Overview',
+          subMenu: 'Financial Year Config',
+          path: '/financial-year'
+        },
+        branchAdmin: {
+          parentMenu: 'Overview',
+          subMenu: 'Financial Year Config',
+          path: '/branch/financial-year'
+        }
+      },
+      route: '/financial-year',
+      pageName: 'Financial Year & Tally Period Configuration',
+      button: {
+        label: 'Define Financial Year / Set Active FY',
+        style: 'bg-indigo-600 text-white font-semibold',
+        location: 'Financial Year Config page (or top Header FY pill & Branch Admin Dashboard)'
+      },
+      modalTitle: 'Financial Year Setup & Period Locks',
+      keywords: [
+        'financial year', 'fy', 'period', 'daybook', 'day book', 'monthly overview',
+        'month', 'profit and loss', 'lock period', 'close year', 'switch fy', 'tally period'
+      ],
+      sections: [
+        {
+          title: 'Define, Switch FY & View Monthly P&L in Day Book',
+          steps: [
+            {
+              stepNum: 1,
+              title: 'Open Financial Year Config',
+              detail: isBranchAdmin
+                ? 'Click "Overview" -> "Financial Year Config" in the Branch Sidebar, or use the "Financial Year Configuration" card on the Branch Dashboard.'
+                : 'Click "Overview" -> "Financial Year Config" in the Left Sidebar (or click Config next to FY in the top Header).',
+              hasAction: true
+            },
+            {
+              stepNum: 2,
+              title: 'Create or Switch Active Financial Year',
+              detail: 'Use a quick preset (FY Apr–Mar or Jan–Dec) or custom Start/End dates and Books Beginning From date. Click "Set as Active FY" anytime to switch.',
+              hasAction: false
+            },
+            {
+              stepNum: 3,
+              title: 'Open Day Book for Monthly P&L Overview & Drill-Down',
+              detail: 'Opening Day Book shows all 12 months of the active Financial Year with Income, Expense, Net Profit/Loss, and Cash/Bank balance. Click any month row or bar to open detailed vouchers for that month.',
+              hasAction: false
+            }
+          ]
+        }
+      ]
+    },
+    {
       id: 'current-asset-liability',
       title: 'How to Enter Current Assets and Current Liabilities',
       category: 'Finance & Accounting (Tally)',

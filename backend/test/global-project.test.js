@@ -223,3 +223,37 @@ test('all Tally voucher and bill forms include Narration support backed by schem
     assert.match(purchaseCtrl, /COALESCE\(pi\.narration, v\.narration, g\.remarks\) AS narration/);
     assert.match(grnCtrl, /narration:\s*effectiveRemarks/);
 });
+
+test('Financial Year configuration, Tally period locks, Day Book monthly P&L overview, and Branch Dashboard integration', () => {
+    const schema = read(path.join(backendSourceRoot, 'config', 'accounting_schema.js'));
+    const posting = read(path.join(backendSourceRoot, 'services', 'AccountingPosting.js'));
+    const acctCtrl = read(path.join(backendSourceRoot, 'controllers', 'Accounting.Controller.js'));
+    const acctRoutes = read(path.join(backendSourceRoot, 'routes', 'Accounting.Routes.js'));
+    const fyContext = read(path.join(frontendSourceRoot, 'context', 'FinancialYearContext.jsx'));
+    const fyPage = read(path.join(frontendSourceRoot, 'pages', 'Commercial', 'FinancialYearSettings.jsx'));
+    const dayBookPage = read(path.join(frontendSourceRoot, 'pages', 'Commercial', 'DayBook.jsx'));
+    const branchDash = read(path.join(frontendSourceRoot, 'pages', 'BranchAdminDashboard.jsx'));
+    const branchSidebar = read(path.join(frontendSourceRoot, 'components', 'layout', 'BranchAdmin', 'Sidebar.jsx'));
+    const companySidebar = read(path.join(frontendSourceRoot, 'components', 'layout', 'CompanyAdmin', 'Sidebar.jsx'));
+    const appSource = read(path.join(frontendSourceRoot, 'App.jsx'));
+
+    assert.match(schema, /books_beginning_from DATE/);
+    assert.match(schema, /is_current BOOLEAN NOT NULL DEFAULT FALSE/);
+    assert.match(posting, /export const resolveFinancialYearForDate/);
+    assert.match(posting, /export const ensureAccountingPeriodsForYear/);
+    assert.match(acctCtrl, /export const getDayBookMonthlySummary/);
+    assert.match(acctCtrl, /export const setCurrentFinancialYear/);
+    assert.match(acctCtrl, /export const toggleFinancialYearClose/);
+    assert.match(acctRoutes, /\/reports\/daybook-monthly-summary/);
+    assert.match(acctRoutes, /\/financial-years\/:financial_year_id\/set-current/);
+    assert.match(fyContext, /export const FinancialYearProvider/);
+    assert.match(fyPage, /Define \/ Add New Financial Year/);
+    assert.match(dayBookPage, /MONTHLY_OVERVIEW/);
+    assert.match(dayBookPage, /getDayBookMonthlySummary/);
+    assert.match(dayBookPage, /handleDrillDownMonth/);
+    assert.match(branchDash, /Financial Year Configuration/);
+    assert.match(branchSidebar, /\/branch\/financial-year/);
+    assert.match(companySidebar, /\/financial-year/);
+    assert.match(appSource, /FinancialYearProvider/);
+    assert.match(appSource, /\/branch\/financial-year/);
+});

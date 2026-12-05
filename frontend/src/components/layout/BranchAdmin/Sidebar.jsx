@@ -15,6 +15,7 @@ const Sidebar = ({ isCollapsed, onToggleCollapse }) => {
       items: [
         { path: '/branch-dashboard', label: 'Branch Dashboard' },
         { path: '/branch/voucher-entry', label: 'Tally Voucher Entry' },
+        { path: '/branch/financial-year', label: 'Financial Year Config' },
         { path: '/branch/data-import-export', label: 'Import & Export Hub' },
       ]
     },
@@ -22,6 +23,7 @@ const Sidebar = ({ isCollapsed, onToggleCollapse }) => {
       label: 'Finance & Accounting',
       items: [
         { path: '/branch/voucher-entry', label: 'Tally Voucher Entry (All)' },
+        { path: '/branch/financial-year', label: 'Financial Year Config' },
         { path: '/branch/ledger-management', label: 'Ledger & Banking' },
         { path: '/branch/chart-of-accounts', label: 'Chart of Accounts' },
         { path: '/branch/tax-master', label: 'Tax Master' },
@@ -75,6 +77,7 @@ const Sidebar = ({ isCollapsed, onToggleCollapse }) => {
         { path: '/branch/departments', label: 'Departments' },
         { path: '/branch/employees', label: 'Employees' },
         { path: '/branch/compliance', label: 'Compliance & Payroll' },
+        { path: '/branch/financial-year', label: 'Financial Year Settings' },
         { path: '/branch-dashboard#settings', label: 'Branch Settings' },
       ]
     },

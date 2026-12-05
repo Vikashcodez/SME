@@ -1,5 +1,5 @@
 import pool from '../config/database.js';
-import { applyLedgerBalance } from '../services/AccountingPosting.js';
+import { applyLedgerBalance, resolveFinancialYearForDate } from '../services/AccountingPosting.js';
 import { resolveTaxRates } from '../services/TaxMaster.js';
 import { recalculateLedgerBalance } from './Accounting.Controller.js';
 
@@ -353,7 +353,8 @@ export const createSalesInvoice = async (req, res) => {
             salesLedgerId = salesLedRes.rows[0].ledger_id;
         }
 
-        // Generate Invoice Number
+        // Generate Invoice Number & Resolve Active Tally Financial Year
+        const fyContext = await resolveFinancialYearForDate(client, companyId, invoice_date);
         const invoiceNumber = await generateDocNumber(client, companyId, 'INV');
         const calculatedDueDate = due_date || invoice_date;
 
@@ -365,7 +366,7 @@ export const createSalesInvoice = async (req, res) => {
 
         const invRes = await client.query(`
             INSERT INTO sales_invoices (
-                company_id, branch_id, customer_id, sales_ledger_id,
+                company_id, branch_id, financial_year_id, customer_id, sales_ledger_id,
                 invoice_number, invoice_date, due_date, sales_order_id, quotation_id,
                 invoice_type, place_of_supply_state_code, currency_code,
                 total_taxable_amount, total_discount_amount,
@@ -373,16 +374,16 @@ export const createSalesInvoice = async (req, res) => {
                 freight_charges, other_charges, round_off_amount, net_total_amount,
                 paid_amount, outstanding_amount, payment_status, status, narration, created_by
             ) VALUES (
-                $1, $2, $3, $4,
-                $5, $6, $7, $8, $9,
-                $10, $11, 'INR',
-                $12, $13,
-                $14, $15, $16,
-                $17, $18, $19, $20,
-                $21, $22, $23, 'POSTED', $24, $25
+                $1, $2, $3, $4, $5,
+                $6, $7, $8, $9, $10,
+                $11, $12, 'INR',
+                $13, $14,
+                $15, $16, $17,
+                $18, $19, $20, $21,
+                $22, $23, $24, 'POSTED', $25, $26
             ) RETURNING *
         `, [
-            companyId, branchId, customer_id, salesLedgerId,
+            companyId, branchId, fyContext.financial_year_id, customer_id, salesLedgerId,
             invoiceNumber, invoice_date, calculatedDueDate, cleanSalesOrderId, cleanQuotationId,
             invoice_type, customerStateCode,
             totalTaxable, totalDiscount,
@@ -437,16 +438,16 @@ export const createSalesInvoice = async (req, res) => {
         const voucherNarration = cleanNarration || `Sales Invoice ${invoiceNumber} issued to ${customer.trade_name}`;
         const voucherRes = await client.query(`
             INSERT INTO vouchers (
-                company_id, branch_id, voucher_type_id, voucher_number, voucher_date,
+                company_id, branch_id, financial_year_id, voucher_type_id, voucher_number, voucher_date,
                 reference_number, reference_date, narration, source_module, source_document_id,
                 is_posted, created_by, posted_by, posted_at
             ) VALUES (
-                $1, $2, $3, $4, $5,
-                $6, $5, $7, 'SALES_INVOICE', $8,
-                $9, $10, $10, CURRENT_TIMESTAMP
+                $1, $2, $3, $4, $5, $6,
+                $7, $6, $8, 'SALES_INVOICE', $9,
+                $10, $11, $11, CURRENT_TIMESTAMP
             ) RETURNING *
         `, [
-            companyId, branchId, voucherTypeId, vNum, invoice_date,
+            companyId, branchId, fyContext.financial_year_id, voucherTypeId, vNum, invoice_date,
             invoiceNumber, voucherNarration,
             invoice.sales_invoice_id, isPaidImmediately, createdBy
         ]);
@@ -592,7 +593,7 @@ export const createSalesInvoice = async (req, res) => {
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error in createSalesInvoice:', error);
-        return res.status(500).json({ success: false, message: error.message || 'Internal Server Error' });
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message || 'Internal Server Error' });
     } finally {
         client.release();
     }
@@ -992,19 +993,21 @@ export const recordReceiptSettlement = async (req, res) => {
                 : `Receipt of ₹${receiptAmount.toFixed(2)} from ${customer.trade_name} via ${payment_mode === 'CASH' ? 'Cash in Hand' : 'Bank'}`
         );
 
+        const receiptFyContext = await resolveFinancialYearForDate(client, companyId, settlement_date);
+
         // 1. Voucher Header (is_posted = TRUE, source_module = 'RECEIPT')
         const voucherRes = await client.query(`
             INSERT INTO vouchers (
-                company_id, branch_id, voucher_type_id, voucher_number, voucher_date,
+                company_id, branch_id, financial_year_id, voucher_type_id, voucher_number, voucher_date,
                 reference_number, reference_date, narration, source_module, source_document_id,
                 is_posted, created_by, posted_by, posted_at
             ) VALUES (
-                $1, $2, $3, $4, $5,
-                $6, $5, $7, 'RECEIPT', $8,
-                TRUE, $9, $9, CURRENT_TIMESTAMP
+                $1, $2, $3, $4, $5, $6,
+                $7, $6, $8, 'RECEIPT', $9,
+                TRUE, $10, $10, CURRENT_TIMESTAMP
             ) RETURNING *
         `, [
-            companyId, branchId, voucherTypeId, vNum, settlement_date,
+            companyId, branchId, receiptFyContext.financial_year_id, voucherTypeId, vNum, settlement_date,
             instrument_reference_number || vNum,
             receiptNarration,
             settledInvoice ? settledInvoice.sales_invoice_id : null,

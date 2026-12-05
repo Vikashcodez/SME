@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useAuth } from '../../context/AuthContext';
+import { useFinancialYear } from '../../context/FinancialYearContext';
 import {
   sales as salesApi,
   purchases as purchaseApi,
@@ -115,6 +116,7 @@ const NarrationField = ({ value, onChange, label = 'Narration', placeholder = 'B
 
 const VoucherEntry = () => {
   const { user } = useAuth();
+  const { financialYears, activeFY, switchFinancialYear } = useFinancialYear();
   const companyId = user?.company_id;
 
   // Active Tally Voucher Type
@@ -898,6 +900,21 @@ const VoucherEntry = () => {
           </div>
 
           <div className="flex items-center gap-2.5 flex-wrap">
+            {financialYears.length > 0 && activeFY && (
+              <div className="flex items-center gap-1.5 bg-indigo-50 border border-indigo-200 rounded-xl px-3 py-2 text-xs">
+                <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+                <span className="text-indigo-500 font-semibold">FY:</span>
+                <select
+                  value={String(activeFY.financial_year_id)}
+                  onChange={(e) => switchFinancialYear(e.target.value, true)}
+                  className="bg-transparent font-bold text-indigo-900 focus:outline-none cursor-pointer"
+                >
+                  {financialYears.map(fy => (
+                    <option key={fy.financial_year_id} value={fy.financial_year_id}>{fy.year_label}</option>
+                  ))}
+                </select>
+              </div>
+            )}
             {branchesList.length > 0 && (
               <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs">
                 <Building2 className="w-3.5 h-3.5 text-slate-500" />

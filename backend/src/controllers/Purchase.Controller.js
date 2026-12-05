@@ -1,5 +1,5 @@
 import pool from '../config/database.js';
-import { applyLedgerBalance } from '../services/AccountingPosting.js';
+import { applyLedgerBalance, resolveFinancialYearForDate } from '../services/AccountingPosting.js';
 import { resolveTaxRates } from '../services/TaxMaster.js';
 import { recalculateLedgerBalance } from './Accounting.Controller.js';
 
@@ -359,6 +359,8 @@ export const createPurchaseInvoice = async (req, res) => {
         const roundedTotal = Math.round(subTotal);
         const roundOff = +(roundedTotal - subTotal).toFixed(2);
 
+        const purchaseFyContext = await resolveFinancialYearForDate(client, companyId, supplier_invoice_date);
+
         // Internal Entry Number
         const internalEntryNo = await generateDocNumber(client, companyId, 'PINV');
         const calculatedDueDate = due_date || supplier_invoice_date;
@@ -369,22 +371,22 @@ export const createPurchaseInvoice = async (req, res) => {
         // 5. Insert Purchase Invoice Header
         const invRes = await client.query(`
             INSERT INTO purchase_invoices (
-                company_id, branch_id, vendor_id, purchase_ledger_id, purchase_order_id, grn_id,
+                company_id, branch_id, financial_year_id, vendor_id, purchase_ledger_id, purchase_order_id, grn_id,
                 internal_entry_number, supplier_invoice_number, supplier_invoice_date,
                 posting_date, due_date, place_of_supply_state_code, is_reverse_charge,
                 total_taxable_amount, total_cgst_amount, total_sgst_amount, total_igst_amount,
                 other_charges, round_off_amount, net_total_amount, paid_amount,
                 outstanding_amount, payment_status, status, narration, created_by
             ) VALUES (
-                $1, $2, $3, $4, $5, $6,
-                $7, $8, $9,
-                CURRENT_DATE, $10, $11, FALSE,
-                $12, $13, $14, $15,
-                $16, $17, $18, 0.00,
-                $18, 'UNPAID', 'POSTED', $19, $20
+                $1, $2, $3, $4, $5, $6, $7,
+                $8, $9, $10,
+                CURRENT_DATE, $11, $12, FALSE,
+                $13, $14, $15, $16,
+                $17, $18, $19, 0.00,
+                $19, 'UNPAID', 'POSTED', $20, $21
             ) RETURNING *
         `, [
-            companyId, cleanBranchId, vendorProfile.vendor_profile_id, purchaseLedgerId, cleanPurchaseOrderId, cleanGrnId,
+            companyId, cleanBranchId, purchaseFyContext.financial_year_id, vendorProfile.vendor_profile_id, purchaseLedgerId, cleanPurchaseOrderId, cleanGrnId,
             internalEntryNo, supplier_invoice_number.trim(), supplier_invoice_date,
             calculatedDueDate, vendorStateCode,
             totalTaxable, totalCgst, totalSgst, totalIgst,
@@ -443,16 +445,16 @@ export const createPurchaseInvoice = async (req, res) => {
         const voucherNarration = cleanNarration || `Purchase from ${vendorProfile.vendor_trade_name} (Inv: ${supplier_invoice_number})`;
         const voucherRes = await client.query(`
             INSERT INTO vouchers (
-                company_id, branch_id, voucher_type_id, voucher_number, voucher_date,
+                company_id, branch_id, financial_year_id, voucher_type_id, voucher_number, voucher_date,
                 narration, reference_number, reference_date, source_module, source_document_id,
                 is_posted, created_by, posted_by, posted_at
             ) VALUES (
-                $1, $2, $3, $4, $5,
-                $6, $7, $8, 'PURCHASE_INVOICE', $9,
-                TRUE, $10, $10, CURRENT_TIMESTAMP
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $9, 'PURCHASE_INVOICE', $10,
+                TRUE, $11, $11, CURRENT_TIMESTAMP
             ) RETURNING voucher_id, voucher_number
         `, [
-            companyId, branchId, voucherTypeId, vNum, supplier_invoice_date,
+            companyId, branchId, purchaseFyContext.financial_year_id, voucherTypeId, vNum, supplier_invoice_date,
             voucherNarration,
             supplier_invoice_number, supplier_invoice_date, invoice.purchase_invoice_id, createdBy
         ]);
@@ -587,7 +589,7 @@ export const createPurchaseInvoice = async (req, res) => {
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error in createPurchaseInvoice:', error);
-        return res.status(500).json({ success: false, message: error.message || 'Internal Server Error' });
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message || 'Internal Server Error' });
     } finally {
         client.release();
     }
@@ -912,18 +914,20 @@ export const recordVendorPayment = async (req, res) => {
                 : `Payment of ₹${paymentAmount.toFixed(2)} to ${vendor.vendor_trade_name} via ${payment_mode === 'CASH' ? 'Cash in Hand' : 'Bank'}`
         );
 
+        const payFyContext = await resolveFinancialYearForDate(client, companyId, payment_date);
+
         const voucherRes = await client.query(`
             INSERT INTO vouchers (
-                company_id, branch_id, voucher_type_id, voucher_number, voucher_date,
+                company_id, branch_id, financial_year_id, voucher_type_id, voucher_number, voucher_date,
                 narration, reference_number, reference_date, source_module,
                 is_posted, created_by, posted_by, posted_at
             ) VALUES (
-                $1, $2, $3, $4, $5,
-                $6, $7, $5, 'PAYMENT',
-                TRUE, $8, $8, CURRENT_TIMESTAMP
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $6, 'PAYMENT',
+                TRUE, $9, $9, CURRENT_TIMESTAMP
             ) RETURNING voucher_id, voucher_number
         `, [
-            companyId, branchId, voucherTypeId, vNum, payment_date,
+            companyId, branchId, payFyContext.financial_year_id, voucherTypeId, vNum, payment_date,
             paymentNarration,
             instrument_reference_number || vNum, createdBy
         ]);

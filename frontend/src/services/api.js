@@ -310,9 +310,16 @@ export const accounting = {
   deleteVoucher: (id) => api.delete(`/accounting/vouchers/${id}`),
   getTrialBalance: (params) => api.get('/accounting/reports/trial-balance', { params }),
   getDayBook: (params) => api.get('/accounting/reports/day-book', { params }),
+  getDayBookMonthlySummary: (params) => api.get('/accounting/reports/daybook-monthly-summary', { params }),
   getProfitAndLoss: (params) => api.get('/accounting/reports/profit-loss', { params }),
   getBalanceSheet: (params) => api.get('/accounting/reports/balance-sheet', { params }),
   getExpenses: (params) => api.get('/accounting/reports/expenses', { params }),
+  getFinancialYears: (params) => api.get('/accounting/financial-years', { params }),
+  createFinancialYear: (data) => api.post('/accounting/financial-years', data),
+  updateFinancialYear: (fyId, data) => api.put(`/accounting/financial-years/${fyId}`, data),
+  setCurrentFinancialYear: (fyId, data) => api.patch(`/accounting/financial-years/${fyId}/set-current`, data),
+  toggleFinancialYearClose: (fyId, data) => api.post(`/accounting/financial-years/${fyId}/close`, data),
+  setPeriodLock: (periodId, data) => api.post(`/accounting/periods/${periodId}/lock`, data),
 };
 
 export const sales = {

@@ -1,5 +1,6 @@
 import pool from '../config/database.js';
 import { resolveAccountGroupId } from '../services/ForeignKeyResolver.js';
+import { ensureAccountingPeriodsForYear, resolveFinancialYearForDate } from '../services/AccountingPosting.js';
 
 // Helper: Recalculate and persist a ledger's current_balance and current_balance_type
 export const recalculateLedgerBalance = async (client, ledgerId, companyId) => {
@@ -1010,22 +1011,23 @@ export const createVoucher = async (req, res) => {
         const voucherTypeId = matchedVoucherType.voucher_type_id;
 
         // Generate voucher number using the canonical voucher type code
+        const fyContext = await resolveFinancialYearForDate(client, companyId, voucher_date);
         const voucherCodeForNumber = matchedVoucherType.voucher_type_code || codeWithPrefix;
         const voucherNumber = await generateVoucherNumber(client, companyId, branchId, voucherCodeForNumber);
 
         // Insert Voucher Header
         const voucherRes = await client.query(`
             INSERT INTO vouchers (
-                company_id, branch_id, voucher_type_id, voucher_number, voucher_date,
+                company_id, branch_id, financial_year_id, voucher_type_id, voucher_number, voucher_date,
                 reference_number, reference_date, narration,
                 is_posted, created_by, posted_by, posted_at
             ) VALUES (
-                $1, $2, $3, $4, $5,
-                $6, $7, $8,
-                TRUE, $9, $9, CURRENT_TIMESTAMP
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $9,
+                TRUE, $10, $10, CURRENT_TIMESTAMP
             ) RETURNING *
         `, [
-            companyId, branchId, voucherTypeId, voucherNumber, voucher_date,
+            companyId, branchId, fyContext.financial_year_id, voucherTypeId, voucherNumber, voucher_date,
             reference_number || null, reference_date || null, narration || null,
             createdBy
         ]);
@@ -1095,7 +1097,7 @@ export const createVoucher = async (req, res) => {
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error in createVoucher:', error);
-        return res.status(500).json({ success: false, message: error.message || 'Internal Server Error' });
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message || 'Internal Server Error' });
     } finally {
         client.release();
     }
@@ -1280,6 +1282,10 @@ export const updateVoucher = async (req, res) => {
         );
         const affectedLedgerIds = new Set(oldLinesRes.rows.map(r => r.ledger_id));
 
+        // Validate target FY & period unlock state
+        const targetVoucherDate = voucher_date || (existingVoucher.voucher_date?.toISOString ? existingVoucher.voucher_date.toISOString().split('T')[0] : existingVoucher.voucher_date);
+        const fyContext = await resolveFinancialYearForDate(client, companyId, targetVoucherDate);
+
         // Update voucher header
         await client.query(`
             UPDATE vouchers
@@ -1287,9 +1293,10 @@ export const updateVoucher = async (req, res) => {
                 reference_number = COALESCE($2, reference_number),
                 reference_date = $3,
                 narration = COALESCE($4, narration),
+                financial_year_id = $5,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE voucher_id = $5
-        `, [voucher_date || null, reference_number || null, reference_date || null, narration || null, id]);
+            WHERE voucher_id = $6
+        `, [voucher_date || null, reference_number || null, reference_date || null, narration || null, fyContext.financial_year_id, id]);
 
         // Unpost voucher temporarily so line updates/deletion do not trigger premature balance checks
         await client.query(`UPDATE vouchers SET is_posted = FALSE WHERE voucher_id = $1`, [id]);
@@ -1332,7 +1339,7 @@ export const updateVoucher = async (req, res) => {
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error in updateVoucher:', error);
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
     } finally {
         client.release();
     }
@@ -1594,9 +1601,25 @@ export const getDayBook = async (req, res) => {
     try {
         const companyId = req.query.company_id || req.user?.company_id;
         const date = req.query.date;
-        const fromDate = req.query.from_date || date || new Date().toISOString().split('T')[0];
-        const toDate = req.query.to_date || date || fromDate;
+        const financialYearId = req.query.financial_year_id;
+        let fromDate = req.query.from_date || date || null;
+        let toDate = req.query.to_date || date || null;
         const voucherType = req.query.voucher_type;
+
+        let activeFy = null;
+        if (financialYearId) {
+            const fyRes = await pool.query(`
+                SELECT financial_year_id, year_label,
+                       TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date,
+                       TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
+                       is_current, is_closed
+                FROM financial_years
+                WHERE financial_year_id = $1 AND company_id = $2
+            `, [financialYearId, companyId]);
+            activeFy = fyRes.rows[0] || null;
+        }
+        if (!fromDate) fromDate = activeFy?.start_date || new Date().toISOString().split('T')[0];
+        if (!toDate) toDate = activeFy?.end_date || date || fromDate;
 
         if (fromDate > toDate) {
             return res.status(400).json({
@@ -1793,6 +1816,7 @@ export const getDayBook = async (req, res) => {
             data: {
                 from_date: fromDate,
                 to_date: toDate,
+                financial_year: activeFy,
                 count: vouchers.length,
                 total_amount: totalDebitSum.toFixed(2),
                 total_debit: totalDebitSum.toFixed(2),
@@ -2507,19 +2531,321 @@ export const getExpenseStatement = async (req, res) => {
     }
 };
 
+export const getDayBookMonthlySummary = async (req, res) => {
+    try {
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const requestedFyId = req.query.financial_year_id;
+        const voucherType = req.query.voucher_type;
+
+        if (!companyId) {
+            return res.status(400).json({ success: false, message: 'Company ID is required.' });
+        }
+
+        // Resolve requested FY, or current FY, or latest FY (or auto-seed if none exist)
+        let fyRes;
+        if (requestedFyId) {
+            fyRes = await pool.query(`
+                SELECT fy.*,
+                       TO_CHAR(fy.start_date, 'YYYY-MM-DD') AS start_date_str,
+                       TO_CHAR(fy.end_date, 'YYYY-MM-DD') AS end_date_str,
+                       TO_CHAR(COALESCE(fy.books_beginning_from, fy.start_date), 'YYYY-MM-DD') AS books_beginning_str
+                FROM financial_years fy
+                WHERE fy.company_id = $1 AND fy.financial_year_id = $2
+                LIMIT 1
+            `, [companyId, requestedFyId]);
+        }
+        if (!fyRes || fyRes.rows.length === 0) {
+            fyRes = await pool.query(`
+                SELECT fy.*,
+                       TO_CHAR(fy.start_date, 'YYYY-MM-DD') AS start_date_str,
+                       TO_CHAR(fy.end_date, 'YYYY-MM-DD') AS end_date_str,
+                       TO_CHAR(COALESCE(fy.books_beginning_from, fy.start_date), 'YYYY-MM-DD') AS books_beginning_str
+                FROM financial_years fy
+                WHERE fy.company_id = $1
+                ORDER BY fy.is_current DESC, (CURRENT_DATE BETWEEN fy.start_date AND fy.end_date) DESC, fy.start_date DESC
+                LIMIT 1
+            `, [companyId]);
+        }
+
+        let fyRow = fyRes.rows[0];
+        if (!fyRow) {
+            const client = await pool.connect();
+            try {
+                await client.query('BEGIN');
+                const resolved = await resolveFinancialYearForDate(client, companyId, new Date().toISOString().split('T')[0]);
+                await client.query('COMMIT');
+                fyRow = {
+                    ...resolved.financialYear,
+                    start_date_str: resolved.financialYear.start_date,
+                    end_date_str: resolved.financialYear.end_date,
+                    books_beginning_str: resolved.financialYear.books_beginning_from
+                };
+            } catch (seedErr) {
+                await client.query('ROLLBACK');
+                throw seedErr;
+            } finally {
+                client.release();
+            }
+        } else {
+            await ensureAccountingPeriodsForYear(pool, fyRow.financial_year_id, fyRow.start_date_str, fyRow.end_date_str);
+        }
+
+        const periodsRes = await pool.query(`
+            SELECT period_id, financial_year_id, period_number, is_locked,
+                   TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date,
+                   TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
+                   TO_CHAR(start_date, 'Mon YYYY') AS month_label
+            FROM accounting_periods
+            WHERE financial_year_id = $1
+            ORDER BY period_number ASC
+        `, [fyRow.financial_year_id]);
+
+        const periods = periodsRes.rows;
+        const fyFrom = fyRow.start_date_str;
+        const fyTo = fyRow.end_date_str;
+
+        // Fetch monthly Income & Expense from all posted voucher lines in the FY (strictly excluding Tax Liability ledgers)
+        const monthFlowParams = [companyId, fyFrom, fyTo];
+        let monthFlowQuery = `
+            SELECT
+                TO_CHAR(DATE_TRUNC('month', v.voucher_date), 'YYYY-MM') AS month_key,
+                COUNT(DISTINCT v.voucher_id) FILTER (
+                    WHERE v.source_module IS DISTINCT FROM 'SALES_INVOICE'
+                      AND v.source_module IS DISTINCT FROM 'PURCHASE_INVOICE'
+                      AND NOT (COALESCE(v.source_module, '') = '' AND vt.base_category = 'SALES' AND COALESCE(v.narration, '') LIKE 'Sales Invoice %')
+                      AND NOT (COALESCE(v.source_module, '') = '' AND vt.base_category = 'PURCHASE' AND COALESCE(v.narration, '') LIKE 'Purchase from %')
+                )::INT AS voucher_count,
+                COALESCE(SUM(CASE WHEN ag.nature = 'INCOME' THEN (vl.credit_amount - vl.debit_amount) ELSE 0 END), 0)::NUMERIC(16,2) AS income_amount,
+                COALESCE(SUM(CASE WHEN ag.nature = 'EXPENSE' THEN (vl.debit_amount - vl.credit_amount) ELSE 0 END), 0)::NUMERIC(16,2) AS expense_amount,
+                COALESCE(SUM(CASE WHEN ag.group_code IN ('GRP-CASH', 'CASH_IN_HAND', 'GRP-BANK', 'BANK_ACCOUNTS') THEN (vl.debit_amount - vl.credit_amount) ELSE 0 END), 0)::NUMERIC(16,2) AS cash_bank_movement
+            FROM vouchers v
+            JOIN voucher_types vt ON v.voucher_type_id = vt.voucher_type_id
+            LEFT JOIN voucher_lines vl ON vl.voucher_id = v.voucher_id
+            LEFT JOIN ledgers l ON l.ledger_id = vl.ledger_id
+            LEFT JOIN account_groups ag ON ag.group_id = l.group_id
+            WHERE v.company_id = $1
+              AND v.is_posted = TRUE
+              AND v.voucher_date >= $2
+              AND v.voucher_date <= $3
+        `;
+
+        if (voucherType) {
+            const cleanVT = voucherType.trim().toUpperCase();
+            const vtNoPrefix = cleanVT.replace(/^VCH-/, '');
+            const vtWithPrefix = `VCH-${vtNoPrefix}`;
+            monthFlowParams.push(cleanVT, vtWithPrefix, vtNoPrefix);
+            monthFlowQuery += ` AND (
+                UPPER(vt.voucher_type_code) = $${monthFlowParams.length - 2}
+                OR UPPER(vt.voucher_type_code) = $${monthFlowParams.length - 1}
+                OR UPPER(vt.base_category) = $${monthFlowParams.length}
+            )`;
+        }
+        monthFlowQuery += ` GROUP BY DATE_TRUNC('month', v.voucher_date)`;
+        const monthFlowRes = await pool.query(monthFlowQuery, monthFlowParams);
+
+        const flowByMonthKey = new Map(
+            monthFlowRes.rows.map(r => [r.month_key, {
+                voucher_count: parseInt(r.voucher_count, 10) || 0,
+                income: parseFloat(r.income_amount) || 0,
+                expense: parseFloat(r.expense_amount) || 0,
+                cash_bank_movement: parseFloat(r.cash_bank_movement) || 0
+            }])
+        );
+
+        // Compute Cash/Bank opening balance at start of FY (master opening + pre-FY cash/bank movements)
+        const baseCashRes = await pool.query(`
+            SELECT COALESCE(SUM(
+                CASE WHEN l.opening_balance_type = 'CR' THEN -l.opening_balance ELSE l.opening_balance END
+            ), 0)::NUMERIC(16,2) AS base_cash
+            FROM ledgers l
+            JOIN account_groups ag ON ag.group_id = l.group_id
+            WHERE l.company_id = $1 AND ag.group_code IN ('GRP-CASH', 'CASH_IN_HAND', 'GRP-BANK', 'BANK_ACCOUNTS') AND l.is_active = TRUE
+        `, [companyId]);
+
+        const priorCashRes = await pool.query(`
+            SELECT COALESCE(SUM(vl.debit_amount - vl.credit_amount), 0)::NUMERIC(16,2) AS prior_mov
+            FROM vouchers v
+            JOIN voucher_lines vl ON vl.voucher_id = v.voucher_id
+            JOIN ledgers l ON l.ledger_id = vl.ledger_id
+            JOIN account_groups ag ON ag.group_id = l.group_id
+            WHERE v.company_id = $1 AND v.is_posted = TRUE AND v.voucher_date < $2
+              AND ag.group_code IN ('GRP-CASH', 'CASH_IN_HAND', 'GRP-BANK', 'BANK_ACCOUNTS')
+        `, [companyId, fyFrom]);
+
+        let runningCash = (parseFloat(baseCashRes.rows[0]?.base_cash || 0) || 0) + (parseFloat(priorCashRes.rows[0]?.prior_mov || 0) || 0);
+        let fyTotalIncome = 0;
+        let fyTotalExpense = 0;
+        let fyTotalVouchers = 0;
+
+        const months = periods.map(p => {
+            const mKey = p.start_date.slice(0, 7);
+            const flow = flowByMonthKey.get(mKey) || { voucher_count: 0, income: 0, expense: 0, cash_bank_movement: 0 };
+            const openingCash = runningCash;
+            runningCash = +(runningCash + flow.cash_bank_movement).toFixed(2);
+            const netPL = +(flow.income - flow.expense).toFixed(2);
+
+            fyTotalIncome = +(fyTotalIncome + flow.income).toFixed(2);
+            fyTotalExpense = +(fyTotalExpense + flow.expense).toFixed(2);
+            fyTotalVouchers += flow.voucher_count;
+
+            return {
+                period_id: p.period_id,
+                period_number: p.period_number,
+                month_label: p.month_label,
+                start_date: p.start_date,
+                end_date: p.end_date,
+                is_locked: p.is_locked,
+                voucher_count: flow.voucher_count,
+                income: flow.income.toFixed(2),
+                expense: flow.expense.toFixed(2),
+                net_profit_loss: netPL.toFixed(2),
+                is_profit: netPL >= 0,
+                opening_cash_bank: Math.abs(openingCash).toFixed(2),
+                opening_cash_bank_type: openingCash >= 0 ? 'DR' : 'CR',
+                closing_cash_bank: Math.abs(runningCash).toFixed(2),
+                closing_cash_bank_type: runningCash >= 0 ? 'DR' : 'CR'
+            };
+        });
+
+        // Also include Duties & Taxes summary & physical stock valuation for FY P&L Overview
+        const taxFlowsRes = await pool.query(`
+            SELECT l.ledger_code,
+                   COALESCE(SUM(vl.debit_amount), 0)::NUMERIC(16,2) AS debit_sum,
+                   COALESCE(SUM(vl.credit_amount), 0)::NUMERIC(16,2) AS credit_sum
+            FROM ledgers l
+            JOIN account_groups ag ON l.group_id = ag.group_id
+            JOIN voucher_lines vl ON l.ledger_id = vl.ledger_id
+            JOIN vouchers v ON vl.voucher_id = v.voucher_id AND v.is_posted = TRUE
+            WHERE l.company_id = $1 AND v.voucher_date >= $2 AND v.voucher_date <= $3
+              AND ag.group_code IN ('GRP-TAXES', 'DUTIES_AND_TAXES')
+            GROUP BY l.ledger_code
+        `, [companyId, fyFrom, fyTo]);
+
+        let outputGstCollected = 0;
+        let inputGstCredit = 0;
+        for (const t of taxFlowsRes.rows) {
+            const netCr = (parseFloat(t.credit_sum) || 0) - (parseFloat(t.debit_sum) || 0);
+            if (netCr > 0 || t.ledger_code?.includes('OUT')) outputGstCollected += Math.max(0, netCr);
+            else if (netCr < 0 || t.ledger_code?.includes('-IN-')) inputGstCredit += Math.max(0, -netCr);
+        }
+
+        const [rawStockRes, fgStockRes] = await Promise.all([
+            pool.query(`SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val FROM raw_material_inventory WHERE company_id = $1 AND available_quantity > 0`, [companyId]),
+            pool.query(`SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val FROM product_inventory WHERE company_id = $1 AND available_quantity > 0`, [companyId])
+        ]);
+        const closingStock = +((parseFloat(rawStockRes.rows[0]?.val || 0) || 0) + (parseFloat(fgStockRes.rows[0]?.val || 0) || 0)).toFixed(2);
+        const operatingNet = +(fyTotalIncome - fyTotalExpense).toFixed(2);
+
+        return res.json({
+            success: true,
+            data: {
+                financial_year: {
+                    financial_year_id: fyRow.financial_year_id,
+                    year_label: fyRow.year_label,
+                    start_date: fyFrom,
+                    end_date: fyTo,
+                    books_beginning_from: fyRow.books_beginning_str || fyFrom,
+                    is_current: Boolean(fyRow.is_current),
+                    is_closed: Boolean(fyRow.is_closed)
+                },
+                months,
+                pnl_overview: {
+                    total_vouchers: fyTotalVouchers,
+                    total_income: fyTotalIncome.toFixed(2),
+                    total_expense: fyTotalExpense.toFixed(2),
+                    operating_net_profit: operatingNet.toFixed(2),
+                    is_operating_profit: operatingNet >= 0,
+                    closing_stock: closingStock.toFixed(2),
+                    net_with_stock: (operatingNet + closingStock).toFixed(2),
+                    output_gst_collected: outputGstCollected.toFixed(2),
+                    input_gst_credit: inputGstCredit.toFixed(2)
+                }
+            }
+        });
+    } catch (error) {
+        console.error('Error in getDayBookMonthlySummary:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
 export const getFinancialYears = async (req, res) => {
     try {
-        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        if (!companyId) {
+            return res.status(400).json({ success: false, message: 'Company ID is required.' });
+        }
+
+        // Auto-seed default Financial Year if company has none
+        const countRes = await pool.query(`SELECT COUNT(*)::int AS cnt FROM financial_years WHERE company_id = $1`, [companyId]);
+        if (countRes.rows[0].cnt === 0) {
+            const client = await pool.connect();
+            try {
+                await client.query('BEGIN');
+                await resolveFinancialYearForDate(client, companyId, new Date().toISOString().split('T')[0]);
+                await client.query('COMMIT');
+            } catch (e) {
+                await client.query('ROLLBACK');
+                throw e;
+            } finally {
+                client.release();
+            }
+        }
+
         const result = await pool.query(`
-            SELECT fy.*, COUNT(ap.period_id)::INT AS period_count,
-                   COUNT(ap.period_id) FILTER (WHERE ap.is_locked)::INT AS locked_period_count
+            SELECT
+                fy.financial_year_id,
+                fy.company_id,
+                fy.year_label,
+                TO_CHAR(fy.start_date, 'YYYY-MM-DD') AS start_date,
+                TO_CHAR(fy.end_date, 'YYYY-MM-DD') AS end_date,
+                TO_CHAR(COALESCE(fy.books_beginning_from, fy.start_date), 'YYYY-MM-DD') AS books_beginning_from,
+                fy.is_current,
+                fy.is_closed,
+                fy.closed_at,
+                COUNT(DISTINCT ap.period_id)::INT AS period_count,
+                COUNT(DISTINCT ap.period_id) FILTER (WHERE ap.is_locked)::INT AS locked_period_count,
+                (SELECT COUNT(*)::INT FROM vouchers v WHERE v.company_id = fy.company_id AND v.is_posted = TRUE AND v.voucher_date BETWEEN fy.start_date AND fy.end_date) AS voucher_count
             FROM financial_years fy
             LEFT JOIN accounting_periods ap ON ap.financial_year_id = fy.financial_year_id
             WHERE fy.company_id = $1
             GROUP BY fy.financial_year_id
-            ORDER BY fy.start_date DESC
+            ORDER BY fy.is_current DESC, fy.start_date DESC
         `, [companyId]);
-        return res.json({ success: true, data: result.rows });
+
+        // Load periods for each FY cleanly
+        const fyIds = result.rows.map(r => r.financial_year_id);
+        let periodsByFy = {};
+        if (fyIds.length > 0) {
+            for (const row of result.rows) {
+                await ensureAccountingPeriodsForYear(pool, row.financial_year_id, row.start_date, row.end_date);
+            }
+            const periodsRes = await pool.query(`
+                SELECT
+                    period_id,
+                    financial_year_id,
+                    period_number,
+                    TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date,
+                    TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
+                    TO_CHAR(start_date, 'Mon YYYY') AS month_label,
+                    is_locked,
+                    locked_at
+                FROM accounting_periods
+                WHERE financial_year_id = ANY($1)
+                ORDER BY financial_year_id, period_number ASC
+            `, [fyIds]);
+
+            for (const p of periodsRes.rows) {
+                if (!periodsByFy[p.financial_year_id]) periodsByFy[p.financial_year_id] = [];
+                periodsByFy[p.financial_year_id].push(p);
+            }
+        }
+
+        const data = result.rows.map(r => ({
+            ...r,
+            periods: periodsByFy[r.financial_year_id] || []
+        }));
+
+        return res.json({ success: true, data });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });
     }
@@ -2529,30 +2855,176 @@ export const createFinancialYear = async (req, res) => {
     const client = await pool.connect();
     try {
         const companyId = req.scopeCompanyId || req.body.company_id || req.user?.company_id;
-        const { year_label, start_date, end_date } = req.body;
+        const { year_label, start_date, end_date, books_beginning_from, set_as_current = false } = req.body;
         if (!companyId || !year_label || !start_date || !end_date || new Date(end_date) <= new Date(start_date)) {
-            return res.status(400).json({ success: false, message: 'Valid company, label, start date, and end date are required.' });
+            return res.status(400).json({ success: false, message: 'Valid company, label, start date, and end date (after start date) are required.' });
         }
+
+        const effectiveBooksBeginning = books_beginning_from || start_date;
+        if (effectiveBooksBeginning < start_date || effectiveBooksBeginning > end_date) {
+            return res.status(400).json({ success: false, message: 'Books Beginning From date must fall within the Financial Year Start and End dates.' });
+        }
+
         await client.query('BEGIN');
+
+        // Prevent overlapping date ranges for the same company
+        const overlapRes = await client.query(`
+            SELECT year_label, TO_CHAR(start_date, 'YYYY-MM-DD') AS sd, TO_CHAR(end_date, 'YYYY-MM-DD') AS ed
+            FROM financial_years
+            WHERE company_id = $1 AND start_date <= $3::date AND end_date >= $2::date
+            LIMIT 1
+        `, [companyId, start_date, end_date]);
+        if (overlapRes.rows.length > 0) {
+            const ov = overlapRes.rows[0];
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+                success: false,
+                message: `Date range overlaps with existing Financial Year "${ov.year_label}" (${ov.sd} to ${ov.ed}).`
+            });
+        }
+
+        const existingCount = await client.query(`SELECT COUNT(*)::int AS cnt FROM financial_years WHERE company_id = $1`, [companyId]);
+        const makeCurrent = Boolean(set_as_current) || existingCount.rows[0].cnt === 0;
+
+        if (makeCurrent) {
+            await client.query(`UPDATE financial_years SET is_current = FALSE WHERE company_id = $1`, [companyId]);
+        }
+
         const yearRes = await client.query(`
-            INSERT INTO financial_years (company_id, year_label, start_date, end_date)
-            VALUES ($1, $2, $3, $4) RETURNING *
-        `, [companyId, year_label.trim(), start_date, end_date]);
-        await client.query(`
-            INSERT INTO accounting_periods (financial_year_id, period_number, start_date, end_date)
-            SELECT $1, month_no,
-                   GREATEST($2::date, ($2::date + ((month_no - 1) || ' months')::interval)::date),
-                   LEAST($3::date, (($2::date + (month_no || ' months')::interval) - interval '1 day')::date)
-            FROM generate_series(1, 12) AS month_no
-            WHERE ($2::date + ((month_no - 1) || ' months')::interval)::date <= $3::date
-        `, [yearRes.rows[0].financial_year_id, start_date, end_date]);
+            INSERT INTO financial_years (company_id, year_label, start_date, end_date, books_beginning_from, is_current)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            RETURNING financial_year_id, company_id, year_label,
+                      TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date,
+                      TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
+                      TO_CHAR(COALESCE(books_beginning_from, start_date), 'YYYY-MM-DD') AS books_beginning_from,
+                      is_current, is_closed
+        `, [companyId, year_label.trim(), start_date, end_date, effectiveBooksBeginning, makeCurrent]);
+
+        const createdFy = yearRes.rows[0];
+        await ensureAccountingPeriodsForYear(client, createdFy.financial_year_id, start_date, end_date);
+
+        // Attach existing vouchers/invoices within this date range to this newly defined FY
+        await client.query(`UPDATE vouchers SET financial_year_id = $1 WHERE company_id = $2 AND voucher_date BETWEEN $3::date AND $4::date AND financial_year_id IS NULL`, [createdFy.financial_year_id, companyId, start_date, end_date]);
+        await client.query(`UPDATE sales_invoices SET financial_year_id = $1 WHERE company_id = $2 AND invoice_date BETWEEN $3::date AND $4::date AND financial_year_id IS NULL`, [createdFy.financial_year_id, companyId, start_date, end_date]);
+        await client.query(`UPDATE purchase_invoices SET financial_year_id = $1 WHERE company_id = $2 AND supplier_invoice_date BETWEEN $3::date AND $4::date AND financial_year_id IS NULL`, [createdFy.financial_year_id, companyId, start_date, end_date]);
+
         await client.query('COMMIT');
-        return res.status(201).json({ success: true, data: yearRes.rows[0] });
+        return res.status(201).json({ success: true, message: `Financial Year "${createdFy.year_label}" created with 12 monthly periods.`, data: createdFy });
     } catch (error) {
         await client.query('ROLLBACK');
         return res.status(400).json({ success: false, message: error.message });
     } finally {
         client.release();
+    }
+};
+
+export const updateFinancialYear = async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const companyId = req.scopeCompanyId || req.body.company_id || req.user?.company_id;
+        const fyId = req.params.financial_year_id;
+        const { year_label, books_beginning_from, is_current } = req.body;
+
+        await client.query('BEGIN');
+        const existingRes = await client.query(`
+            SELECT financial_year_id, year_label,
+                   TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date,
+                   TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date
+            FROM financial_years WHERE financial_year_id = $1 AND company_id = $2 FOR UPDATE
+        `, [fyId, companyId]);
+        if (existingRes.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, message: 'Financial year not found.' });
+        }
+        const existing = existingRes.rows[0];
+        if (books_beginning_from && (books_beginning_from < existing.start_date || books_beginning_from > existing.end_date)) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ success: false, message: 'Books Beginning From must be within the Financial Year date range.' });
+        }
+
+        if (is_current === true) {
+            await client.query(`UPDATE financial_years SET is_current = FALSE WHERE company_id = $1`, [companyId]);
+        }
+
+        const updated = await client.query(`
+            UPDATE financial_years
+            SET year_label = COALESCE($1, year_label),
+                books_beginning_from = COALESCE($2, books_beginning_from),
+                is_current = COALESCE($3, is_current)
+            WHERE financial_year_id = $4 AND company_id = $5
+            RETURNING financial_year_id, company_id, year_label,
+                      TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date,
+                      TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
+                      TO_CHAR(COALESCE(books_beginning_from, start_date), 'YYYY-MM-DD') AS books_beginning_from,
+                      is_current, is_closed
+        `, [year_label ? year_label.trim() : null, books_beginning_from || null, is_current === undefined ? null : Boolean(is_current), fyId, companyId]);
+
+        await client.query('COMMIT');
+        return res.json({ success: true, message: 'Financial year updated.', data: updated.rows[0] });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: error.message });
+    } finally {
+        client.release();
+    }
+};
+
+export const setCurrentFinancialYear = async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const companyId = req.scopeCompanyId || req.body?.company_id || req.query?.company_id || req.user?.company_id;
+        const fyId = req.params.financial_year_id;
+        await client.query('BEGIN');
+        const check = await client.query(`SELECT financial_year_id, year_label FROM financial_years WHERE financial_year_id = $1 AND company_id = $2 FOR UPDATE`, [fyId, companyId]);
+        if (check.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, message: 'Financial Year not found.' });
+        }
+        await client.query(`UPDATE financial_years SET is_current = FALSE WHERE company_id = $1`, [companyId]);
+        const updated = await client.query(`
+            UPDATE financial_years SET is_current = TRUE
+            WHERE financial_year_id = $1 AND company_id = $2
+            RETURNING financial_year_id, company_id, year_label,
+                      TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date,
+                      TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
+                      TO_CHAR(COALESCE(books_beginning_from, start_date), 'YYYY-MM-DD') AS books_beginning_from,
+                      is_current, is_closed
+        `, [fyId, companyId]);
+        await client.query('COMMIT');
+        return res.json({ success: true, message: `Switched active Financial Year to ${updated.rows[0].year_label}.`, data: updated.rows[0] });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: error.message });
+    } finally {
+        client.release();
+    }
+};
+
+export const toggleFinancialYearClose = async (req, res) => {
+    try {
+        const companyId = req.scopeCompanyId || req.body?.company_id || req.user?.company_id;
+        const fyId = req.params.financial_year_id;
+        const close = req.body?.closed !== false;
+        const empId = req.user?.employee_id || null;
+        const updated = await pool.query(`
+            UPDATE financial_years
+            SET is_closed = $1,
+                closed_at = CASE WHEN $1 THEN CURRENT_TIMESTAMP ELSE NULL END,
+                closed_by = CASE WHEN $1 THEN $2 ELSE NULL END
+            WHERE financial_year_id = $3 AND company_id = $4
+            RETURNING financial_year_id, company_id, year_label,
+                      TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date,
+                      TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
+                      is_current, is_closed, closed_at
+        `, [close, empId, fyId, companyId]);
+        if (updated.rows.length === 0) return res.status(404).json({ success: false, message: 'Financial Year not found.' });
+        return res.json({
+            success: true,
+            message: `${updated.rows[0].year_label} has been ${close ? 'closed' : 'reopened'}.`,
+            data: updated.rows[0]
+        });
+    } catch (error) {
+        return res.status(400).json({ success: false, message: error.message });
     }
 };
 

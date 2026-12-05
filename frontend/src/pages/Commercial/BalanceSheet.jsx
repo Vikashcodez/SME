@@ -1,10 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
+import { useFinancialYear } from '../../context/FinancialYearContext';
 import { accounting as accountingApi } from '../../services/api';
 import toast from 'react-hot-toast';
 import {
   Scale,
   Calendar,
+  CalendarRange,
   RefreshCw,
   Printer,
   CheckCircle2,
@@ -16,9 +18,15 @@ import {
 
 const BalanceSheet = () => {
   const { user } = useAuth();
+  const { financialYears, activeFY, switchFinancialYear, getDefaultRangeForFY } = useFinancialYear();
   const companyId = user?.company_id;
 
-  const [asOnDate, setAsOnDate] = useState(new Date().toISOString().split('T')[0]);
+  const [asOnDate, setAsOnDate] = useState(() => getDefaultRangeForFY().asOnDate);
+  useEffect(() => {
+    if (activeFY) {
+      setAsOnDate(getDefaultRangeForFY(activeFY).asOnDate);
+    }
+  }, [activeFY?.financial_year_id]);
   const [loading, setLoading] = useState(false);
   const [reportData, setReportData] = useState(null);
 
@@ -64,6 +72,20 @@ const BalanceSheet = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {financialYears.length > 0 && activeFY && (
+            <div className="flex items-center gap-1.5 bg-indigo-50 border border-indigo-200 px-3 py-2 rounded-xl text-xs">
+              <CalendarRange className="w-3.5 h-3.5 text-indigo-600" />
+              <select
+                value={String(activeFY.financial_year_id)}
+                onChange={(e) => switchFinancialYear(e.target.value, true)}
+                className="bg-transparent font-bold text-indigo-900 focus:outline-none cursor-pointer"
+              >
+                {financialYears.map((fy) => (
+                  <option key={fy.financial_year_id} value={fy.financial_year_id}>{fy.year_label}</option>
+                ))}
+              </select>
+            </div>
+          )}
           <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 px-3 py-2 rounded-xl text-sm">
             <Calendar className="w-4 h-4 text-slate-400" />
             <span className="text-xs text-slate-400">As on:</span>

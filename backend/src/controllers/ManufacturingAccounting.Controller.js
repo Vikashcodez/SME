@@ -1,5 +1,5 @@
 import pool from '../config/database.js';
-import { applyLedgerBalance, resolveLedger } from '../services/AccountingPosting.js';
+import { applyLedgerBalance, resolveLedger, resolveFinancialYearForDate } from '../services/AccountingPosting.js';
 
 // Helper: Find or create standard ledger
 const ensureLedger = async (client, companyId, code, name, groupCode, drCr = 'DR') => {
@@ -63,18 +63,20 @@ export const recordStockJournal = async (req, res) => {
         const countV = await client.query(`SELECT COUNT(*)::INT AS cnt FROM vouchers WHERE company_id = $1`, [companyId]);
         const vNum = `STK-${new Date().getFullYear()}-${(countV.rows[0].cnt + 1).toString().padStart(4, '0')}`;
 
+        const stkFy = await resolveFinancialYearForDate(client, companyId, voucher_date);
+
         const voucherRes = await client.query(`
             INSERT INTO vouchers (
-                company_id, branch_id, voucher_type_id, voucher_number, voucher_date,
+                company_id, branch_id, financial_year_id, voucher_type_id, voucher_number, voucher_date,
                 narration, reference_number, reference_date, source_module, source_document_id,
                 is_posted, created_by, posted_by, posted_at
             ) VALUES (
-                $1, $2, $3, $4, $5,
-                $6, $7, $5, 'INVENTORY_CLEARING', $8,
-                TRUE, $9, $9, CURRENT_TIMESTAMP
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $6, 'INVENTORY_CLEARING', $9,
+                TRUE, $10, $10, CURRENT_TIMESTAMP
             ) RETURNING voucher_id, voucher_number
         `, [
-            companyId, branchId, voucherTypeId, vNum, voucher_date,
+            companyId, branchId, stkFy.financial_year_id, voucherTypeId, vNum, voucher_date,
             narration || `Stock Journal: Consumed ₹${totalConsumptionCost.toFixed(2)}, Produced ₹${totalProducedCost.toFixed(2)}`,
             vNum, production_order_id || null, createdBy
         ]);
@@ -215,18 +217,20 @@ export const recordScrapAccounting = async (req, res) => {
         const countV = await client.query(`SELECT COUNT(*)::INT AS cnt FROM vouchers WHERE company_id = $1`, [companyId]);
         const vNum = `SCRAP-${new Date().getFullYear()}-${(countV.rows[0].cnt + 1).toString().padStart(4, '0')}`;
 
+        const scrapFy = await resolveFinancialYearForDate(client, companyId, voucher_date);
+
         const voucherRes = await client.query(`
             INSERT INTO vouchers (
-                company_id, branch_id, voucher_type_id, voucher_number, voucher_date,
+                company_id, branch_id, financial_year_id, voucher_type_id, voucher_number, voucher_date,
                 narration, reference_number, reference_date, source_module, source_document_id,
                 is_posted, created_by, posted_by, posted_at
             ) VALUES (
-                $1, $2, $3, $4, $5,
-                $6, $7, $5, 'INVENTORY_CLEARING', $8,
-                TRUE, $9, $9, CURRENT_TIMESTAMP
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $6, 'INVENTORY_CLEARING', $9,
+                TRUE, $10, $10, CURRENT_TIMESTAMP
             ) RETURNING voucher_id, voucher_number
         `, [
-            companyId, branchId, voucherTypeId, vNum, voucher_date,
+            companyId, branchId, scrapFy.financial_year_id, voucherTypeId, vNum, voucher_date,
             `Abnormal Loss: Rejection of ${qty} units (${scrap_reason})`,
             vNum, quality_check_id || null, createdBy
         ]);
@@ -311,18 +315,20 @@ export const recordReworkAccounting = async (req, res) => {
         const countV = await client.query(`SELECT COUNT(*)::INT AS cnt FROM vouchers WHERE company_id = $1`, [companyId]);
         const vNum = `RWK-${new Date().getFullYear()}-${(countV.rows[0].cnt + 1).toString().padStart(4, '0')}`;
 
+        const rwkFy = await resolveFinancialYearForDate(client, companyId, voucher_date);
+
         const voucherRes = await client.query(`
             INSERT INTO vouchers (
-                company_id, branch_id, voucher_type_id, voucher_number, voucher_date,
+                company_id, branch_id, financial_year_id, voucher_type_id, voucher_number, voucher_date,
                 narration, reference_number, reference_date, source_module, source_document_id,
                 is_posted, created_by, posted_by, posted_at
             ) VALUES (
-                $1, $2, $3, $4, $5,
-                $6, $7, $5, 'INVENTORY_CLEARING', $8,
-                TRUE, $9, $9, CURRENT_TIMESTAMP
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $6, 'INVENTORY_CLEARING', $9,
+                TRUE, $10, $10, CURRENT_TIMESTAMP
             ) RETURNING voucher_id, voucher_number
         `, [
-            companyId, branchId, voucherTypeId, vNum, voucher_date,
+            companyId, branchId, rwkFy.financial_year_id, voucherTypeId, vNum, voucher_date,
             `Rework Cost: ₹${totalReworkCost.toFixed(2)} (${rework_reason})`,
             vNum, production_rework_id || null, createdBy
         ]);

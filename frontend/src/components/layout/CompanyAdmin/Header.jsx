@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../../context/AuthContext';
+import { useFinancialYear } from '../../../context/FinancialYearContext';
 
 const Header = ({ toggleSidebar }) => {
   const { user, logout } = useAuth();
+  const { financialYears, activeFY, switchFinancialYear } = useFinancialYear();
   const navigate = useNavigate();
 
   const [now, setNow] = useState(new Date());
@@ -93,7 +95,7 @@ const Header = ({ toggleSidebar }) => {
         }}
       >
         {/* LEFT */}
-        <div style={{ display: 'flex', alignItems: 'center', minWidth: '120px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: '180px' }}>
           <button onClick={toggleSidebar} className="crm-hamburger">
             <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
               <line x1="3" y1="4.5" x2="15" y2="4.5" />
@@ -101,6 +103,56 @@ const Header = ({ toggleSidebar }) => {
               <line x1="3" y1="13.5" x2="15" y2="13.5" />
             </svg>
           </button>
+
+          {financialYears.length > 0 && activeFY && (
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              background: '#eef2ff',
+              border: '1px solid #c7d2fe',
+              borderRadius: '20px',
+              padding: '3px 10px'
+            }}>
+              <span style={{ fontSize: '10.5px', fontWeight: 700, color: '#4338ca' }}>FY:</span>
+              <select
+                value={String(activeFY.financial_year_id)}
+                onChange={(e) => switchFinancialYear(e.target.value, true)}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  color: '#312e81',
+                  cursor: 'pointer',
+                  outline: 'none'
+                }}
+                title="Switch Active Financial Year"
+              >
+                {financialYears.map((fy) => (
+                  <option key={fy.financial_year_id} value={fy.financial_year_id}>
+                    {fy.year_label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => navigate('/financial-year')}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  fontSize: '10.5px',
+                  fontWeight: 600,
+                  color: '#4f46e5',
+                  cursor: 'pointer',
+                  padding: '0 2px'
+                }}
+                title="Configure Financial Year"
+              >
+                Config
+              </button>
+            </div>
+          )}
         </div>
 
         {/* CENTER: Clock */}

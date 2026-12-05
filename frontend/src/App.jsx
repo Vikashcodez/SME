@@ -2,6 +2,7 @@ import React from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
 import { Toaster } from 'react-hot-toast';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { FinancialYearProvider } from './context/FinancialYearContext';
 import ProtectedRoute from './components/ProtectedRoute';
 import AdminLayout from './components/layout/SuperAdmin/Layout';
 import CompanyAdminLayout from './components/layout/CompanyAdmin/Layout';
@@ -40,6 +41,7 @@ import BalanceSheet from './pages/Commercial/BalanceSheet';
 import PurchaseInvoiceManagement from './pages/Commercial/PurchaseInvoiceManagement';
 import ManufacturingJournal from './pages/Commercial/ManufacturingJournal';
 import VoucherEntry from './pages/Commercial/VoucherEntry';
+import FinancialYearSettings from './pages/Commercial/FinancialYearSettings';
 import Compliance from './pages/Commercial/Compliance';
 import LedgerManagement from './pages/Commercial/LedgerManagement';
 import TaxMaster from './pages/Master Data/TaxMaster';
@@ -410,6 +412,17 @@ const AppContent = () => {
       />
 
       <Route
+        path="/financial-year"
+        element={
+          <ProtectedRoute requiredRole="company_admin">
+            <CompanyAdminLayout>
+              <FinancialYearSettings />
+            </CompanyAdminLayout>
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
         path="/profit-and-loss"
         element={
           <ProtectedRoute requiredRole="company_admin">
@@ -752,6 +765,17 @@ const AppContent = () => {
       />
 
       <Route
+        path="/branch/financial-year"
+        element={
+          <ProtectedRoute requiredRole="branch_admin">
+            <BranchAdminLayout>
+              <FinancialYearSettings />
+            </BranchAdminLayout>
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
         path="/branch/profit-and-loss"
         element={
           <ProtectedRoute requiredRole="branch_admin">
@@ -862,34 +886,36 @@ function App() {
   return (
     <Router>
       <AuthProvider>
-        <Toaster
-          position="top-right"
-          toastOptions={{
-            duration: 4000,
-            style: {
-              background: '#363636',
-              color: '#fff',
-            },
-            success: {
-              duration: 3000,
-              iconTheme: {
-                primary: '#4ade80',
-                secondary: '#fff',
-              },
-            },
-            error: {
+        <FinancialYearProvider>
+          <Toaster
+            position="top-right"
+            toastOptions={{
               duration: 4000,
-              iconTheme: {
-                primary: '#ef4444',
-                secondary: '#fff',
+              style: {
+                background: '#363636',
+                color: '#fff',
               },
-            },
-          }}
-        />
-        <AppContent />
-        <ErrorBoundary fallback={null}>
-          <TutorialChatbot />
-        </ErrorBoundary>
+              success: {
+                duration: 3000,
+                iconTheme: {
+                  primary: '#4ade80',
+                  secondary: '#fff',
+                },
+              },
+              error: {
+                duration: 4000,
+                iconTheme: {
+                  primary: '#ef4444',
+                  secondary: '#fff',
+                },
+              },
+            }}
+          />
+          <AppContent />
+          <ErrorBoundary fallback={null}>
+            <TutorialChatbot />
+          </ErrorBoundary>
+        </FinancialYearProvider>
       </AuthProvider>
     </Router>
   );
