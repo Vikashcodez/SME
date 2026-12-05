@@ -66,6 +66,7 @@ body {
   margin-left: var(--crm-sidebar-w, 224px);
   width: calc(100% - var(--crm-sidebar-w, 224px));
   min-width: 0;
+  padding-bottom: 30px;
 }
 
 .crm-header {
@@ -325,108 +326,166 @@ body {
 }
 
 /* ==========================================================================
-   4. ENTERPRISE POPUP MODAL & SLIDE-OVER DRAWER POLISH
+   4. TALLY FULL-PAGE WORKSPACE CONTAINER (Replaces Cramped Pop-up Modals)
    ========================================================================== */
-@keyframes crmModalPop {
+@keyframes tallyPageIn {
   from {
     opacity: 0;
-    transform: translateY(6px) scale(0.985);
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translateY(0);
   }
 }
 
-.crm-modal-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 90;
-  background: rgba(15, 23, 42, 0.36);
-  backdrop-filter: blur(3px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 14px;
+/* Universal Page Container used by CrmModal and all module forms/views */
+.crm-modal-backdrop,
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) {
+  position: fixed !important;
+  top: 48px !important;
+  right: 0 !important;
+  bottom: 30px !important;
+  left: var(--crm-sidebar-w, 224px) !important;
+  z-index: 45 !important;
+  background: var(--crm-canvas) !important;
+  backdrop-filter: none !important;
+  padding: 12px 16px !important;
+  display: flex !important;
+  align-items: flex-start !important;
+  justify-content: center !important;
+  overflow-y: auto !important;
+}
+
+@media (max-width: 1023px) {
+  .crm-modal-backdrop,
+  .crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) {
+    left: 0 !important;
+    padding: 10px !important;
+  }
 }
 
 .crm-modal-backdrop.crm-modal-drawer {
-  justify-content: flex-end;
-  padding: 0;
+  justify-content: center !important;
+  padding: 12px 16px !important;
 }
 
-.crm-modal-dialog {
-  background: #ffffff;
-  border: 1px solid #cbd5e1;
-  border-radius: 10px;
-  box-shadow: 0 22px 50px -12px rgba(15, 23, 42, 0.2), 0 4px 14px rgba(2, 132, 199, 0.06);
-  width: 100%;
-  max-height: 92vh;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  animation: crmModalPop 0.16s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+.crm-modal-dialog,
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) > div.bg-white,
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) > form.bg-white {
+  background: #ffffff !important;
+  border: 1px solid #cbd5e1 !important;
+  border-radius: 8px !important;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05) !important;
+  width: 100% !important;
+  max-width: 1280px !important;
+  height: auto !important;
+  min-height: calc(100vh - 102px) !important;
+  max-height: none !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: visible !important;
+  animation: tallyPageIn 0.14s ease-out forwards;
+}
+
+.crm-modal-dialog.max-w-md,
+.crm-modal-dialog.max-w-lg,
+.crm-modal-dialog.max-w-2xl {
+  max-width: 1040px !important;
 }
 
 .crm-modal-dialog.crm-modal-drawer-panel {
-  border-radius: 0;
-  border-left: 1px solid #cbd5e1;
-  height: 100vh;
-  max-height: 100vh;
+  border-radius: 8px !important;
+  border: 1px solid #cbd5e1 !important;
+  height: auto !important;
+  min-height: calc(100vh - 102px) !important;
+  max-height: none !important;
 }
 
+/* Light-blue top Tally Screen Header Bar inside page views */
 .crm-modal-header {
-  padding: 12px 18px;
+  padding: 12px 20px;
   background: linear-gradient(180deg, #f0f7ff 0%, #f8fbff 100%);
-  border-bottom: 1px solid #dbeafe;
+  border-bottom: 1px solid #bae6fd;
+  border-top-left-radius: 8px;
+  border-top-right-radius: 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-shrink: 0;
+  position: sticky;
+  top: -12px;
+  z-index: 10;
 }
 
 .crm-modal-body {
-  padding: 16px 18px;
-  overflow-y: auto;
+  padding: 18px 20px;
   flex: 1;
   min-height: 0;
 }
 
 .crm-modal-footer {
-  padding: 10px 18px;
+  padding: 10px 20px;
   background: #f8fafd;
   border-top: 1px solid #e2e8f0;
+  border-bottom-left-radius: 8px;
+  border-bottom-right-radius: 8px;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 10px;
   flex-shrink: 0;
+  position: sticky;
+  bottom: -12px;
+  z-index: 10;
 }
 
-/* Harmonize existing inline modals inside pages so none have dark/ugly borders */
-.fixed.inset-0 > div.bg-white {
-  border-radius: 10px !important;
-  border-color: #cbd5e1 !important;
-  box-shadow: 0 22px 50px -12px rgba(15, 23, 42, 0.2) !important;
-}
-
-.fixed.inset-0 > div.bg-white > .bg-slate-900 {
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) > div.bg-white > .bg-slate-900,
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) > form.bg-white > .bg-slate-900 {
   background: linear-gradient(180deg, #f0f7ff 0%, #f8fbff 100%) !important;
   color: #0f172a !important;
   border-bottom: 1px solid #bae6fd !important;
+  border-top-left-radius: 8px !important;
+  border-top-right-radius: 8px !important;
 }
 
-.fixed.inset-0 > div.bg-white > .bg-slate-900 .text-white,
-.fixed.inset-0 > div.bg-white > .bg-slate-900 h2,
-.fixed.inset-0 > div.bg-white > .bg-slate-900 h3 {
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) > div.bg-white > .bg-slate-900 .text-white,
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) > div.bg-white > .bg-slate-900 h2,
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) > div.bg-white > .bg-slate-900 h3,
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) > form.bg-white > .bg-slate-900 h2,
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) > form.bg-white > .bg-slate-900 h3 {
   color: #0f172a !important;
 }
 
-.fixed.inset-0 > div.bg-white > .bg-slate-900 .text-indigo-300,
-.fixed.inset-0 > div.bg-white > .bg-slate-900 .text-slate-300,
-.fixed.inset-0 > div.bg-white > .bg-slate-900 .text-slate-400 {
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) > div.bg-white > .bg-slate-900 .text-indigo-300,
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) > div.bg-white > .bg-slate-900 .text-slate-300,
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) > div.bg-white > .bg-slate-900 .text-slate-400 {
   color: #0369a1 !important;
+}
+
+/* Remove inner clipped scrolling inside converted page views unless intentionally tabular */
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) .max-h-\[75vh\],
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) .max-h-\[80vh\],
+.crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) .max-h-\[90vh\] {
+  max-height: none !important;
+}
+
+/* Keyboard Focus Ring Visibility (Zero-Mouse Tally Mode) */
+.crm-shell-root input:focus,
+.crm-shell-root select:focus,
+.crm-shell-root textarea:focus,
+.crm-shell-root button:focus-visible,
+.crm-shell-root a:focus-visible {
+  outline: 2px solid rgba(2, 132, 199, 0.55);
+  outline-offset: 1px;
+}
+
+/* Tally Active / Keyboard Highlighted Select Look */
+.tally-select-active {
+  border-color: #0284c7 !important;
+  background-color: #f0f7ff !important;
+  box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.16) !important;
 }
 
 /* ==========================================================================

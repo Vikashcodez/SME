@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../../context/AuthContext';
+import { useTallyKeyboard } from '../../../context/TallyKeyboardContext';
 import Logo from '../../../assets/logo.png';
 import {
   LayoutDashboard,
@@ -41,6 +42,7 @@ const Sidebar = ({ isCollapsed, onToggleCollapse, isMobileOpen, onCloseMobile })
   });
   const { user } = useAuth();
   const navigate = useNavigate();
+  const tallyKb = useTallyKeyboard();
 
   // Clean, de-duplicated SME Finance, Tally & CRM navigation structure
   const menuSections = [
@@ -221,10 +223,10 @@ const Sidebar = ({ isCollapsed, onToggleCollapse, isMobileOpen, onCloseMobile })
                               {!isCollapsed && (
                                 <span className="flex-1 truncate">{item.label}</span>
                               )}
-                              {!isCollapsed && item.badge && (
-                                <span className="px-1.5 py-0.5 text-[9px] font-bold rounded bg-[#f0f7ff] text-[#0369a1] border border-[#bae6fd] shrink-0 leading-none">
-                                  {item.badge}
-                                </span>
+                              {!isCollapsed && (item.badge || tallyKb?.getHotkeyForPath?.(item.path)) && (
+                                <kbd className="px-1.5 py-0.5 text-[9px] font-mono font-bold rounded bg-[#f0f7ff] text-[#0369a1] border border-[#bae6fd] shrink-0 leading-none">
+                                  {item.badge || tallyKb?.getHotkeyForPath?.(item.path)}
+                                </kbd>
                               )}
                             </>
                           )}

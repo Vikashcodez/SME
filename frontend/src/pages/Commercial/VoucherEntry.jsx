@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useFinancialYear } from '../../context/FinancialYearContext';
 import {
@@ -117,10 +118,14 @@ const NarrationField = ({ value, onChange, label = 'Narration', placeholder = 'B
 const VoucherEntry = () => {
   const { user } = useAuth();
   const { financialYears, activeFY, switchFinancialYear } = useFinancialYear();
+  const [searchParams] = useSearchParams();
   const companyId = user?.company_id;
 
+  const urlMode = searchParams.get('mode');
+  const urlAcct = searchParams.get('acct');
+
   // Active Tally Voucher Type
-  const [activeMode, setActiveMode] = useState('PURCHASE_INWARD');
+  const [activeMode, setActiveMode] = useState(urlMode || 'PURCHASE_INWARD');
   const [selectedBranchId, setSelectedBranchId] = useState(user?.branch_id || '');
   const [submitting, setSubmitting] = useState(false);
 
@@ -266,6 +271,26 @@ const VoucherEntry = () => {
       { ledger_id: '', debit_amount: '', credit_amount: '', narration: '' }
     ]
   });
+
+  // Sync Tally mode from URL query (?mode=...&acct=...) or global hotkey events
+  useEffect(() => {
+    if (urlMode) {
+      setActiveMode(urlMode);
+    }
+    if (urlAcct) {
+      setAcctVoucherForm(prev => ({ ...prev, voucher_type_code: urlAcct }));
+    }
+  }, [urlMode, urlAcct]);
+
+  useEffect(() => {
+    const onVoucherModeEvent = (ev) => {
+      const { mode, acct } = ev.detail || {};
+      if (mode) setActiveMode(mode);
+      if (acct) setAcctVoucherForm(prev => ({ ...prev, voucher_type_code: acct }));
+    };
+    window.addEventListener('tectum:voucher-mode', onVoucherModeEvent);
+    return () => window.removeEventListener('tectum:voucher-mode', onVoucherModeEvent);
+  }, []);
 
   // -----------------------------------------------------------------------
   // Tally Keyboard Shortcuts (F4..F9, Alt+F7)

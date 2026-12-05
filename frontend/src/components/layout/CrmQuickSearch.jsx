@@ -2,10 +2,12 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Search, ArrowRight, Plus, CalendarRange } from 'lucide-react';
 import { useFinancialYear } from '../../context/FinancialYearContext';
+import { useTallyKeyboard } from '../../context/TallyKeyboardContext';
 
 export const CrmHeaderQuickTools = ({ routes = [], fyConfigPath = '/financial-year', voucherPath = '/voucher-entry' }) => {
   const navigate = useNavigate();
   const { financialYears, activeFY, switchFinancialYear } = useFinancialYear();
+  const tallyKb = useTallyKeyboard();
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
@@ -37,6 +39,7 @@ export const CrmHeaderQuickTools = ({ routes = [], fyConfigPath = '/financial-ye
           <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
           <input
             type="text"
+            data-no-tally-enter="true"
             value={query}
             onFocus={() => setOpen(true)}
             onChange={(e) => {
@@ -55,6 +58,14 @@ export const CrmHeaderQuickTools = ({ routes = [], fyConfigPath = '/financial-ye
             placeholder="Quick jump (Day Book, Ledger, Sales, FY...)"
             className="w-full bg-transparent text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none"
           />
+          <button
+            type="button"
+            onClick={() => tallyKb?.openGoTo?.()}
+            className="px-1.5 py-0.5 rounded bg-[#f0f7ff] border border-[#bae6fd] text-[10px] font-mono font-bold text-[#0369a1] hover:bg-[#e0f2fe] shrink-0"
+            title="Open Tally Go To (Alt+G)"
+          >
+            Alt+G
+          </button>
         </div>
         {open && matches.length > 0 && (
           <div className="absolute left-0 right-0 top-[calc(100%+5px)] bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-50">

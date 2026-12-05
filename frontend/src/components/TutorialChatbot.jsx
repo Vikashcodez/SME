@@ -802,7 +802,7 @@ const TutorialChatbot = () => {
   return (
     <>
       {/* 1. FLOATING ATTENTION-GRABBING POPUP BUBBLE & QUESTION MARK TRIGGER */}
-      <div className="fixed bottom-6 right-6 z-50 flex flex-col items-end">
+      <div className="fixed bottom-10 right-5 z-50 flex flex-col items-end">
         
         {/* "Help, help. Need help?" Attention Bubble Popup */}
         {showPopupBubble && !isOpen && (
@@ -811,17 +811,17 @@ const TutorialChatbot = () => {
               setIsOpen(true);
               setShowPopupBubble(false);
             }}
-            className="mb-3 max-w-xs sm:max-w-sm bg-white rounded-2xl p-3.5 shadow-2xl border-2 border-emerald-500/80 text-slate-800 cursor-pointer animate-in fade-in slide-in-from-bottom-3 duration-200 hover:scale-102 transition-all relative group"
+            className="mb-3 max-w-xs sm:max-w-sm bg-white rounded-xl p-3.5 shadow-xl border border-[#7dd3fc] text-slate-800 cursor-pointer animate-in fade-in slide-in-from-bottom-3 duration-200 transition-all relative group"
           >
             <div className="flex items-start gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0 mt-0.5">
+              <div className="w-8 h-8 rounded-lg bg-[#e0f2fe] text-[#0284c7] flex items-center justify-center shrink-0 mt-0.5">
                 <Bot size={18} className="animate-pulse" />
               </div>
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-black text-emerald-800 flex items-center gap-1">
-                    <Sparkles size={12} className="text-amber-500" />
-                    <span>Help, help. Need help?</span>
+                  <span className="text-xs font-bold text-[#0369a1] flex items-center gap-1">
+                    <Sparkles size={12} className="text-[#0284c7]" />
+                    <span>ERP &amp; Tally Help</span>
                   </span>
                   <button
                     type="button"
@@ -838,7 +838,7 @@ const TutorialChatbot = () => {
                 <p className="text-xs text-slate-600 leading-snug">
                   Click here! Ask me <b>how to use this software</b>, enter ledgers, add current assets & liabilities, or navigate the sidebar.
                 </p>
-                <div className="pt-0.5 flex items-center gap-1 text-2xs text-emerald-700 font-bold">
+                <div className="pt-0.5 flex items-center gap-1 text-2xs text-[#0284c7] font-bold">
                   <span>Start Tutorial Chat</span>
                   <CornerDownRight size={11} />
                 </div>
@@ -846,7 +846,7 @@ const TutorialChatbot = () => {
             </div>
 
             {/* Speech bubble tail pointer */}
-            <div className="absolute -bottom-2 right-6 w-4 h-4 bg-white border-r-2 border-b-2 border-emerald-500/80 rotate-45 transform" />
+            <div className="absolute -bottom-2 right-5 w-4 h-4 bg-white border-r border-b border-[#7dd3fc] rotate-45 transform" />
           </div>
         )}
 

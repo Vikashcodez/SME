@@ -3,6 +3,7 @@ import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-d
 import { Toaster } from 'react-hot-toast';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { FinancialYearProvider } from './context/FinancialYearContext';
+import { TallyKeyboardProvider } from './context/TallyKeyboardContext';
 import ProtectedRoute from './components/ProtectedRoute';
 import AdminLayout from './components/layout/SuperAdmin/Layout';
 import CompanyAdminLayout from './components/layout/CompanyAdmin/Layout';
@@ -887,34 +888,36 @@ function App() {
     <Router>
       <AuthProvider>
         <FinancialYearProvider>
-          <Toaster
-            position="top-right"
-            toastOptions={{
-              duration: 4000,
-              style: {
-                background: '#363636',
-                color: '#fff',
-              },
-              success: {
-                duration: 3000,
-                iconTheme: {
-                  primary: '#4ade80',
-                  secondary: '#fff',
-                },
-              },
-              error: {
+          <TallyKeyboardProvider>
+            <Toaster
+              position="top-right"
+              toastOptions={{
                 duration: 4000,
-                iconTheme: {
-                  primary: '#ef4444',
-                  secondary: '#fff',
+                style: {
+                  background: '#363636',
+                  color: '#fff',
                 },
-              },
-            }}
-          />
-          <AppContent />
-          <ErrorBoundary fallback={null}>
-            <TutorialChatbot />
-          </ErrorBoundary>
+                success: {
+                  duration: 3000,
+                  iconTheme: {
+                    primary: '#4ade80',
+                    secondary: '#fff',
+                  },
+                },
+                error: {
+                  duration: 4000,
+                  iconTheme: {
+                    primary: '#ef4444',
+                    secondary: '#fff',
+                  },
+                },
+              }}
+            />
+            <AppContent />
+            <ErrorBoundary fallback={null}>
+              <TutorialChatbot />
+            </ErrorBoundary>
+          </TallyKeyboardProvider>
         </FinancialYearProvider>
       </AuthProvider>
     </Router>
