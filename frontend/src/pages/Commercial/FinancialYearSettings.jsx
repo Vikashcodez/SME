@@ -187,88 +187,88 @@ const FinancialYearSettings = () => {
   };
 
   return (
-    <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-6">
+    <div className="p-3 sm:p-4 max-w-[1580px] mx-auto space-y-3">
       {/* Header Banner */}
-      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="flex items-start gap-3.5">
-          <div className="p-3 bg-indigo-50 text-indigo-600 rounded-xl border border-indigo-100">
-            <CalendarRange className="w-6 h-6" />
+      <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <div className="p-2.5 bg-[#eff6ff] text-[#0065ff] rounded-lg border border-blue-100">
+            <CalendarRange className="w-5 h-5" />
           </div>
           <div>
             <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="text-xl sm:text-2xl font-bold text-slate-900">
+              <h1 className="text-base sm:text-lg font-bold text-slate-900">
                 Financial Year &amp; Tally Period Configuration
               </h1>
               {activeFY && (
-                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-[#eff6ff] text-[#0065ff] border border-blue-200">
                   Active: {activeFY.year_label}
                 </span>
               )}
             </div>
-            <p className="text-xs sm:text-sm text-slate-500 mt-1">
-              Define Tally-compliant accounting Financial Years, set Books Beginning From dates, control monthly period locks, and switch active reporting year.
+            <p className="text-xs text-slate-500 mt-0.5">
+              Define Financial Years, set Books Beginning From dates, manage monthly period locks, and switch active reporting year.
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
             onClick={() => navigate(dayBookRoute)}
-            className="inline-flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold shadow-sm transition"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0065ff] hover:bg-[#0052cc] text-white rounded-lg text-xs font-semibold shadow-xs transition"
           >
-            <BookOpen className="w-4 h-4" />
+            <BookOpen className="w-3.5 h-3.5" />
             Open Day Book (Monthly P&amp;L)
           </button>
           <button
             type="button"
             onClick={() => navigate(plRoute)}
-            className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold shadow-sm transition"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold transition"
           >
             Profit &amp; Loss Account
-            <ArrowRight className="w-3.5 h-3.5" />
+            <ArrowRight className="w-3.5 h-3.5 text-[#0065ff]" />
           </button>
           <button
             type="button"
             onClick={refreshFinancialYears}
-            className="p-2 border border-slate-200 hover:bg-slate-50 rounded-xl text-slate-600"
+            className="p-2 border border-slate-200 hover:bg-slate-50 rounded-lg text-slate-600"
             title="Refresh"
           >
-            <RefreshCw className={`w-4 h-4 ${loadingFY ? 'animate-spin text-indigo-600' : ''}`} />
+            <RefreshCw className={`w-4 h-4 ${loadingFY ? 'animate-spin text-[#0065ff]' : ''}`} />
           </button>
         </div>
       </div>
 
       {/* Active Financial Year Snapshot */}
       {activeFY && (
-        <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white rounded-2xl p-5 shadow-sm grid grid-cols-2 sm:grid-cols-5 gap-4 items-center">
+        <div className="bg-white border border-blue-200 rounded-xl px-4 py-3 grid grid-cols-2 sm:grid-cols-5 gap-3 items-center">
           <div>
-            <span className="text-[10px] uppercase tracking-widest text-indigo-300 font-bold">Current Financial Year</span>
-            <div className="text-xl font-bold mt-0.5">{activeFY.year_label}</div>
+            <span className="text-[10px] uppercase tracking-wider text-[#0065ff] font-bold">Current Financial Year</span>
+            <div className="text-base font-bold text-slate-900 mt-0.5">{activeFY.year_label}</div>
           </div>
           <div>
-            <span className="text-[10px] uppercase tracking-widest text-slate-400 font-semibold">Period Range</span>
-            <div className="text-xs sm:text-sm font-semibold mt-0.5 font-mono">
+            <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Period Range</span>
+            <div className="text-xs font-semibold text-slate-800 mt-0.5 font-mono">
               {formatShortDate(activeFY.start_date)} → {formatShortDate(activeFY.end_date)}
             </div>
           </div>
           <div>
-            <span className="text-[10px] uppercase tracking-widest text-slate-400 font-semibold">Books Beginning From</span>
-            <div className="text-xs sm:text-sm font-semibold mt-0.5 font-mono text-emerald-300">
+            <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Books Beginning From</span>
+            <div className="text-xs font-semibold mt-0.5 font-mono text-[#0065ff]">
               {formatShortDate(activeFY.books_beginning_from || activeFY.start_date)}
             </div>
           </div>
           <div>
-            <span className="text-[10px] uppercase tracking-widest text-slate-400 font-semibold">Posted Vouchers</span>
-            <div className="text-sm font-bold mt-0.5">
+            <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Posted Vouchers</span>
+            <div className="text-xs font-bold text-slate-900 mt-0.5">
               {activeFY.voucher_count || 0} Entries ({12 - (activeFY.locked_period_count || 0)}/12 Months Open)
             </div>
           </div>
           <div className="flex justify-start sm:justify-end">
-            <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold ${
+            <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold ${
               activeFY.is_closed
-                ? 'bg-rose-500/20 text-rose-200 border border-rose-400/40'
-                : 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/40'
+                ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
             }`}>
               {activeFY.is_closed ? <Lock className="w-3.5 h-3.5" /> : <ShieldCheck className="w-3.5 h-3.5" />}
               {activeFY.is_closed ? 'Year Closed' : 'Active & Open'}

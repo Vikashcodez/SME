@@ -630,72 +630,71 @@ const ExcelImportModal = ({
       )}
 
       {/* Main Workstation Window */}
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-300 w-full max-w-7xl max-h-[94vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+      <div className="bg-white rounded-xl shadow-xl border border-slate-300 w-full max-w-7xl max-h-[92vh] flex flex-col overflow-hidden">
         
-        {/* Top Header Bar */}
-        <div className="px-5 py-3.5 border-b border-slate-200 bg-linear-to-r from-emerald-700 via-teal-700 to-slate-800 text-white flex items-center justify-between shadow-sm">
+        {/* Top Header Bar - Light Blue & White LeadSquared Style */}
+        <div className="px-5 py-3 border-b border-[#bae6fd] bg-linear-to-r from-[#f0f7ff] to-[#f8fbff] text-slate-900 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-white/15 border border-white/20 flex items-center justify-center text-white shadow-xs">
-              <FileSpreadsheet size={22} className="text-emerald-300" />
+            <div className="w-9 h-9 rounded-lg bg-[#e0f2fe] border border-[#bae6fd] flex items-center justify-center text-[#0284c7]">
+              <FileSpreadsheet size={19} />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h2 className="text-base sm:text-lg font-bold tracking-tight">
+                <h2 className="text-sm sm:text-base font-bold tracking-tight text-slate-900">
                   {title || `${entityName} Import Workstation`}
                 </h2>
-                <span className="text-2xs px-2 py-0.5 rounded-full bg-emerald-500/25 text-emerald-200 font-semibold border border-emerald-400/30">
+                <span className="text-2xs px-2 py-0.5 rounded-full bg-white text-[#0369a1] font-semibold border border-[#bae6fd]">
                   Spreadsheet UI
                 </span>
               </div>
-              <p className="text-xs text-emerald-100/80 hidden sm:block">
-                Type directly in the Excel grid, upload images in cells, or import from Google Sheets & Excel.
+              <p className="text-[11.5px] text-slate-500 hidden sm:block">
+                Enter rows directly in the grid, upload Excel (.xlsx/.csv), or import from Google Sheets.
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            {/* Foreign Key Guide Toggle */}
             <button
               type="button"
               onClick={() => setShowFkGuide(prev => !prev)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition-all cursor-pointer ${
+              className={`px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 border transition-all cursor-pointer ${
                 showFkGuide 
-                  ? 'bg-amber-400 text-slate-900 border-amber-300 shadow-sm' 
-                  : 'bg-white/10 hover:bg-white/20 text-white border-white/20'
+                  ? 'bg-[#e0f2fe] text-[#0369a1] border-[#7dd3fc]' 
+                  : 'bg-white hover:bg-[#f0f7ff] text-slate-700 border-slate-200'
               }`}
               title="Learn how PAN, GST, Code & Name auto-link relations"
             >
-              <Link2 size={14} className={showFkGuide ? 'text-slate-900' : 'text-amber-300'} />
-              <span className="hidden md:inline">Smart Key Resolver Guide</span>
+              <Link2 size={14} className="text-[#0284c7]" />
+              <span className="hidden md:inline">Key Resolver Guide</span>
               <span className="md:hidden">Keys</span>
             </button>
 
             <button
               onClick={onClose}
-              className="p-1.5 text-white/70 hover:text-white hover:bg-white/15 rounded-lg transition-colors cursor-pointer"
+              className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-blue-100/60 rounded-md transition-colors cursor-pointer"
               title="Close Workstation"
             >
-              <X size={20} />
+              <X size={18} />
             </button>
           </div>
         </div>
 
         {/* Primary Navigation Tabs */}
-        <div className="px-5 py-2.5 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center bg-slate-200/80 p-1 rounded-xl border border-slate-300 text-xs">
+        <div className="px-5 py-2 bg-[#f8fafd] border-b border-slate-200 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 text-xs">
             <button
               type="button"
               onClick={() => setActiveTab('grid')}
-              className={`px-3.5 py-1.5 rounded-lg font-bold flex items-center gap-2 transition-all cursor-pointer ${
+              className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
                 activeTab === 'grid' 
-                  ? 'bg-emerald-600 text-white shadow-xs' 
-                  : 'text-slate-700 hover:text-slate-900 hover:bg-white/50'
+                  ? 'bg-[#0284c7] text-white' 
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
               }`}
             >
-              <Table size={15} />
+              <Table size={14} />
               <span>Excel Grid Sheet</span>
-              <span className={`text-2xs px-1.5 py-0.2 rounded-full font-semibold ${
-                activeTab === 'grid' ? 'bg-emerald-700 text-white' : 'bg-slate-300 text-slate-700'
+              <span className={`text-2xs px-1.5 rounded-full font-semibold ${
+                activeTab === 'grid' ? 'bg-white/20 text-white' : 'bg-slate-200 text-slate-700'
               }`}>
                 {parsedRows.length}
               </span>
@@ -704,36 +703,35 @@ const ExcelImportModal = ({
             <button
               type="button"
               onClick={() => setActiveTab('upload')}
-              className={`px-3.5 py-1.5 rounded-lg font-bold flex items-center gap-2 transition-all cursor-pointer ${
+              className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
                 activeTab === 'upload' 
-                  ? 'bg-emerald-600 text-white shadow-xs' 
-                  : 'text-slate-700 hover:text-slate-900 hover:bg-white/50'
+                  ? 'bg-[#0284c7] text-white' 
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
               }`}
             >
-              <UploadCloud size={15} />
+              <UploadCloud size={14} />
               <span>Excel File Import (.xlsx)</span>
             </button>
 
             <button
               type="button"
               onClick={() => setActiveTab('sheets')}
-              className={`px-3.5 py-1.5 rounded-lg font-bold flex items-center gap-2 transition-all cursor-pointer ${
+              className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
                 activeTab === 'sheets' 
-                  ? 'bg-emerald-600 text-white shadow-xs' 
-                  : 'text-slate-700 hover:text-slate-900 hover:bg-white/50'
+                  ? 'bg-[#0284c7] text-white' 
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
               }`}
             >
-              <Globe size={15} />
+              <Globe size={14} />
               <span>Google Sheets Import</span>
             </button>
           </div>
 
-          {/* Quick Template Download Actions */}
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => handleDownloadTemplate('xlsx')}
-              className="px-3 py-1.5 bg-white hover:bg-slate-50 text-emerald-700 border border-emerald-300 hover:border-emerald-400 text-xs font-bold rounded-lg shadow-2xs flex items-center gap-1.5 transition-all cursor-pointer"
+              className="btn-secondary py-1 px-2.5 text-xs border-[#bae6fd] text-[#0369a1]"
               title="Download pre-formatted Excel template"
             >
               <Download size={13} />
@@ -742,7 +740,7 @@ const ExcelImportModal = ({
             <button
               type="button"
               onClick={() => handleDownloadTemplate('csv')}
-              className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 text-xs font-semibold rounded-lg shadow-2xs flex items-center gap-1 transition-all cursor-pointer"
+              className="btn-secondary py-1 px-2.5 text-xs"
               title="Download CSV template"
             >
               <Download size={13} />
@@ -1435,7 +1433,7 @@ const ExcelImportModal = ({
               type="button"
               disabled={validCount === 0 || submitting}
               onClick={handleSubmit}
-              className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold rounded-xl shadow-md flex items-center gap-2 transition-all cursor-pointer"
+              className="btn-primary py-2 px-4 text-xs disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {submitting ? (
                 <>

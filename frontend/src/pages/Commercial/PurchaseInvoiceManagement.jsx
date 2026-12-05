@@ -494,44 +494,44 @@ const PurchaseInvoiceManagement = () => {
   };
 
   return (
-    <div className="p-6 max-w-7xl mx-auto space-y-6">
+    <div className="p-3 sm:p-4 max-w-[1580px] mx-auto space-y-3">
       {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-white px-4 py-3 rounded-xl border border-slate-200">
         <div className="flex items-center gap-3">
-          <div className="p-3 bg-blue-50 text-blue-600 rounded-xl">
-            <FileText className="w-6 h-6" />
+          <div className="p-2 bg-[#eff6ff] text-[#0065ff] rounded-lg border border-blue-100">
+            <FileText className="w-5 h-5" />
           </div>
           <div>
-            <h1 className="text-2xl font-bold text-slate-900">Purchase Invoices & Vendor Bills</h1>
-            <p className="text-sm text-slate-500">
-              Commercial Raw Material Purchases, Bill-Wise Sundry Creditor Tracking, and Double-Entry Inward Entries
+            <h1 className="text-base sm:text-lg font-bold text-slate-900">Purchase Invoices &amp; Vendor Bills</h1>
+            <p className="text-xs text-slate-500">
+              Raw material purchases, supplier bill tracking &amp; double-entry inward entries.
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <button
             onClick={() => setActiveTab('invoices')}
-            className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${activeTab === 'invoices' ? 'bg-indigo-600 text-white shadow-sm' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${activeTab === 'invoices' ? 'bg-[#0065ff] text-white shadow-xs' : 'bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200'}`}
           >
             All Bills
           </button>
           <button
             onClick={() => setActiveTab('new-invoice')}
-            className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold transition ${activeTab === 'new-invoice' ? 'bg-indigo-600 text-white shadow-sm' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${activeTab === 'new-invoice' ? 'bg-[#0065ff] text-white shadow-xs' : 'bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200'}`}
           >
-            <Plus className="w-4 h-4" /> Record Purchase Bill
+            <Plus className="w-3.5 h-3.5" /> Record Purchase Bill
             {pendingGrns.length > 0 && (
               <span className="ml-1 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-700">
-                {pendingGrns.length} GRN pending
+                {pendingGrns.length} GRN
               </span>
             )}
           </button>
           <button
             onClick={() => setActiveTab('payment-settlement')}
-            className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold transition ${activeTab === 'payment-settlement' ? 'bg-indigo-600 text-white shadow-sm' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${activeTab === 'payment-settlement' ? 'bg-[#0065ff] text-white shadow-xs' : 'bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200'}`}
           >
-            <CreditCard className="w-4 h-4" /> Vendor Payment
+            <CreditCard className="w-3.5 h-3.5" /> Vendor Payment
           </button>
         </div>
       </div>
@@ -1276,15 +1276,15 @@ const PurchaseInvoiceManagement = () => {
 
       {/* Invoice Detail Modal */}
       {isDetailModalOpen && selectedInvoice && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white w-full max-w-3xl rounded-2xl shadow-xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95">
-            <div className="flex items-center justify-between p-6 border-b border-slate-100 bg-slate-50/50">
+        <div className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-3xl rounded-lg shadow-xl border border-slate-300 overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="flex items-center justify-between px-5 py-3 border-b border-[#bae6fd] bg-linear-to-r from-[#f0f7ff] to-[#f8fbff]">
               <div>
-                <span className="text-xs font-bold text-indigo-600 uppercase tracking-wider">Purchase Bill Details</span>
-                <h2 className="text-xl font-bold text-slate-900 mt-0.5">{selectedInvoice.supplier_invoice_number}</h2>
+                <span className="text-[10px] font-bold text-[#0369a1] uppercase tracking-wider">Purchase Bill Details</span>
+                <h2 className="text-base font-bold text-slate-900 mt-0.5">{selectedInvoice.supplier_invoice_number}</h2>
               </div>
-              <button onClick={() => setIsDetailModalOpen(false)} className="p-2 text-slate-400 hover:text-slate-600">
-                <X className="w-5 h-5" />
+              <button onClick={() => setIsDetailModalOpen(false)} className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-blue-100/60 rounded-md">
+                <X className="w-4 h-4" />
               </button>
             </div>
 
@@ -1353,7 +1353,7 @@ const PurchaseInvoiceManagement = () => {
             <div className="p-4 border-t border-slate-100 bg-slate-50/50 flex justify-end">
               <button
                 onClick={() => setIsDetailModalOpen(false)}
-                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-sm font-semibold transition"
+                className="btn-secondary"
               >
                 Close
               </button>

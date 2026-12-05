@@ -1,464 +1,252 @@
 import { useState } from 'react';
-import { NavLink } from 'react-router-dom';
+import { NavLink, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../../context/AuthContext';
 import Logo from '../../../assets/logo.png';
+import {
+  LayoutDashboard,
+  BookOpen,
+  CalendarRange,
+  FileSpreadsheet,
+  Wallet,
+  Building2,
+  Network,
+  Receipt,
+  FileText,
+  Scale,
+  TrendingUp,
+  Landmark,
+  Boxes,
+  Package,
+  Truck,
+  Factory,
+  ShieldCheck,
+  RefreshCw,
+  Users,
+  Briefcase,
+  UserCheck,
+  Plus,
+  Search,
+  ChevronDown,
+  ChevronRight,
+  PanelLeftClose,
+  PanelLeftOpen
+} from 'lucide-react';
 
-const Sidebar = ({ isCollapsed, onToggleCollapse }) => {
+const Sidebar = ({ isCollapsed, onToggleCollapse, isMobileOpen, onCloseMobile }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const [expandedSections, setExpandedSections] = useState({
+    'Gateway & Accounting': true,
+    'Sales & Purchase': true,
+    'Inventory & Mfg': false,
+    'Organization & Masters': false
+  });
   const { user } = useAuth();
+  const navigate = useNavigate();
 
+  // De-duplicated Company Admin SME Finance + Tally + CRM Navigation
   const menuSections = [
     {
-      label: 'Overview',
+      label: 'Gateway & Accounting',
       items: [
-        { path: '/company-dashboard', label: 'Dashboard' },
-        { path: '/voucher-entry', label: 'Tally Voucher Entry', badge: 'F4-F9' },
-        { path: '/financial-year', label: 'Financial Year Config', badge: 'FY' },
-        { path: '/data-import-export', label: 'Import & Export Hub', badge: 'Excel' },
-        { path: '/ledger-management', label: 'Ledger & Banking' },
-        { path: '/branch', label: 'Branches' },
+        { path: '/company-dashboard', label: 'Finance Dashboard', icon: LayoutDashboard },
+        { path: '/voucher-entry', label: 'Voucher Entry', icon: BookOpen, badge: 'F4–F9' },
+        { path: '/day-book', label: 'Day Book & P&L', icon: BookOpen },
+        { path: '/financial-year', label: 'Financial Year', icon: CalendarRange, badge: 'FY' },
+        { path: '/ledger-management', label: 'Ledgers & Banking', icon: Wallet },
+        { path: '/chart-of-accounts', label: 'Chart of Accounts', icon: Network },
+        { path: '/trial-balance', label: 'Trial Balance', icon: Scale },
+        { path: '/profit-and-loss', label: 'Profit & Loss A/c', icon: TrendingUp },
+        { path: '/balance-sheet', label: 'Balance Sheet', icon: Scale }
       ]
     },
     {
-      label: 'Master Data',
+      label: 'Sales & Purchase',
       items: [
-        { path: '/data-import-export', label: 'Universal Data Hub' },
-        { path: '/roles', label: 'Roles Master' },
-        { path: '/departments', label: 'Departments' },
-        { path: '/employees', label: 'Employees' },
-        { path: '/party-master', label: 'Party Master' },
-        { path: '/raw-materials', label: 'Raw Material Master' },
-        { path: '/products', label: 'Product Master' },
-        { path: '/services', label: 'Service Master' },
-        { path: '/chart-of-accounts', label: 'Chart of Accounts' },
-        { path: '/tax-master', label: 'Tax Master' },
+        { path: '/sales-invoices', label: 'Sales Invoices', icon: Receipt },
+        { path: '/quotations-orders', label: 'Quotations & Orders', icon: FileText },
+        { path: '/purchase-invoices', label: 'Purchase Bills', icon: FileText },
+        { path: '/receipts-settlement', label: 'Receipts & Settling', icon: Landmark },
+        { path: '/party-master', label: 'Party Master', icon: Users },
+        { path: '/tax-master', label: 'GST & Tax Master', icon: FileText }
       ]
     },
     {
-      label: 'Commercial & Accounting (Tally)',
+      label: 'Inventory & Mfg',
       items: [
-        { path: '/voucher-entry', label: 'Tally Voucher Entry (All)' },
-        { path: '/financial-year', label: 'Financial Year Config' },
-        { path: '/sales-invoices', label: 'Sales Invoices & Billing' },
-        { path: '/purchase-invoices', label: 'Purchase Invoices & Bills' },
-        { path: '/quotations-orders', label: 'Quotations' },
-        { path: '/receipts-settlement', label: 'Receipts & Payments' },
-        { path: '/day-book', label: 'Day Book & Vouchers' },
-        { path: '/trial-balance', label: 'Trial Balance & Audit' },
-        { path: '/profit-and-loss', label: 'Profit & Loss Account' },
-        { path: '/balance-sheet', label: 'Balance Sheet' },
-        { path: '/manufacturing-journal', label: 'Stock & Mfg Journal' },
+        { path: '/grn', label: 'Goods Receipt (GRN)', icon: Truck },
+        { path: '/manufacturing-journal', label: 'Stock & Mfg Journal', icon: Factory },
+        { path: '/raw-materials', label: 'Raw Material Master', icon: Package },
+        { path: '/raw-material-inventory', label: 'Raw Materials Stock', icon: Package },
+        { path: '/products', label: 'Product Master', icon: Boxes },
+        { path: '/product-inventory', label: 'Finished Goods Stock', icon: Boxes },
+        { path: '/production-masters', label: 'BOM & Production', icon: Factory },
+        { path: '/production-orders', label: 'Production Orders', icon: Factory },
+        { path: '/quality-checks', label: 'Quality Check (QC)', icon: ShieldCheck },
+        { path: '/rework-management', label: 'Rework & Scrap', icon: RefreshCw },
+        { path: '/assets-inventory', label: 'Fixed Assets', icon: Briefcase }
       ]
     },
     {
-      label: 'Inventory & Production',
+      label: 'Organization & Masters',
       items: [
-        { path: '/grn', label: 'Goods Receipt (GRN)' },
-        { path: '/raw-material-inventory', label: 'Raw Materials Stock' },
-        { path: '/production', label: 'Production & Manufacturing' },
-        { path: '/quality-checks', label: 'Quality Check (QC)' },
-        { path: '/rework-management', label: 'Rework & Rejections' },
-        { path: '/product-inventory', label: 'Finished Goods Stock' },
-        { path: '/assets-inventory', label: 'Assets Inventory' },
-      ]
-    },
-    {
-      label: 'Management',
-      items: [
-        { path: '/users', label: 'Users', badge: 3 },
-        { path: '/invoices', label: 'Invoices', badge: 12 },
-      ]
-    },
-    {
-      label: 'Insights',
-      items: [
-        { path: '/reports', label: 'Reports' },
-      ]
-    },
-    {
-      label: 'System',
-      items: [
-        { path: '/settings', label: 'Settings' },
+        { path: '/branch', label: 'Branches', icon: Building2 },
+        { path: '/employees', label: 'Employees', icon: UserCheck },
+        { path: '/departments', label: 'Departments', icon: Network },
+        { path: '/roles', label: 'Roles Master', icon: ShieldCheck },
+        { path: '/services', label: 'Service Master', icon: Briefcase },
+        { path: '/compliance', label: 'Statutory & GST/TDS', icon: ShieldCheck },
+        { path: '/data-import-export', label: 'Excel Import / Export', icon: FileSpreadsheet, badge: 'Excel' }
       ]
     }
   ];
 
-  const visibleMenuSections = user?.is_company_admin
-    ? menuSections.filter(section => section.label === 'Overview')
-    : menuSections;
+  const visibleMenuSections = menuSections
+    .map((section) => ({
+      ...section,
+      items: section.items.filter(
+        (item) => !searchQuery || item.label.toLowerCase().includes(searchQuery.toLowerCase())
+      )
+    }))
+    .filter((section) => section.items.length > 0);
 
-  const sidebarWidth = isCollapsed ? 62 : 236;
+  const toggleSection = (label) => {
+    setExpandedSections((current) => ({
+      ...current,
+      [label]: current[label] === undefined ? true : !current[label]
+    }));
+  };
 
   return (
-    <>
-      <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap');
-
-        .crm-sidebar * {
-          font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-          box-sizing: border-box;
-        }
-
-        .crm-sidebar::-webkit-scrollbar { width: 0; }
-
-        .crm-nav-scroll {
-          overflow-y: auto;
-          overflow-x: hidden;
-          scrollbar-width: thin;
-          scrollbar-color: #cbd5e1 transparent;
-        }
-        .crm-nav-scroll::-webkit-scrollbar {
-          width: 4px;
-        }
-        .crm-nav-scroll::-webkit-scrollbar-track {
-          background: transparent;
-        }
-        .crm-nav-scroll::-webkit-scrollbar-thumb {
-          background: #cbd5e1;
-          border-radius: 4px;
-        }
-        .crm-nav-scroll::-webkit-scrollbar-thumb:hover {
-          background: #94a3b8;
-        }
-
-        .crm-nav-link {
-          display: flex;
-          align-items: center;
-          padding: 0 14px;
-          height: 33px;
-          border-radius: 6px;
-          color: #6b7280;
-          text-decoration: none;
-          transition: color 0.12s, background 0.12s;
-          font-size: 12.5px;
-          font-weight: 450;
-          letter-spacing: 0.01em;
-          position: relative;
-          cursor: pointer;
-        }
-        .crm-nav-link:hover {
-          color: #374151;
-          background: #f9fafb;
-        }
-        .crm-nav-link.active {
-          color: #1d4ed8;
-          background: #eff6ff;
-          font-weight: 600;
-        }
-        .crm-nav-link.active::before {
-          content: '';
-          position: absolute;
-          left: 0;
-          top: 9px;
-          bottom: 9px;
-          width: 2.5px;
-          background: #2563eb;
-          border-radius: 2px;
-        }
-
-        .crm-nav-link-collapsed {
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          height: 33px;
-          border-radius: 6px;
-          color: #9ca3af;
-          text-decoration: none;
-          transition: color 0.12s, background 0.12s;
-          font-size: 11px;
-          font-weight: 600;
-          letter-spacing: 0.02em;
-          cursor: pointer;
-        }
-        .crm-nav-link-collapsed:hover {
-          color: #6b7280;
-          background: #f9fafb;
-        }
-        .crm-nav-link-collapsed.active {
-          color: #2563eb;
-          background: #eff6ff;
-        }
-
-        .crm-tip-wrap { position: relative; }
-        .crm-tip-wrap .crm-tip {
-          position: absolute;
-          left: calc(100% + 10px);
-          top: 50%;
-          transform: translateY(-50%);
-          background: #1e293b;
-          color: #f1f5f9;
-          padding: 4px 9px;
-          border-radius: 5px;
-          font-size: 11px;
-          font-weight: 500;
-          white-space: nowrap;
-          pointer-events: none;
-          opacity: 0;
-          transition: opacity 0.12s;
-          z-index: 200;
-          box-shadow: 0 3px 10px rgba(0,0,0,0.2);
-        }
-        .crm-tip-wrap .crm-tip::before {
-          content: '';
-          position: absolute;
-          left: -3px;
-          top: 50%;
-          transform: translateY(-50%) rotate(45deg);
-          width: 6px;
-          height: 6px;
-          background: #1e293b;
-        }
-        .crm-tip-wrap:hover .crm-tip { opacity: 1; }
-
-        .crm-search {
-          width: 100%;
-          padding: 7px 11px;
-          background: #f9fafb;
-          border: 1px solid #f3f4f6;
-          border-radius: 6px;
-          color: #111827;
-          font-size: 12px;
-          font-weight: 400;
-          outline: none;
-          transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
-        }
-        .crm-search:focus {
-          background: #fff;
-          border-color: #bfdbfe;
-          box-shadow: 0 0 0 2px rgba(37,99,235,0.06);
-        }
-        .crm-search::placeholder { color: #9ca3af; }
-
-        .crm-col-btn {
-          background: none;
-          border: 1px solid #f3f4f6;
-          color: #9ca3af;
-          cursor: pointer;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          width: 22px;
-          height: 22px;
-          border-radius: 5px;
-          transition: all 0.12s;
-          padding: 0;
-          font-size: 13px;
-          line-height: 1;
-          flex-shrink: 0;
-        }
-        .crm-col-btn:hover {
-          color: #6b7280;
-          border-color: #e5e7eb;
-          background: #f9fafb;
-        }
-      `}</style>
-
-      <div
-        className="crm-sidebar"
-        style={{
-          width: sidebarWidth,
-          height: '100vh',
-          maxHeight: '100vh',
-          background: '#ffffff',
-          position: 'fixed',
-          left: 0,
-          top: 0,
-          bottom: 0,
-          zIndex: 50,
-          display: 'flex',
-          flexDirection: 'column',
-          transition: 'width 0.2s cubic-bezier(0.22,1,0.36,1)',
-          overflow: 'hidden',
-          borderRight: '1px solid #f0f0f0'
-        }}
-      >
-        {/* Top accent line */}
-        <div style={{
-          height: '2px',
-          background: 'linear-gradient(90deg, #2563eb 0%, #3b82f6 40%, #6366f1 100%)',
-          flexShrink: 0
-        }} />
-
-        {/* Header — fixed 52px height, never changes */}
-        <div style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '0 14px',
-          height: '52px',
-          minHeight: '52px',
-          maxHeight: '52px',
-          flexShrink: 0
-        }}>
-          <div style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px',
-            overflow: 'hidden',
-            flex: 1,
-            minWidth: 0
-          }}>
-            <img
-              src={Logo}
-              alt="Tectum SME"
-              style={{
-                width: '28px',
-                height: '28px',
-                objectFit: 'contain',
-                flexShrink: 0
-              }}
-            />
-            {!isCollapsed && (
-              <span style={{
-                fontSize: '13.5px',
-                fontWeight: 700,
-                color: '#111827',
-                letterSpacing: '-0.02em',
-                whiteSpace: 'nowrap',
-                overflow: 'hidden'
-              }}>
-                Tectum<span style={{ color: '#2563eb' }}>SME</span>
-              </span>
-            )}
+    <aside className={`crm-sidebar-fixed ${isMobileOpen ? 'crm-sidebar-open' : ''}`}>
+      {/* Brand Bar: flush 48px matching Top Header */}
+      <div className="crm-sidebar-brand">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-7 h-7 rounded-md bg-[#f0f7ff] border border-[#bae6fd] flex items-center justify-center shrink-0 p-0.5">
+            <img src={Logo} alt="Tectum Books" className="w-full h-full object-contain" />
           </div>
-
-          <button
-            onClick={onToggleCollapse}
-            className="crm-col-btn"
-            title={isCollapsed ? 'Expand' : 'Collapse'}
-          >
-            {isCollapsed ? '→' : '←'}
-          </button>
+          {!isCollapsed && (
+            <div className="min-w-0">
+              <div className="text-[13px] font-bold tracking-tight text-slate-900 leading-none truncate">
+                Tectum <span className="text-[#0284c7]">Books</span>
+              </div>
+              <div className="text-[10px] text-slate-400 font-medium truncate mt-0.5">
+                {user?.company_name || 'Finance & CRM'}
+              </div>
+            </div>
+          )}
         </div>
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          className="hidden lg:inline-flex items-center justify-center w-6 h-6 rounded text-slate-400 hover:text-[#0284c7] hover:bg-[#f0f7ff] transition shrink-0"
+          title={isCollapsed ? 'Expand Sidebar' : 'Collapse Sidebar'}
+        >
+          {isCollapsed ? <PanelLeftOpen className="w-3.5 h-3.5" /> : <PanelLeftClose className="w-3.5 h-3.5" />}
+        </button>
+      </div>
 
-        {/* Search */}
+      {/* Quick Voucher CTA + Search */}
+      <div className="px-2.5 pt-2.5 pb-2 space-y-1.5 border-b border-slate-100 shrink-0">
+        <button
+          type="button"
+          onClick={() => {
+            navigate('/voucher-entry');
+            onCloseMobile?.();
+          }}
+          className={`w-full flex items-center justify-center gap-1.5 bg-[#0284c7] hover:bg-[#0369a1] text-white font-semibold rounded-md transition ${
+            isCollapsed ? 'h-8 px-0' : 'h-8 px-2.5 text-xs'
+          }`}
+          title="New Tally Voucher"
+        >
+          <Plus className="w-3.5 h-3.5 shrink-0" />
+          {!isCollapsed && <span>New Voucher</span>}
+        </button>
+
         {!isCollapsed && (
-          <div style={{ padding: '0 16px 12px', flexShrink: 0 }}>
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="crm-search"
-              placeholder="Search..."
+              placeholder="Filter menu..."
+              className="w-full h-[30px] pl-8 pr-2.5 bg-[#f8fafd] border border-slate-200 rounded-md text-xs text-slate-800 placeholder:text-slate-400 focus:bg-white focus:border-[#0284c7] focus:outline-none"
             />
           </div>
         )}
+      </div>
 
-        {/* Navigation */}
-        <nav
-          className="crm-nav-scroll"
-          style={{
-            flex: '1 1 0%',
-            minHeight: 0,
-            overflowY: 'auto',
-            overflowX: 'hidden',
-            padding: '2px 0 20px 0'
-          }}
-        >
-          {visibleMenuSections.map((section, sIdx) => (
-            <div key={section.label}>
+      {/* Scrollable Menu Tree */}
+      <nav className="flex-1 min-h-0 overflow-y-auto px-2 py-2 space-y-1">
+        {visibleMenuSections.map((section) => {
+          const isOpen = searchQuery ? true : (expandedSections[section.label] ?? true);
+          return (
+            <div key={section.label} className="pb-1">
               {!isCollapsed ? (
-                <div style={{
-                  padding: sIdx === 0 ? '6px 18px 5px' : '14px 18px 5px',
-                  fontSize: '9px',
-                  fontWeight: 600,
-                  color: '#9ca3af',
-                  letterSpacing: '0.09em',
-                  textTransform: 'uppercase'
-                }}>
-                  {section.label}
-                </div>
-              ) : (
-                <>
-                  {sIdx > 0 && (
-                    <div style={{ margin: '6px 14px', height: '1px', background: '#f3f4f6' }} />
+                <button
+                  type="button"
+                  onClick={() => toggleSection(section.label)}
+                  className="w-full flex items-center justify-between px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400 hover:text-slate-700 transition"
+                >
+                  <span className="truncate">{section.label}</span>
+                  {isOpen ? (
+                    <ChevronDown className="w-3 h-3 shrink-0" />
+                  ) : (
+                    <ChevronRight className="w-3 h-3 shrink-0" />
                   )}
-                </>
+                </button>
+              ) : (
+                <div className="my-1.5 mx-2 h-px bg-slate-100" />
               )}
 
-              <ul style={{
-                listStyle: 'none',
-                margin: 0,
-                padding: isCollapsed ? '0 10px' : '0 8px',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '1px'
-              }}>
-                {section.items.map((item) => (
-                  <li key={item.path}>
-                    {isCollapsed ? (
-                      <div className="crm-tip-wrap">
+              {(isCollapsed || isOpen) && (
+                <ul className="space-y-0.5">
+                  {section.items.map((item) => {
+                    const Icon = item.icon || BookOpen;
+                    return (
+                      <li key={`${section.label}-${item.path}`}>
                         <NavLink
                           to={item.path}
-                          className={({ isActive }) =>
-                            `crm-nav-link-collapsed${isActive ? ' active' : ''}`
-                          }
+                          onClick={() => onCloseMobile?.()}
                           title={item.label}
+                          className={({ isActive }) =>
+                            `crm-nav-item ${isCollapsed ? 'justify-center px-0' : ''} ${isActive ? 'active' : ''}`
+                          }
                         >
-                          {item.label.charAt(0)}
+                          {({ isActive }) => (
+                            <>
+                              <Icon
+                                className={`w-3.5 h-3.5 shrink-0 ${
+                                  isActive ? 'text-[#0284c7]' : 'text-slate-400'
+                                }`}
+                              />
+                              {!isCollapsed && (
+                                <span className="flex-1 truncate">{item.label}</span>
+                              )}
+                              {!isCollapsed && item.badge && (
+                                <span className="px-1.5 py-0.5 text-[9px] font-bold rounded bg-[#f0f7ff] text-[#0369a1] border border-[#bae6fd] shrink-0 leading-none">
+                                  {item.badge}
+                                </span>
+                              )}
+                            </>
+                          )}
                         </NavLink>
-                        <div className="crm-tip">{item.label}</div>
-                      </div>
-                    ) : (
-                      <NavLink
-                        to={item.path}
-                        className={({ isActive }) =>
-                          `crm-nav-link${isActive ? ' active' : ''}`
-                        }
-                      >
-                        <span style={{
-                          flex: 1,
-                          whiteSpace: 'nowrap',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          minWidth: 0
-                        }}>
-                          {item.label}
-                        </span>
-                        {item.badge && (
-                          <span style={{
-                            fontSize: '9.5px',
-                            fontWeight: 600,
-                            color: '#dc2626',
-                            background: '#fef2f2',
-                            padding: '1px 6px',
-                            borderRadius: '7px',
-                            flexShrink: 0,
-                            lineHeight: '1.5'
-                          }}>
-                            {item.badge}
-                          </span>
-                        )}
-                      </NavLink>
-                    )}
-                  </li>
-                ))}
-              </ul>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
             </div>
-          ))}
-        </nav>
+          );
+        })}
+      </nav>
 
-        {/* Bottom — version only */}
-        <div style={{
-          padding: '10px 16px',
-          borderTop: '1px solid #f5f5f5',
-          background: '#ffffff',
-          flexShrink: 0,
-          display: 'flex',
-          justifyContent: isCollapsed ? 'center' : 'flex-end',
-          zIndex: 10
-        }}>
-          <span style={{
-            fontSize: '9px',
-            color: '#d1d5db',
-            fontWeight: 600,
-            letterSpacing: '0.05em'
-          }}>
-            {isCollapsed ? '·' : 'v2.4'}
-          </span>
-        </div>
+      {/* Clean Footer */}
+      <div className="px-3 py-2 border-t border-slate-100 bg-[#f8fafd] flex items-center justify-between text-[10px] text-slate-400 font-semibold shrink-0">
+        {!isCollapsed && <span>Tectum FinCRM</span>}
+        <span>Tally Mode</span>
       </div>
-    </>
+    </aside>
   );
 };
 

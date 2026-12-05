@@ -163,19 +163,21 @@ const TrialBalance = () => {
   }, [filteredRows, reportData.totals, selectedNature, search]);
 
   return (
-    <div className="p-6 max-w-7xl mx-auto space-y-6">
+    <div className="p-3 sm:p-4 max-w-[1580px] mx-auto space-y-3">
       {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-white px-4 py-3 rounded-xl border border-slate-200">
         <div>
-          <div className="flex items-center gap-2">
-            <span className="p-2 bg-indigo-50 text-indigo-600 rounded-xl">
-              <Scale className="w-6 h-6" />
+          <div className="flex items-center gap-2.5">
+            <span className="p-2 bg-[#eff6ff] text-[#0065ff] rounded-lg border border-blue-100">
+              <Scale className="w-5 h-5" />
             </span>
-            <h1 className="text-2xl font-bold text-slate-900">Trial Balance Statement</h1>
+            <div>
+              <h1 className="text-base sm:text-lg font-bold text-slate-900">Trial Balance Statement</h1>
+              <p className="text-xs text-slate-500">
+                Tally-style closing balances: expenses on debit side, income on credit side.
+              </p>
+            </div>
           </div>
-          <p className="text-sm text-slate-500 mt-1">
-            Tally-style closing balances: expenses remain on the debit side and income remains on the credit side.
-          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
@@ -330,10 +332,10 @@ const TrialBalance = () => {
             <button
               key={nature}
               onClick={() => setSelectedNature(nature)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-medium transition ${
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold border transition ${
                 selectedNature === nature
-                  ? 'bg-slate-900 text-white'
-                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  ? 'bg-[#e0f2fe] text-[#0369a1] border-[#bae6fd]'
+                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-[#f0f7ff]'
               }`}
             >
               {nature}

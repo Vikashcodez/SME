@@ -1,37 +1,36 @@
-import React, { useState } from 'react';
-import { Outlet } from 'react-router-dom';
+import React, { useState, useEffect } from 'react';
+import { Outlet, useLocation } from 'react-router-dom';
 import Sidebar from './Sidebar';
 import Header from './Header';
 
 const Layout = ({ children }) => {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [isMobileOpen, setIsMobileOpen] = useState(false);
+  const location = useLocation();
 
-  const sidebarWidth = isCollapsed ? 62 : 236;
+  useEffect(() => {
+    setIsMobileOpen(false);
+  }, [location.pathname, location.hash]);
+
+  const sidebarWidth = isCollapsed ? '56px' : '224px';
 
   return (
-    <div style={{ minHeight: '100vh', background: '#fafbfc' }}>
-      {/* Sidebar */}
+    <div className="crm-shell-root" style={{ '--crm-sidebar-w': sidebarWidth }}>
+      <div
+        className={`crm-mobile-backdrop ${isMobileOpen ? 'crm-backdrop-open' : ''}`}
+        onClick={() => setIsMobileOpen(false)}
+      />
+
       <Sidebar
         isCollapsed={isCollapsed}
         onToggleCollapse={() => setIsCollapsed(!isCollapsed)}
+        isMobileOpen={isMobileOpen}
+        onCloseMobile={() => setIsMobileOpen(false)}
       />
 
-      {/* Main Content */}
-      <div
-        style={{
-          marginLeft: sidebarWidth,
-          transition: 'margin-left 0.2s cubic-bezier(0.22,1,0.36,1)',
-          minHeight: '100vh',
-          display: 'flex',
-          flexDirection: 'column'
-        }}
-      >
-        {/* Header — fixed at top */}
+      <div className="crm-main-shell">
         <Header toggleSidebar={() => setIsMobileOpen(!isMobileOpen)} />
-
-        {/* Page Content */}
-        <main style={{ flex: 1 }}>
+        <main className="crm-content-canvas">
           {children || <Outlet />}
         </main>
       </div>

@@ -857,10 +857,10 @@ const TutorialChatbot = () => {
             setIsOpen(prev => !prev);
             if (!isOpen) setShowPopupBubble(false);
           }}
-          className={`w-14 h-14 rounded-full flex items-center justify-center shadow-2xl transition-all transform cursor-pointer ${
+          className={`w-12 h-12 rounded-full flex items-center justify-center shadow-lg transition-all transform cursor-pointer ${
             isOpen 
-              ? 'bg-slate-800 text-white rotate-90 hover:bg-slate-900' 
-              : 'bg-linear-to-r from-emerald-600 via-teal-600 to-emerald-700 text-white hover:scale-108 active:scale-95 ring-4 ring-emerald-400/30'
+              ? 'bg-[#f0f7ff] text-[#0369a1] border border-[#bae6fd] rotate-90 hover:bg-[#e0f2fe]' 
+              : 'bg-[#0284c7] hover:bg-[#0369a1] text-white hover:scale-105 active:scale-95 ring-4 ring-[#bae6fd]/60'
           }`}
           title={isOpen ? 'Close Tutorial Bot' : 'Need Help? Open Tutorial Chatbot'}
         >
@@ -885,21 +885,21 @@ const TutorialChatbot = () => {
         } bg-white rounded-2xl shadow-2xl border border-slate-300 flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150 transition-all`}>
           
           {/* Chatbot Header */}
-          <div className="px-4 py-2.5 bg-linear-to-r from-emerald-700 via-teal-700 to-slate-800 text-white flex items-center justify-between shadow-sm shrink-0">
+          <div className="px-4 py-2.5 bg-linear-to-r from-[#f0f7ff] to-[#e0f2fe] border-b border-[#bae6fd] text-slate-900 flex items-center justify-between shrink-0">
             <div className="flex items-center gap-2.5">
-              <div className="relative w-8 h-8 rounded-xl bg-white/20 border border-white/25 flex items-center justify-center text-white shadow-2xs shrink-0">
-                <Bot size={18} className="text-emerald-200" />
-                <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-emerald-400 border-2 border-slate-800 rounded-full" />
+              <div className="relative w-8 h-8 rounded-lg bg-white border border-[#bae6fd] flex items-center justify-center text-[#0284c7] shrink-0">
+                <Bot size={17} />
+                <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-emerald-500 border-2 border-white rounded-full" />
               </div>
               <div>
-                <h3 className="text-xs sm:text-sm font-bold tracking-tight flex items-center gap-1.5">
-                  <span>Beginner ERP Tutorial Guide</span>
-                  <span className="text-3xs font-semibold px-1.5 py-0.2 rounded-full bg-emerald-400/20 text-emerald-200 border border-emerald-400/30">
+                <h3 className="text-xs sm:text-sm font-bold tracking-tight flex items-center gap-1.5 text-slate-900">
+                  <span>ERP &amp; Tally Guide</span>
+                  <span className="text-3xs font-semibold px-1.5 py-0.2 rounded-full bg-white text-[#0369a1] border border-[#bae6fd]">
                     Step-by-Step
                   </span>
                 </h3>
-                <p className="text-3xs sm:text-2xs text-emerald-100/80">
-                  Real Sidebar navigation, exact button locations & field data
+                <p className="text-3xs sm:text-2xs text-slate-500">
+                  Navigation paths, voucher steps &amp; accounting rules
                 </p>
               </div>
             </div>
@@ -908,7 +908,7 @@ const TutorialChatbot = () => {
               <button
                 type="button"
                 onClick={() => setIsExpanded(prev => !prev)}
-                className="p-1.5 text-white/70 hover:text-white hover:bg-white/15 rounded-lg transition-colors cursor-pointer hidden sm:block"
+                className="p-1.5 text-slate-500 hover:text-[#0284c7] hover:bg-white rounded-md transition-colors cursor-pointer hidden sm:block"
                 title={isExpanded ? 'Restore window size' : 'Expand window'}
               >
                 {isExpanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
@@ -1224,7 +1224,7 @@ const TutorialChatbot = () => {
               <button
                 type="submit"
                 disabled={!inputText.trim()}
-                className="p-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl shadow-2xs transition-all cursor-pointer shrink-0"
+                className="p-2.5 bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-lg transition-all cursor-pointer shrink-0"
                 title="Send question"
               >
                 <Send size={15} />

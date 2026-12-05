@@ -71,17 +71,17 @@ const ProfitAndLoss = () => {
   const netMargin = salesTotalNum > 0 ? ((netProfitNum / salesTotalNum) * 100).toFixed(1) : '0.0';
 
   return (
-    <div className="p-6 max-w-7xl mx-auto space-y-6">
+    <div className="p-3 sm:p-4 max-w-[1580px] mx-auto space-y-3">
       {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-white px-4 py-3 rounded-xl border border-slate-200">
         <div className="flex items-center gap-3">
-          <div className="p-3 bg-emerald-50 text-emerald-600 rounded-xl">
-            <TrendingUp className="w-6 h-6" />
+          <div className="p-2 bg-[#eff6ff] text-[#0065ff] rounded-lg border border-blue-100">
+            <TrendingUp className="w-5 h-5" />
           </div>
           <div>
-            <h1 className="text-2xl font-bold text-slate-900">Profit & Loss Account</h1>
-            <p className="text-sm text-slate-500">
-              Standard Indian GAAP Trading & Profit & Loss Statement for the period {fromDate} to {toDate}
+            <h1 className="text-base sm:text-lg font-bold text-slate-900">Profit &amp; Loss Account</h1>
+            <p className="text-xs text-slate-500">
+              Trading &amp; Profit &amp; Loss Statement for {fromDate} to {toDate}
             </p>
           </div>
         </div>

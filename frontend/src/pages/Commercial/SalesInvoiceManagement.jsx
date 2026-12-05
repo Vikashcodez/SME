@@ -426,23 +426,25 @@ const SalesInvoiceManagement = () => {
   }, [invoices]);
 
   return (
-    <div className="p-6 max-w-7xl mx-auto space-y-6">
+    <div className="p-3 sm:p-4 max-w-[1580px] mx-auto space-y-3">
       {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-white px-4 py-3 rounded-xl border border-slate-200">
         <div>
-          <div className="flex items-center gap-2">
-            <span className="p-2 bg-indigo-50 text-indigo-600 rounded-xl">
-              <Receipt className="w-6 h-6" />
+          <div className="flex items-center gap-2.5">
+            <span className="p-2 bg-[#eff6ff] text-[#0065ff] rounded-lg border border-blue-100">
+              <Receipt className="w-5 h-5" />
             </span>
-            <h1 className="text-2xl font-bold text-slate-900">Sales Invoices & Commercial Billing</h1>
+            <div>
+              <h1 className="text-base sm:text-lg font-bold text-slate-900">Sales Invoices &amp; Commercial Billing</h1>
+              <p className="text-xs text-slate-500">
+                GST-compliant billing with perpetual double-entry ledger integration.
+              </p>
+            </div>
           </div>
-          <p className="text-sm text-slate-500 mt-1">
-            GST-compliant automated tax billing with perpetual double-entry ledger integration and real-time ledger postings.
-          </p>
         </div>
         <button
           onClick={() => { setForm(initialForm); setIsCreateOpen(true); }}
-          className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-sm rounded-xl transition shadow-sm"
+          className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-[#0065ff] hover:bg-[#0052cc] text-white font-semibold text-xs rounded-lg transition shadow-xs"
         >
           <Plus className="w-4 h-4" />
           Create Tax Invoice
@@ -450,24 +452,24 @@ const SalesInvoiceManagement = () => {
       </div>
 
       {/* KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm">
-          <p className="text-xs font-medium text-slate-500 uppercase tracking-wider">Total Invoiced (Gross)</p>
-          <h3 className="text-2xl font-bold text-slate-900 mt-1">₹{stats.totalBilled.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</h3>
-          <p className="text-xs text-slate-500 mt-1">{stats.count} Total Invoices</p>
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="bg-white p-3.5 rounded-xl border border-slate-200">
+          <p className="text-[10.5px] font-bold text-slate-400 uppercase tracking-wider">Total Invoiced (Gross)</p>
+          <h3 className="text-xl font-bold text-slate-900 mt-1 tabular-nums">₹{stats.totalBilled.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</h3>
+          <p className="text-[11px] text-slate-500 mt-0.5">{stats.count} Total Invoices</p>
         </div>
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm">
-          <p className="text-xs font-medium text-slate-500 uppercase tracking-wider">Payments Collected</p>
-          <h3 className="text-2xl font-bold text-emerald-600 mt-1">₹{stats.totalPaid.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</h3>
-          <p className="text-xs text-slate-500 mt-1">Settled in Bank / Cash</p>
+        <div className="bg-white p-3.5 rounded-xl border border-slate-200">
+          <p className="text-[10.5px] font-bold text-slate-400 uppercase tracking-wider">Payments Collected</p>
+          <h3 className="text-xl font-bold text-emerald-600 mt-1 tabular-nums">₹{stats.totalPaid.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</h3>
+          <p className="text-[11px] text-slate-500 mt-0.5">Settled in Bank / Cash</p>
         </div>
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm">
-          <p className="text-xs font-medium text-slate-500 uppercase tracking-wider">Outstanding Receivables</p>
-          <h3 className="text-2xl font-bold text-amber-600 mt-1">₹{stats.totalOutstanding.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</h3>
-          <p className="text-xs text-slate-500 mt-1">Pending customer settlement</p>
+        <div className="bg-white p-3.5 rounded-xl border border-slate-200">
+          <p className="text-[10.5px] font-bold text-slate-400 uppercase tracking-wider">Outstanding Receivables</p>
+          <h3 className="text-xl font-bold text-amber-600 mt-1 tabular-nums">₹{stats.totalOutstanding.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</h3>
+          <p className="text-[11px] text-slate-500 mt-0.5">Pending customer settlement</p>
         </div>
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm">
-          <p className="text-xs font-medium text-slate-500 uppercase tracking-wider">Voucher Auto-Posting</p>
+        <div className="bg-white p-3.5 rounded-xl border border-slate-200">
+          <p className="text-[10.5px] font-bold text-slate-400 uppercase tracking-wider">Voucher Auto-Posting</p>
           <h3 className="text-xl font-bold text-indigo-600 mt-1">Active (100%)</h3>
           <p className="text-xs text-slate-500 mt-1">Double entry DR = CR</p>
         </div>
@@ -1024,15 +1026,15 @@ const SalesInvoiceManagement = () => {
 
       {/* View Printable Invoice Modal */}
       {viewInvoice && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm">
-          <div className="bg-white rounded-2xl shadow-xl w-full max-w-3xl overflow-hidden border border-slate-200">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-50/50">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/35 backdrop-blur-xs">
+          <div className="bg-white rounded-lg shadow-xl w-full max-w-3xl overflow-hidden border border-slate-300 flex flex-col max-h-[90vh]">
+            <div className="flex items-center justify-between px-5 py-3 border-b border-[#bae6fd] bg-linear-to-r from-[#f0f7ff] to-[#f8fbff]">
               <div className="flex items-center gap-2">
-                <Printer className="w-5 h-5 text-indigo-600" />
-                <h3 className="text-lg font-bold text-slate-900">Tax Invoice: {viewInvoice.invoice_number}</h3>
+                <Printer className="w-4 h-4 text-[#0284c7]" />
+                <h3 className="text-sm font-bold text-slate-900">Tax Invoice: {viewInvoice.invoice_number}</h3>
               </div>
-              <button onClick={() => setViewInvoice(null)} className="p-1 text-slate-400 hover:text-slate-600 rounded-lg">
-                <X className="w-5 h-5" />
+              <button onClick={() => setViewInvoice(null)} className="p-1 text-slate-400 hover:text-slate-700 hover:bg-blue-100/60 rounded-md">
+                <X className="w-4 h-4" />
               </button>
             </div>
 
@@ -1139,7 +1141,7 @@ const SalesInvoiceManagement = () => {
               </div>
               <button
                 onClick={() => setViewInvoice(null)}
-                className="px-4 py-2 bg-slate-900 text-white rounded-xl text-sm font-medium hover:bg-slate-800"
+                className="btn-secondary"
               >
                 Close
               </button>
@@ -1150,15 +1152,15 @@ const SalesInvoiceManagement = () => {
 
       {/* Collect Payment Modal */}
       {collectModalOpen && collectingInvoice && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm">
-          <div className="bg-white rounded-2xl shadow-xl w-full max-w-lg overflow-hidden border border-slate-200">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-50/50">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/35 backdrop-blur-xs">
+          <div className="bg-white rounded-lg shadow-xl w-full max-w-lg overflow-hidden border border-slate-300">
+            <div className="flex items-center justify-between px-5 py-3 border-b border-[#bae6fd] bg-linear-to-r from-[#f0f7ff] to-[#f8fbff]">
               <div className="flex items-center gap-2">
-                <DollarSign className="w-5 h-5 text-emerald-600" />
-                <h3 className="text-lg font-bold text-slate-900">Collect Payment · {collectingInvoice.invoice_number}</h3>
+                <DollarSign className="w-4 h-4 text-[#0284c7]" />
+                <h3 className="text-sm font-bold text-slate-900">Collect Payment · {collectingInvoice.invoice_number}</h3>
               </div>
-              <button onClick={() => setCollectModalOpen(false)} className="p-1 text-slate-400 hover:text-slate-600 rounded-lg">
-                <X className="w-5 h-5" />
+              <button onClick={() => setCollectModalOpen(false)} className="p-1 text-slate-400 hover:text-slate-700 hover:bg-blue-100/60 rounded-md">
+                <X className="w-4 h-4" />
               </button>
             </div>
 

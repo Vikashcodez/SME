@@ -455,9 +455,9 @@ const DayBook = () => {
   });
 
   return (
-    <div className="p-4 sm:p-5 max-w-7xl mx-auto space-y-4">
+    <div className="p-3 sm:p-4 max-w-[1580px] mx-auto space-y-3">
       {/* Header & Tally Gateway Financial Year Controls */}
-      <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
         <div className="px-4 py-3 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div className="p-2 bg-indigo-50 text-indigo-600 rounded-lg">
@@ -1135,18 +1135,18 @@ const DayBook = () => {
 
       {/* Voucher Detail Modal */}
       {isModalOpen && selectedVoucher && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6">
-          <div className="bg-white w-full max-w-6xl max-h-[94vh] rounded-2xl shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 flex flex-col">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-900 text-white">
+        <div className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5">
+          <div className="bg-white w-full max-w-5xl max-h-[92vh] rounded-lg shadow-xl border border-slate-300 overflow-hidden flex flex-col">
+            <div className="flex items-center justify-between px-5 py-3 border-b border-[#bae6fd] bg-linear-to-r from-[#f0f7ff] to-[#f8fbff] text-slate-900">
               <div>
-                <span className="text-[10px] font-bold text-indigo-300 uppercase tracking-[0.16em]">Day Book · Voucher Detail</span>
-                <h2 className="text-2xl font-bold mt-0.5">{selectedVoucher.voucher_number}</h2>
+                <span className="text-[10px] font-bold text-[#0369a1] uppercase tracking-[0.14em]">Day Book · Voucher Detail</span>
+                <h2 className="text-lg font-bold mt-0.5 text-slate-900">{selectedVoucher.voucher_number}</h2>
               </div>
               <button
                 onClick={() => setIsModalOpen(false)}
-                className="p-2 text-slate-300 hover:text-white hover:bg-white/10 rounded-xl"
+                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-blue-100/60 rounded-md"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
 
@@ -1239,7 +1239,7 @@ const DayBook = () => {
                 )}
                 <button
                   onClick={() => setIsModalOpen(false)}
-                  className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-sm font-semibold transition"
+                  className="btn-secondary"
                 >
                   Close View
                 </button>

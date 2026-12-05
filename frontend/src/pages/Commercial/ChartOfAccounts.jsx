@@ -298,10 +298,10 @@ const ChartOfAccounts = () => {
             <button
               key={nature}
               onClick={() => setSelectedNature(nature)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-medium transition ${
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold border transition ${
                 selectedNature === nature
-                  ? 'bg-slate-900 text-white'
-                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  ? 'bg-[#e0f2fe] text-[#0369a1] border-[#bae6fd]'
+                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-[#f0f7ff]'
               }`}
             >
               {nature}

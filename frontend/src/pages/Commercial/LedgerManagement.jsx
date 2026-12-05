@@ -480,10 +480,10 @@ const LedgerManagement = () => {
               <button
                 key={nature}
                 onClick={() => setActiveNature(nature)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition ${
+                className={`px-3 py-1.5 rounded-md text-xs font-semibold border transition ${
                   activeNature === nature
-                    ? 'bg-slate-900 text-white shadow-sm'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    ? 'bg-[#e0f2fe] text-[#0369a1] border-[#bae6fd]'
+                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-[#f0f7ff]'
                 }`}
               >
                 {nature}
@@ -670,25 +670,25 @@ const LedgerManagement = () => {
         <div className="fixed inset-0 bg-slate-950/50 backdrop-blur-sm z-50 flex justify-end">
           <div className="bg-white w-full max-w-4xl h-full shadow-2xl flex flex-col overflow-hidden animate-in slide-in-from-right duration-200">
             {/* Drawer Header */}
-            <div className="p-4 sm:p-5 bg-slate-900 text-white flex items-center justify-between">
+            <div className="px-5 py-3.5 bg-linear-to-r from-[#f0f7ff] to-[#f8fbff] border-b border-[#bae6fd] text-slate-900 flex items-center justify-between">
               <div>
                 <div className="flex items-center gap-2">
-                  <h2 className="text-lg font-bold">{statementLedger.ledger_name}</h2>
-                  <span className="px-2 py-0.5 rounded-full bg-slate-800 text-indigo-300 text-[10px] font-mono font-bold">
+                  <h2 className="text-base font-bold text-slate-900">{statementLedger.ledger_name}</h2>
+                  <span className="px-2 py-0.5 rounded bg-white border border-[#bae6fd] text-[#0369a1] text-[10px] font-mono font-bold">
                     {statementLedger.ledger_code}
                   </span>
                   <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${NATURE_COLORS[statementLedger.nature] || ''}`}>
                     {statementLedger.nature}
                   </span>
                 </div>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Parent Group: {statementLedger.group_name} · Real-time ledger statement & running balance
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Parent Group: {statementLedger.group_name} · Real-time ledger statement &amp; running balance
                 </p>
               </div>
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => openEditLedger(statementLedger)}
-                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition shadow-sm"
+                  className="btn-primary py-1.5 px-3 text-xs"
                   title="Edit this Ledger"
                 >
                   <Edit2 className="w-3.5 h-3.5" />
@@ -696,9 +696,9 @@ const LedgerManagement = () => {
                 </button>
                 <button
                   onClick={closeStatement}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+                  className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 hover:bg-blue-100/60 transition"
                 >
-                  <X className="w-5 h-5" />
+                  <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
@@ -865,7 +865,7 @@ const LedgerManagement = () => {
               </span>
               <button
                 onClick={closeStatement}
-                className="px-4 py-1.5 bg-slate-900 text-white font-semibold rounded-lg hover:bg-slate-800 transition"
+                className="btn-secondary"
               >
                 Close
               </button>
@@ -878,18 +878,18 @@ const LedgerManagement = () => {
       {selectedVoucher && (
         <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm z-[60] flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden animate-in zoom-in-95 duration-150">
-            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
+            <div className="px-5 py-3 bg-linear-to-r from-[#f0f7ff] to-[#f8fbff] border-b border-[#bae6fd] text-slate-900 flex items-center justify-between">
               <div>
-                <p className="text-[10px] uppercase font-bold text-indigo-300">Voucher Details</p>
-                <h3 className="text-lg font-bold">
+                <p className="text-[10px] uppercase font-bold text-[#0369a1]">Voucher Details</p>
+                <h3 className="text-base font-bold text-slate-900">
                   {selectedVoucher.voucher_number} · {selectedVoucher.voucher_type_name}
                 </h3>
               </div>
               <button
                 onClick={() => setSelectedVoucher(null)}
-                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 hover:bg-blue-100/60"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
 
@@ -944,10 +944,10 @@ const LedgerManagement = () => {
               </table>
             </div>
 
-            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end">
+            <div className="px-5 py-3 bg-[#f8fafd] border-t border-slate-200 flex justify-end">
               <button
                 onClick={() => setSelectedVoucher(null)}
-                className="px-4 py-2 bg-slate-900 text-white font-semibold text-xs rounded-xl hover:bg-slate-800 transition"
+                className="btn-secondary"
               >
                 Close
               </button>
@@ -963,12 +963,12 @@ const LedgerManagement = () => {
             onSubmit={editingLedger ? handleUpdateLedger : saveLedger}
             className="bg-white rounded-2xl shadow-2xl w-full max-w-xl overflow-hidden animate-in zoom-in-95 duration-150"
           >
-            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
+            <div className="px-5 py-3 bg-linear-to-r from-[#f0f7ff] to-[#f8fbff] border-b border-[#bae6fd] text-slate-900 flex items-center justify-between">
               <div>
-                <p className="text-[10px] uppercase tracking-wider text-indigo-300">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-[#0369a1]">
                   {editingLedger ? 'Update Master' : 'New Account'}
                 </p>
-                <h2 className="text-lg font-bold">
+                <h2 className="text-base font-bold text-slate-900">
                   {editingLedger ? `Edit Ledger: ${editingLedger.ledger_name}` : 'Create New Ledger'}
                 </h2>
               </div>
@@ -1141,15 +1141,15 @@ const LedgerManagement = () => {
             onSubmit={saveBank}
             className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden animate-in zoom-in-95 duration-150"
           >
-            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
+            <div className="px-5 py-3 bg-linear-to-r from-[#f0f7ff] to-[#f8fbff] border-b border-[#bae6fd] text-slate-900 flex items-center justify-between">
               <div>
-                <p className="text-[10px] uppercase tracking-wider text-emerald-300">Bank Master</p>
-                <h2 className="text-lg font-bold">Add Bank Account</h2>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-[#0369a1]">Bank Master</p>
+                <h2 className="text-base font-bold text-slate-900">Add Bank Account</h2>
               </div>
               <button
                 type="button"
                 onClick={() => setShowBankForm(false)}
-                className="text-slate-400 hover:text-white text-xl"
+                className="text-slate-400 hover:text-slate-700 text-xl leading-none p-1"
               >
                 ×
               </button>

@@ -1,1 +1,510 @@
 @import "tailwindcss";
+
+:root {
+  --crm-canvas: #f4f7fb;
+  --crm-surface: #ffffff;
+  --crm-surface-subtle: #f8fafd;
+  --crm-ice: #f0f7ff;
+  --crm-ice-strong: #e0f2fe;
+  --crm-border: #e2e8f0;
+  --crm-border-light: #edf2f7;
+  --crm-border-blue: #bae6fd;
+  --crm-primary: #0284c7;
+  --crm-primary-hover: #0369a1;
+  --crm-primary-soft: #eff6ff;
+  --crm-text: #0f172a;
+  --crm-text-secondary: #334155;
+  --crm-text-muted: #64748b;
+  --crm-sidebar-w: 224px;
+}
+
+html,
+body {
+  background-color: var(--crm-canvas);
+  color: var(--crm-text);
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  margin: 0;
+  padding: 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
+/* ==========================================================================
+   1. LEADSQUARED WORKSPACE SHELL (Desktop, Laptop, Tablet & Mobile)
+   ========================================================================== */
+.crm-shell-root {
+  min-height: 100vh;
+  background-color: var(--crm-canvas);
+  overflow-x: clip;
+  display: flex;
+}
+
+.crm-sidebar-fixed {
+  position: fixed;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: var(--crm-sidebar-w, 224px);
+  height: 100vh;
+  background: #ffffff;
+  border-right: 1px solid var(--crm-border);
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  transition: width 0.18s cubic-bezier(0.22, 1, 0.36, 1), transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  overflow: hidden;
+  user-select: none;
+}
+
+.crm-main-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  transition: margin-left 0.18s cubic-bezier(0.22, 1, 0.36, 1), width 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  margin-left: var(--crm-sidebar-w, 224px);
+  width: calc(100% - var(--crm-sidebar-w, 224px));
+  min-width: 0;
+}
+
+.crm-header {
+  height: 48px;
+  min-height: 48px;
+  background: #ffffff;
+  border-bottom: 1px solid var(--crm-border);
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  position: sticky;
+  top: 0;
+  z-index: 40;
+}
+
+.crm-sidebar-brand {
+  height: 48px;
+  min-height: 48px;
+  border-bottom: 1px solid var(--crm-border);
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #ffffff;
+  flex-shrink: 0;
+}
+
+.crm-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 31px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 12.25px;
+  font-weight: 500;
+  color: #475569;
+  text-decoration: none;
+  position: relative;
+  transition: background-color 0.12s ease, color 0.12s ease;
+  white-space: nowrap;
+}
+
+.crm-nav-item:hover {
+  background-color: #f8fafc;
+  color: #0f172a;
+}
+
+.crm-nav-item.active {
+  background-color: #eff6ff;
+  color: #0369a1;
+  font-weight: 600;
+}
+
+.crm-nav-item.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 5px;
+  bottom: 5px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background-color: #0284c7;
+}
+
+.crm-mobile-backdrop {
+  display: none;
+}
+
+@media (max-width: 1023px) {
+  .crm-main-shell {
+    margin-left: 0 !important;
+    width: 100% !important;
+  }
+  .crm-sidebar-fixed {
+    width: 248px !important;
+    transform: translateX(-100%);
+    box-shadow: 0 20px 45px rgba(15, 23, 42, 0.14);
+  }
+  .crm-sidebar-fixed.crm-sidebar-open {
+    transform: translateX(0);
+  }
+  .crm-mobile-backdrop.crm-backdrop-open {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.35);
+    backdrop-filter: blur(2px);
+    z-index: 45;
+  }
+}
+
+/* ==========================================================================
+   2. SPACE OPTIMIZATION, ALIGNMENT & SCROLL EFFICIENCY
+   ========================================================================== */
+.crm-content-canvas {
+  flex: 1;
+  background-color: var(--crm-canvas);
+  min-width: 0;
+  width: 100%;
+}
+
+/* Eliminate nested min-h-screen traps that cause double scroll & blank gaps */
+.crm-content-canvas .min-h-screen {
+  min-height: auto !important;
+}
+
+/* Standardize max widths & reduce bloated outer padding across all pages */
+.crm-content-canvas > div.max-w-7xl,
+.crm-content-canvas > div > div.max-w-7xl,
+.crm-content-canvas > main.max-w-7xl {
+  max-width: 1600px;
+}
+
+@media (min-width: 768px) {
+  .crm-content-canvas > div.p-6,
+  .crm-content-canvas > div.p-8,
+  .crm-content-canvas > div.p-5,
+  .crm-content-canvas > main.p-6 {
+    padding: 12px 16px;
+  }
+}
+
+@media (max-width: 767px) {
+  .crm-content-canvas > div.p-6,
+  .crm-content-canvas > div.p-8,
+  .crm-content-canvas > div.p-5,
+  .crm-content-canvas > div.p-4,
+  .crm-content-canvas > main.p-6 {
+    padding: 10px 10px;
+  }
+}
+
+/* Tighten excessive card corners & giant vertical spacing without changing layout semantics */
+.crm-content-canvas .rounded-3xl {
+  border-radius: 10px;
+}
+
+.crm-content-canvas .rounded-2xl {
+  border-radius: 8px;
+}
+
+.crm-content-canvas .space-y-6 > :not(:first-child),
+.crm-content-canvas .space-y-8 > :not(:first-child) {
+  margin-top: 12px;
+}
+
+.crm-content-canvas .gap-6 {
+  gap: 12px;
+}
+
+.crm-content-canvas .mb-6,
+.crm-content-canvas .mb-8 {
+  margin-bottom: 12px;
+}
+
+/* ==========================================================================
+   3. LIGHT BLUE & WHITE FINANCE / TALLY COLOR HARMONY
+   ========================================================================== */
+.crm-content-canvas .bg-indigo-600,
+.crm-content-canvas .bg-purple-600,
+.crm-content-canvas .bg-violet-600 {
+  background-color: #0284c7;
+}
+
+.crm-content-canvas .hover\:bg-indigo-700:hover,
+.crm-content-canvas .hover\:bg-purple-700:hover {
+  background-color: #0369a1;
+}
+
+.crm-content-canvas .text-indigo-600,
+.crm-content-canvas .text-indigo-700,
+.crm-content-canvas .text-purple-600 {
+  color: #0284c7;
+}
+
+.crm-content-canvas .bg-indigo-50,
+.crm-content-canvas .bg-purple-50 {
+  background-color: #f0f7ff;
+}
+
+.crm-content-canvas .border-indigo-200,
+.crm-content-canvas .border-indigo-100,
+.crm-content-canvas .border-purple-200 {
+  border-color: #bae6fd;
+}
+
+/* Shared Enterprise Form Controls (used by CompanyModal & all forms) */
+.input-label {
+  display: block;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #334155;
+  margin-bottom: 4px;
+}
+
+.input-field {
+  width: 100%;
+  padding: 7px 11px;
+  background-color: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: #0f172a;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.input-field:focus {
+  border-color: #0284c7;
+  box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.12);
+}
+
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 14px;
+  background-color: #0284c7;
+  color: #ffffff;
+  border: 1px solid #0284c7;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.btn-primary:hover {
+  background-color: #0369a1;
+  border-color: #0369a1;
+}
+
+.btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 14px;
+  background-color: #ffffff;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.btn-secondary:hover {
+  background-color: #f8fafc;
+  border-color: #94a3b8;
+}
+
+/* ==========================================================================
+   4. ENTERPRISE POPUP MODAL & SLIDE-OVER DRAWER POLISH
+   ========================================================================== */
+@keyframes crmModalPop {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.crm-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(15, 23, 42, 0.36);
+  backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+}
+
+.crm-modal-backdrop.crm-modal-drawer {
+  justify-content: flex-end;
+  padding: 0;
+}
+
+.crm-modal-dialog {
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  box-shadow: 0 22px 50px -12px rgba(15, 23, 42, 0.2), 0 4px 14px rgba(2, 132, 199, 0.06);
+  width: 100%;
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: crmModalPop 0.16s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.crm-modal-dialog.crm-modal-drawer-panel {
+  border-radius: 0;
+  border-left: 1px solid #cbd5e1;
+  height: 100vh;
+  max-height: 100vh;
+}
+
+.crm-modal-header {
+  padding: 12px 18px;
+  background: linear-gradient(180deg, #f0f7ff 0%, #f8fbff 100%);
+  border-bottom: 1px solid #dbeafe;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.crm-modal-body {
+  padding: 16px 18px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+.crm-modal-footer {
+  padding: 10px 18px;
+  background: #f8fafd;
+  border-top: 1px solid #e2e8f0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Harmonize existing inline modals inside pages so none have dark/ugly borders */
+.fixed.inset-0 > div.bg-white {
+  border-radius: 10px !important;
+  border-color: #cbd5e1 !important;
+  box-shadow: 0 22px 50px -12px rgba(15, 23, 42, 0.2) !important;
+}
+
+.fixed.inset-0 > div.bg-white > .bg-slate-900 {
+  background: linear-gradient(180deg, #f0f7ff 0%, #f8fbff 100%) !important;
+  color: #0f172a !important;
+  border-bottom: 1px solid #bae6fd !important;
+}
+
+.fixed.inset-0 > div.bg-white > .bg-slate-900 .text-white,
+.fixed.inset-0 > div.bg-white > .bg-slate-900 h2,
+.fixed.inset-0 > div.bg-white > .bg-slate-900 h3 {
+  color: #0f172a !important;
+}
+
+.fixed.inset-0 > div.bg-white > .bg-slate-900 .text-indigo-300,
+.fixed.inset-0 > div.bg-white > .bg-slate-900 .text-slate-300,
+.fixed.inset-0 > div.bg-white > .bg-slate-900 .text-slate-400 {
+  color: #0369a1 !important;
+}
+
+/* ==========================================================================
+   5. TALLY / CRM DATA TABLE DENSITY
+   ========================================================================== */
+table {
+  font-variant-numeric: tabular-nums;
+}
+
+.crm-content-canvas table thead th {
+  background-color: #f0f7ff;
+  border-bottom: 1px solid #dbeafe;
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 8px 12px;
+}
+
+.crm-content-canvas table tbody td {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.crm-content-canvas table tbody tr:hover {
+  background-color: #f8fbff;
+}
+
+.crm-table-head {
+  background-color: #f0f7ff;
+  border-bottom: 1px solid #dbeafe;
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.crm-card {
+  background: #ffffff;
+  border: 1px solid var(--crm-border);
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+
+/* Crisp thin CRM scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+@media print {
+  .crm-sidebar-fixed,
+  header.crm-header,
+  header.emp-header {
+    display: none !important;
+  }
+  .crm-main-shell {
+    margin-left: 0 !important;
+    width: 100% !important;
+  }
+}

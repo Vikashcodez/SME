@@ -876,38 +876,38 @@ const VoucherEntry = () => {
   };
 
   return (
-    <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-5">
-      {/* Header & Branch Scope */}
-      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-5">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+    <div className="p-3 sm:p-4 max-w-[1580px] mx-auto space-y-3">
+      {/* Header & Workspace Controls */}
+      <div className="bg-white rounded-xl border border-slate-200 p-4">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="p-3 bg-indigo-50 text-indigo-600 rounded-xl border border-indigo-100">
-              <BookOpen className="w-6 h-6" />
+            <div className="p-2 bg-[#eff6ff] text-[#0065ff] rounded-lg border border-blue-100">
+              <BookOpen className="w-5 h-5" />
             </div>
             <div>
               <div className="flex items-center gap-2 flex-wrap">
-                <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
+                <h1 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight">
                   Tally Voucher Entry Gateway
                 </h1>
-                <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-bold">
+                <span className="px-2 py-0.5 rounded-full bg-[#eff6ff] text-[#0065ff] border border-blue-200 text-[10.5px] font-bold">
                   All-in-One Transactions
                 </span>
               </div>
-              <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
-                Record GRN Purchase Inward, Sales Outward, Collections, Payments, Stock In/Out &amp; Journal Vouchers from one unified page.
+              <p className="text-xs text-slate-500 mt-0.5">
+                Record GRN Purchase Inward, Sales Outward, Receipts, Payments, Stock In/Out &amp; Journal Vouchers in one screen.
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap">
             {financialYears.length > 0 && activeFY && (
-              <div className="flex items-center gap-1.5 bg-indigo-50 border border-indigo-200 rounded-xl px-3 py-2 text-xs">
-                <Calendar className="w-3.5 h-3.5 text-indigo-600" />
-                <span className="text-indigo-500 font-semibold">FY:</span>
+              <div className="flex items-center gap-1.5 bg-[#eff6ff] border border-blue-200 rounded-lg px-2.5 py-1.5 text-xs">
+                <Calendar className="w-3.5 h-3.5 text-[#0065ff]" />
+                <span className="text-[#0065ff] font-semibold">FY:</span>
                 <select
                   value={String(activeFY.financial_year_id)}
                   onChange={(e) => switchFinancialYear(e.target.value, true)}
-                  className="bg-transparent font-bold text-indigo-900 focus:outline-none cursor-pointer"
+                  className="bg-transparent font-bold text-slate-900 focus:outline-none cursor-pointer"
                 >
                   {financialYears.map(fy => (
                     <option key={fy.financial_year_id} value={fy.financial_year_id}>{fy.year_label}</option>
@@ -916,9 +916,9 @@ const VoucherEntry = () => {
               </div>
             )}
             {branchesList.length > 0 && (
-              <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs">
+              <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs">
                 <Building2 className="w-3.5 h-3.5 text-slate-500" />
-                <span className="text-slate-400">Branch:</span>
+                <span className="text-slate-400">Location:</span>
                 <select
                   value={selectedBranchId}
                   onChange={(e) => setSelectedBranchId(e.target.value)}
@@ -932,16 +932,16 @@ const VoucherEntry = () => {
             )}
             <button
               onClick={refreshAll}
-              className="p-2.5 border border-slate-200 hover:bg-slate-50 rounded-xl text-slate-600 transition"
+              className="p-2 border border-slate-200 hover:bg-slate-50 rounded-lg text-slate-600 transition"
               title="Refresh Masters & Register"
             >
-              <RefreshCw className={`w-4 h-4 ${loadingRegister ? 'animate-spin text-indigo-600' : ''}`} />
+              <RefreshCw className={`w-4 h-4 ${loadingRegister ? 'animate-spin text-[#0065ff]' : ''}`} />
             </button>
           </div>
         </div>
 
         {/* Tally Voucher Type Bar (Function Keys) */}
-        <div className="mt-5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+        <div className="mt-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
           {VOUCHER_MODES.map((m) => {
             const Icon = m.icon;
             const active = activeMode === m.id;
@@ -950,22 +950,22 @@ const VoucherEntry = () => {
                 key={m.id}
                 type="button"
                 onClick={() => setActiveMode(m.id)}
-                className={`p-3 rounded-xl border text-left transition relative overflow-hidden ${
+                className={`p-2.5 rounded-xl border text-left transition relative overflow-hidden ${
                   active
-                    ? 'bg-slate-900 border-slate-900 text-white shadow-md ring-2 ring-indigo-500/30'
-                    : 'bg-slate-50/70 border-slate-200 hover:bg-white hover:border-indigo-300 text-slate-700'
+                    ? 'bg-[#0065ff] border-[#0065ff] text-white shadow-sm'
+                    : 'bg-white border-slate-200 hover:bg-[#eff6ff]/60 hover:border-blue-300 text-slate-700'
                 }`}
               >
-                <div className="flex items-center justify-between mb-1.5">
+                <div className="flex items-center justify-between mb-1">
                   <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
-                    active ? 'bg-indigo-500 text-white' : 'bg-white border border-slate-200 text-slate-600'
+                    active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'
                   }`}>
                     {m.shortcut}
                   </span>
-                  <Icon className={`w-4 h-4 ${active ? 'text-emerald-400' : 'text-slate-400'}`} />
+                  <Icon className={`w-3.5 h-3.5 ${active ? 'text-white' : 'text-[#0065ff]'}`} />
                 </div>
-                <div className="text-xs font-bold leading-tight">{m.label}</div>
-                <div className={`text-[10px] mt-0.5 truncate ${active ? 'text-slate-300' : 'text-slate-400'}`}>
+                <div className="text-xs font-bold leading-tight truncate">{m.label}</div>
+                <div className={`text-[10px] mt-0.5 truncate ${active ? 'text-blue-100' : 'text-slate-400'}`}>
                   {m.sublabel}
                 </div>
               </button>
@@ -977,12 +977,12 @@ const VoucherEntry = () => {
       {/* ================================================================= */}
       {/* ACTIVE VOUCHER WORKSPACE                                          */}
       {/* ================================================================= */}
-      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
         {/* --------------------------------------------------------------- */}
         {/* F9: PURCHASE / GRN INWARD                                       */}
         {/* --------------------------------------------------------------- */}
         {activeMode === 'PURCHASE_INWARD' && (
-          <form onSubmit={handleSubmitPurchase} className="p-6 space-y-5">
+          <form onSubmit={handleSubmitPurchase} className="p-4 sm:p-5 space-y-3.5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
               <div>
                 <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
@@ -2052,8 +2052,8 @@ const VoucherEntry = () => {
                     key={vt}
                     type="button"
                     onClick={() => setAcctVoucherForm({ ...acctVoucherForm, voucher_type_code: vt })}
-                    className={`px-3 py-1.5 rounded-lg font-semibold border ${
-                      acctVoucherForm.voucher_type_code === vt ? 'bg-slate-900 text-white border-slate-900' : 'bg-slate-50 text-slate-600 border-slate-200'
+                    className={`px-3 py-1.5 rounded-md font-semibold border transition ${
+                      acctVoucherForm.voucher_type_code === vt ? 'bg-[#0284c7] text-white border-[#0284c7]' : 'bg-white text-slate-600 border-slate-200 hover:bg-[#f0f7ff]'
                     }`}
                   >
                     {vt.replace('_', ' ')}
@@ -2166,7 +2166,7 @@ const VoucherEntry = () => {
                 <span className={`px-2 py-0.5 rounded-full font-bold ${acctTotals.balanced ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
                   {acctTotals.balanced ? 'Balanced' : 'Unbalanced'}
                 </span>
-                <button type="submit" disabled={submitting || !acctTotals.balanced} className="px-6 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl font-sans font-bold shadow-sm disabled:opacity-50">
+                <button type="submit" disabled={submitting || !acctTotals.balanced} className="btn-primary py-2 px-5 font-sans disabled:opacity-50">
                   {submitting ? 'Posting...' : `Post ${acctVoucherForm.voucher_type_code}`}
                 </button>
               </div>
@@ -2368,12 +2368,12 @@ const VoucherEntry = () => {
 
       {/* Inspect Voucher Lines Modal */}
       {inspectVoucher && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm">
-          <div className="bg-white rounded-2xl shadow-xl w-full max-w-2xl overflow-hidden border border-slate-200">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-50/50">
-              <h3 className="text-base font-bold text-slate-900 font-mono">{inspectVoucher.voucher_number} · Double-Entry Lines</h3>
-              <button onClick={() => setInspectVoucher(null)} className="p-1 text-slate-400 hover:text-slate-600 rounded">
-                <X className="w-5 h-5" />
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/35 backdrop-blur-xs">
+          <div className="bg-white rounded-lg shadow-xl w-full max-w-2xl overflow-hidden border border-slate-300">
+            <div className="flex items-center justify-between px-5 py-3 border-b border-[#bae6fd] bg-linear-to-r from-[#f0f7ff] to-[#f8fbff]">
+              <h3 className="text-sm font-bold text-slate-900 font-mono">{inspectVoucher.voucher_number} · Double-Entry Lines</h3>
+              <button onClick={() => setInspectVoucher(null)} className="p-1 text-slate-400 hover:text-slate-700 hover:bg-blue-100/60 rounded-md">
+                <X className="w-4 h-4" />
               </button>
             </div>
             <div className="p-6 space-y-4">
