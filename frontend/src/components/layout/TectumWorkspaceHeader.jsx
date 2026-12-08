@@ -28,21 +28,38 @@ const getUserInitials = (user) => {
 };
 
 const TectumWorkspaceHeader = ({ mode = 'company' }) => {
-  const { user, logout, isBranchAdmin } = useAuth();
+  const { user, logout, isSuperAdmin, isBranchAdmin, isEmployee } = useAuth();
   const { financialYears, activeFY, switchFinancialYear } = useFinancialYear();
   const tallyKb = useTallyKeyboard();
   const navigate = useNavigate();
   const location = useLocation();
 
   const companyId = user?.company_id;
-  const homePath = mode === 'branch' || isBranchAdmin ? '/branch-dashboard' : '/company-dashboard';
-  const fyConfigPath = mode === 'branch' || isBranchAdmin ? '/branch/financial-year' : '/financial-year';
+  const effectiveMode =
+    mode === 'super_admin' || isSuperAdmin
+      ? 'super_admin'
+      : mode === 'employee' || isEmployee
+      ? 'employee'
+      : mode === 'branch' || isBranchAdmin
+      ? 'branch'
+      : 'company';
+
+  const homePath =
+    effectiveMode === 'super_admin'
+      ? '/dashboard'
+      : effectiveMode === 'employee'
+      ? '/employee-dashboard'
+      : effectiveMode === 'branch'
+      ? '/branch-dashboard'
+      : '/company-dashboard';
+  const fyConfigPath = effectiveMode === 'branch' ? '/branch/financial-year' : '/financial-year';
 
   // Gateway landing check: show Gateway dropdown on inner pages (and when ?view=overview)
   const searchParams = new URLSearchParams(location.search);
   const isGatewayLanding =
-    (location.pathname === '/company-dashboard' || location.pathname === '/branch-dashboard') &&
-    searchParams.get('view') !== 'overview';
+    ['/company-dashboard', '/branch-dashboard', '/dashboard', '/employee-dashboard'].includes(
+      location.pathname
+    ) && searchParams.get('view') !== 'overview';
 
   const [gatewayOpen, setGatewayOpen] = useState(false);
   const [branchMenuOpen, setBranchMenuOpen] = useState(false);
@@ -143,12 +160,17 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
   );
 
   const activeBranchName =
-    activeBranchObj?.branch_name ||
-    user?.branch_name ||
-    user?.company_name ||
-    'Branch';
+    effectiveMode === 'super_admin'
+      ? 'Platform Console'
+      : effectiveMode === 'employee'
+      ? user?.department || user?.company_name || 'Staff Desk'
+      : activeBranchObj?.branch_name ||
+        user?.branch_name ||
+        user?.company_name ||
+        'Branch';
 
-  const canSwitchBranch = !isBranchAdmin && !user?.branch_id && branchesList.length > 1;
+  const canSwitchBranch =
+    effectiveMode === 'company' && !user?.branch_id && branchesList.length > 1;
 
   const handleSelectBranch = (branchId) => {
     const idStr = String(branchId);
@@ -174,7 +196,22 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
   const initials = getUserInitials(user);
   const displayName = user?.first_name
     ? `${user.first_name} ${user.last_name || ''}`.trim()
-    : user?.email || (isBranchAdmin ? 'Branch Admin' : 'Company Admin');
+    : user?.email ||
+      (effectiveMode === 'super_admin'
+        ? 'Super Admin'
+        : effectiveMode === 'employee'
+        ? 'Employee'
+        : effectiveMode === 'branch'
+        ? 'Branch Admin'
+        : 'Company Admin');
+  const roleLabel =
+    effectiveMode === 'super_admin'
+      ? 'Super Admin'
+      : effectiveMode === 'employee'
+      ? user?.role || 'Staff'
+      : effectiveMode === 'branch'
+      ? 'Branch Admin'
+      : 'Company Admin';
 
   return (
     <header className="tectum-header h-12 min-h-[48px] bg-white border-b border-[#dbe7f5] px-4 sm:px-6 flex items-center justify-between gap-3 sticky top-0 z-40">
@@ -311,7 +348,7 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
                 )}
                 <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
                   <span className="px-2 py-0.5 rounded bg-[#f0f7ff] border border-[#bae6fd] text-[#0b5ed7] text-[10px] font-semibold">
-                    {isBranchAdmin ? 'Branch Admin' : 'Company Admin'}
+                    {roleLabel}
                   </span>
                   {user?.company_name && (
                     <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium truncate max-w-[140px]">

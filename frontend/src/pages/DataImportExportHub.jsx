@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { 
   products as productsApi,
@@ -882,23 +882,22 @@ const DataImportExportHub = () => {
   }, [selectedCategory, searchFilter]);
 
   return (
-    <div className="min-h-screen bg-slate-50/60 p-4 sm:p-6 lg:p-8 space-y-6">
+    <div className="space-y-4">
       {/* Top Banner Header */}
-      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6 relative overflow-hidden">
-        <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-blue-600 via-indigo-600 to-emerald-500" />
+      <div className="bg-white rounded-xl border border-[#d6e2f0] shadow-[0_2px_10px_rgba(15,37,68,0.03)] p-5 relative overflow-hidden">
         
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
           <div className="space-y-1.5">
             <div className="flex items-center gap-3">
-              <div className="w-12 h-12 rounded-xl bg-blue-50 border border-blue-100 flex items-center justify-center text-blue-600 shadow-sm">
-                <FileSpreadsheet className="w-6 h-6" />
+              <div className="w-10 h-10 rounded-lg bg-[#eef6ff] border border-[#bfd7f2] flex items-center justify-center text-[#0b5ed7] shrink-0">
+                <FileSpreadsheet className="w-5 h-5" />
               </div>
               <div>
-                <div className="flex items-center gap-2">
-                  <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
-                    Universal Data Import & Export Hub
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h1 className="text-[22px] sm:text-[24px] font-bold text-[#0f2544] tracking-tight">
+                    Universal Data Import &amp; Export Hub
                   </h1>
-                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  <span className="px-2.5 py-0.5 rounded-md text-[11px] font-semibold bg-[#dfeeff] text-[#0b5ed7]">
                     Multi-Sheet Active
                   </span>
                 </div>
@@ -1008,7 +1007,7 @@ const DataImportExportHub = () => {
       {activeTab === 'multi-sheet-import' && (
         <div className="space-y-6">
           {/* File Upload Dropzone */}
-          <div className="bg-white rounded-2xl border-2 border-dashed border-slate-300 hover:border-blue-500 transition p-8 text-center bg-slate-50/40">
+          <div className="bg-white rounded-2xl border-2 border-dashed border-[#cedbeb] hover:border-[#1d6ce0] transition p-8 text-center">
             <input
               type="file"
               ref={fileInputRef}

@@ -2,8 +2,14 @@ import { Link } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 
 const TectumBreadcrumb = ({ section = 'Reports', current }) => {
-  const { isBranchAdmin } = useAuth();
-  const homePath = isBranchAdmin ? '/branch-dashboard' : '/company-dashboard';
+  const { isSuperAdmin, isBranchAdmin, isEmployee } = useAuth();
+  const homePath = isSuperAdmin
+    ? '/dashboard'
+    : isEmployee
+    ? '/employee-dashboard'
+    : isBranchAdmin
+    ? '/branch-dashboard'
+    : '/company-dashboard';
 
   return (
     <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-[12px] font-medium text-slate-500">

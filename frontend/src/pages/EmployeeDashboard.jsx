@@ -1,7 +1,10 @@
-import React, { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useState, useEffect } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import CrmModal from '../components/CrmModal';
+import TectumGatewayLanding from '../components/dashboard/TectumGatewayLanding';
+import TectumBreadcrumb from '../components/layout/TectumBreadcrumb';
+import TectumFooter from '../components/layout/TectumFooter';
 import toast from 'react-hot-toast';
 import {
   Clock,
@@ -22,6 +25,8 @@ import {
 const EmployeeDashboard = () => {
   const { user } = useAuth();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const isOverview = searchParams.get('view') === 'overview';
 
   const [clockedIn, setClockedIn] = useState(true);
   const [onBreak, setOnBreak] = useState(false);
@@ -118,8 +123,14 @@ const EmployeeDashboard = () => {
 
   const completedCount = tasks.filter((t) => t.completed).length;
 
+  if (!isOverview) {
+    return <TectumGatewayLanding subtitle={user?.department || user?.company_name || 'Staff Desk'} />;
+  }
+
   return (
-    <div className="p-3 sm:p-4 max-w-[1600px] mx-auto space-y-3">
+    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 space-y-4">
+      <TectumBreadcrumb section="Transactions" current="My Workspace" />
+      <div className="tectum-universal-page space-y-4">
       {/* Light Blue & White Top Desk Header */}
       <div className="crm-card px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex items-center gap-3">
@@ -417,6 +428,23 @@ const EmployeeDashboard = () => {
           </div>
         </form>
       </CrmModal>
+      </div>
+      <TectumFooter
+        hints={[
+          { keys: ['Alt+G'], label: 'Gateway switcher' },
+          { keys: ['P'], label: 'Payroll & Form-16' },
+          { keys: ['Esc'], label: 'Back' }
+        ]}
+        rightContent={
+          <button
+            type="button"
+            onClick={() => navigate('/employee-dashboard')}
+            className="text-xs font-semibold text-[#0b5ed7] hover:underline"
+          >
+            Gateway
+          </button>
+        }
+      />
     </div>
   );
 };

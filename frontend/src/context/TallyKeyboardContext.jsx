@@ -90,8 +90,6 @@ export const TallyKeyboardProvider = ({ children }) => {
     ? 'company_admin'
     : 'employee';
 
-  const prefix = roleKey === 'branch_admin' ? '/branch' : '';
-
   const routes = useMemo(() => HOTKEY_ROUTES(roleKey), [roleKey]);
 
   // Go-To Command Palette state (Alt+G / G)
@@ -568,39 +566,6 @@ export const TallyKeyboardProvider = ({ children }) => {
     [routes]
   );
 
-  // Bottom bar primary shortcuts for current role
-  const bottomBarKeys = useMemo(() => {
-    if (roleKey === 'super_admin') {
-      return [
-        { k: 'Alt+G', label: 'Go To', action: () => setGoToOpen(true) },
-        { k: 'H', label: 'Overview', path: '/dashboard' },
-        { k: 'C', label: 'Companies', path: '/companies' },
-        { k: 'I', label: 'Import/Export', path: '/super-admin/data-import-export' }
-      ];
-    }
-    if (roleKey === 'employee') {
-      return [
-        { k: 'Alt+G', label: 'Go To', action: () => setGoToOpen(true) },
-        { k: 'H', label: 'Workspace', path: '/employee-dashboard' },
-        { k: 'P', label: 'Payroll/TDS', path: '/employee/compliance' }
-      ];
-    }
-    return [
-      { k: 'Alt+G', label: 'Go To', action: () => setGoToOpen(true) },
-      { k: 'H', label: 'Home', path: roleKey === 'branch_admin' ? '/branch-dashboard' : '/company-dashboard' },
-      { k: 'F9', label: 'Purchase/GRN', path: `${prefix}/voucher-entry?mode=PURCHASE_INWARD` },
-      { k: 'F8', label: 'Sales', path: `${prefix}/voucher-entry?mode=SALES_OUTWARD` },
-      { k: 'F6', label: 'Receipt', path: `${prefix}/voucher-entry?mode=RECEIPT` },
-      { k: 'F5', label: 'Payment', path: `${prefix}/voucher-entry?mode=PAYMENT` },
-      { k: 'F7', label: 'Journal', path: `${prefix}/voucher-entry?mode=ACCOUNTING_VOUCHER&acct=JOURNAL` },
-      { k: 'D', label: 'Day Book', path: `${prefix}/day-book` },
-      { k: 'P', label: 'P&L', path: `${prefix}/profit-and-loss` },
-      { k: 'B', label: 'Bal Sheet', path: `${prefix}/balance-sheet` },
-      { k: 'L', label: 'Ledgers', path: `${prefix}/ledger-management` },
-      { k: 'Y', label: 'FY Config', path: `${prefix}/financial-year` }
-    ];
-  }, [roleKey, prefix]);
-
   return (
     <TallyKeyboardContext.Provider
       value={{
@@ -775,40 +740,7 @@ export const TallyKeyboardProvider = ({ children }) => {
         </div>
       )}
 
-      {/* 3. Authentic Tally Bottom Keyboard Function Bar (SuperAdmin & Employee workspaces) */}
-      {isAuthenticated && location.pathname !== '/login' && (roleKey === 'super_admin' || roleKey === 'employee') && (
-        <div
-          className="fixed bottom-0 right-0 z-40 h-[30px] bg-[#f0f7ff] border-t border-[#bae6fd] px-3 hidden lg:flex items-center justify-between gap-2 text-[10.5px] text-slate-700 overflow-x-auto"
-          style={{ left: 'var(--crm-sidebar-w, 224px)' }}
-        >
-          <div className="flex items-center gap-1.5 shrink-0">
-            {bottomBarKeys.map((item) => (
-              <button
-                key={item.k}
-                type="button"
-                onClick={() => {
-                  if (item.action) item.action();
-                  else if (item.path) navigate(item.path);
-                }}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[#e0f2fe] text-slate-700 hover:text-[#0369a1] transition whitespace-nowrap"
-              >
-                <kbd className="font-mono font-bold text-[#0369a1]">{item.k}</kbd>
-                <span>{item.label}</span>
-              </button>
-            ))}
-          </div>
-
-          <div className="flex items-center gap-2 text-[10px] text-slate-500 font-medium shrink-0">
-            <span><strong>Enter</strong> Next/Pick</span>
-            <span>·</span>
-            <span><strong>Backspace</strong> Prev</span>
-            <span>·</span>
-            <span><strong>Ctrl+A</strong> Save</span>
-            <span>·</span>
-            <span><strong>Esc</strong> Back</span>
-          </div>
-        </div>
-      )}
+      {/* Bottom function bar removed across all roles — universal TectumFooter is rendered per page */}
     </TallyKeyboardContext.Provider>
   );
 };

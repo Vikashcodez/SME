@@ -8,16 +8,18 @@ export const GATEWAY_GROUPS = ['Masters', 'Transactions', 'Reports'];
 export const getAuthorizedCommands = (roleKey) => {
   if (roleKey === 'super_admin') {
     return [
-      { id: 'sa-dash', key: 'H', label: 'Platform Overview', path: '/dashboard', group: 'Platform', gatewayGroup: 'Reports', primary: true, icon: 'LayoutDashboard' },
-      { id: 'sa-comp', key: 'C', label: 'Companies Directory', path: '/companies', group: 'Platform', gatewayGroup: 'Masters', primary: true, icon: 'Building2' },
-      { id: 'sa-imp', key: 'I', label: 'Data Import / Export', path: '/super-admin/data-import-export', group: 'Data', gatewayGroup: 'Reports', primary: true, icon: 'FileSpreadsheet' }
+      { id: 'sa-gw', key: '', label: 'Gateway Workspace', path: '/dashboard', group: 'Gateway', gatewayGroup: null, primary: false, icon: 'LayoutDashboard' },
+      { id: 'sa-comp', key: 'C', label: 'Companies Directory', path: '/companies', group: 'Masters', gatewayGroup: 'Masters', primary: true, icon: 'Building2', keywords: 'companies tenants organizations' },
+      { id: 'sa-dash', key: 'H', label: 'Platform Overview', path: '/dashboard?view=overview', group: 'Reports', gatewayGroup: 'Reports', primary: true, icon: 'LayoutDashboard', keywords: 'dashboard analytics kpi overview' },
+      { id: 'sa-imp', key: 'I', label: 'Data Import / Export', path: '/super-admin/data-import-export', group: 'Reports', gatewayGroup: 'Reports', primary: true, icon: 'FileSpreadsheet', keywords: 'excel bulk import export' }
     ];
   }
 
   if (roleKey === 'employee') {
     return [
-      { id: 'emp-dash', key: 'H', label: 'My Workspace', path: '/employee-dashboard', group: 'Desk', gatewayGroup: 'Reports', primary: true, icon: 'LayoutDashboard' },
-      { id: 'emp-comp', key: 'P', label: 'Payroll & Form-16', path: '/employee/compliance', group: 'Statutory', gatewayGroup: 'Reports', primary: true, icon: 'ShieldCheck' }
+      { id: 'emp-gw', key: '', label: 'Gateway Workspace', path: '/employee-dashboard', group: 'Gateway', gatewayGroup: null, primary: false, icon: 'LayoutDashboard' },
+      { id: 'emp-dash', key: 'H', label: 'My Workspace', path: '/employee-dashboard?view=overview', group: 'Transactions', gatewayGroup: 'Transactions', primary: true, icon: 'LayoutDashboard', keywords: 'attendance tasks clock in leave desk' },
+      { id: 'emp-comp', key: 'P', label: 'Payroll & Form-16', path: '/employee/compliance', group: 'Reports', gatewayGroup: 'Reports', primary: true, icon: 'ShieldCheck', keywords: 'salary tds compliance form 16' }
     ];
   }
 

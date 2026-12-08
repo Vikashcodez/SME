@@ -587,3 +587,120 @@ table {
     width: 100% !important;
   }
 }
+
+/* ==========================================================================
+   6. UNIVERSAL TECTUMSME PAGE NORMALIZATION
+   ========================================================================== */
+.tectum-content-canvas {
+  color: #0f2544;
+  background-color: #ebf3fc;
+}
+
+.tectum-universal-page > div,
+.tectum-universal-page > main,
+.tectum-universal-page > section,
+.tectum-universal-page > .min-h-screen {
+  padding: 0 !important;
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+  max-width: none !important;
+  min-height: auto !important;
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+.tectum-universal-page h1 {
+  color: #0f2544;
+  letter-spacing: -0.02em;
+}
+
+.tectum-universal-page h2,
+.tectum-universal-page h3 {
+  color: #0f2544;
+}
+
+/* White surfaces, clean blue-gray border and subtle elevation */
+.tectum-universal-page .bg-white.rounded-xl,
+.tectum-universal-page .bg-white.rounded-2xl,
+.tectum-universal-page .bg-white.rounded-lg {
+  border-color: #d6e2f0;
+  box-shadow: 0 2px 10px rgba(15, 37, 68, 0.03);
+}
+
+/* Uniform TectumSME blue-tinted table headers and hover rows */
+.tectum-universal-page table thead tr,
+.tectum-universal-page table thead th {
+  background-color: #eaf2fc !important;
+  border-bottom: 1px solid #d6e4f5 !important;
+  color: #0f2544 !important;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.tectum-universal-page table tbody tr:hover {
+  background-color: #f6faff !important;
+}
+
+/* Unified TectumSME primary blue action buttons & highlights */
+.tectum-universal-page .bg-blue-600,
+.tectum-universal-page .bg-indigo-600,
+.tectum-universal-page .bg-purple-600,
+.tectum-universal-page .bg-violet-600 {
+  background-color: #1d6ce0;
+}
+
+.tectum-universal-page .hover\:bg-blue-700:hover,
+.tectum-universal-page .hover\:bg-indigo-700:hover,
+.tectum-universal-page .hover\:bg-purple-700:hover,
+.tectum-universal-page .hover\:bg-violet-700:hover {
+  background-color: #1458c2;
+}
+
+/* Dark or gradient modal headers transformed into clean TectumSME light-blue header */
+.tectum-universal-page .fixed.inset-0 > div > .bg-slate-900,
+.tectum-universal-page .fixed.inset-0 > div > .bg-slate-800,
+.tectum-universal-page .fixed.inset-0 > form > .bg-slate-900,
+.tectum-universal-page .fixed.inset-0 > form > .bg-slate-800,
+.tectum-universal-page .fixed.inset-0 > div > div > .bg-slate-900,
+.tectum-universal-page .fixed.inset-0 > div > [class*="bg-gradient-to-r"],
+.tectum-universal-page .fixed.inset-0 > form > [class*="bg-gradient-to-r"],
+.tectum-universal-page .fixed.inset-0 > div > div > [class*="bg-gradient-to-r"] {
+  background: #f4f9ff !important;
+  background-image: none !important;
+  color: #0f2544 !important;
+  border-bottom: 1px solid #dbe7f5 !important;
+}
+
+.tectum-universal-page .fixed.inset-0 > div > .bg-slate-900 .text-white,
+.tectum-universal-page .fixed.inset-0 > div > .bg-slate-800 .text-white,
+.tectum-universal-page .fixed.inset-0 > form > .bg-slate-900 .text-white,
+.tectum-universal-page .fixed.inset-0 > div > [class*="bg-gradient-to-r"] .text-white,
+.tectum-universal-page .fixed.inset-0 > form > [class*="bg-gradient-to-r"] .text-white,
+.tectum-universal-page .fixed.inset-0 > div > [class*="bg-gradient-to-r"] h2,
+.tectum-universal-page .fixed.inset-0 > div > [class*="bg-gradient-to-r"] h3,
+.tectum-universal-page .fixed.inset-0 > form > [class*="bg-gradient-to-r"] h2,
+.tectum-universal-page .fixed.inset-0 > form > [class*="bg-gradient-to-r"] h3 {
+  color: #0f2544 !important;
+}
+
+.tectum-universal-page .fixed.inset-0 > div > [class*="bg-gradient-to-r"] .text-indigo-100,
+.tectum-universal-page .fixed.inset-0 > div > [class*="bg-gradient-to-r"] .text-blue-100,
+.tectum-universal-page .fixed.inset-0 > div > [class*="bg-gradient-to-r"] .text-slate-300,
+.tectum-universal-page .fixed.inset-0 > div > .bg-slate-900 .text-slate-300,
+.tectum-universal-page .fixed.inset-0 > div > .bg-slate-900 .text-slate-400 {
+  color: #4f6784 !important;
+}
+
+/* Harmonize compact inputs inside universal pages */
+.tectum-universal-page input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+.tectum-universal-page select,
+.tectum-universal-page textarea {
+  border-color: #cedbeb;
+}
+
+.tectum-universal-page input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):focus,
+.tectum-universal-page select:focus,
+.tectum-universal-page textarea:focus {
+  border-color: #1d6ce0;
+}

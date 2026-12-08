@@ -1,5 +1,6 @@
 import { Outlet } from 'react-router-dom';
 import Header from './Header';
+import TectumPageChrome from '../TectumPageChrome';
 
 const Layout = ({ children }) => {
   return (
@@ -7,7 +8,7 @@ const Layout = ({ children }) => {
       <div className="crm-main-shell tectum-main-shell">
         <Header />
         <main className="crm-content-canvas tectum-content-canvas">
-          {children || <Outlet />}
+          <TectumPageChrome>{children || <Outlet />}</TectumPageChrome>
         </main>
       </div>
     </div>

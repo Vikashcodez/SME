@@ -1,10 +1,15 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useState, useEffect, useMemo } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { companies as companiesApi } from '../services/api';
-import { Building2, Plus, RefreshCw, Search, ArrowRight, FileSpreadsheet, ShieldCheck } from 'lucide-react';
+import TectumGatewayLanding from '../components/dashboard/TectumGatewayLanding';
+import TectumBreadcrumb from '../components/layout/TectumBreadcrumb';
+import TectumFooter from '../components/layout/TectumFooter';
+import { Plus, RefreshCw, Search, ArrowRight, FileSpreadsheet } from 'lucide-react';
 
 const SuperAdminDashboard = () => {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const isOverview = searchParams.get('view') === 'overview';
   const [companyList, setCompanyList] = useState([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -22,8 +27,27 @@ const SuperAdminDashboard = () => {
   };
 
   useEffect(() => {
-    loadCompanies();
-  }, []);
+    if (!isOverview) return;
+    let cancelled = false;
+    companiesApi
+      .getAll()
+      .then((res) => {
+        if (!cancelled) {
+          setCompanyList(res.data?.data || []);
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to load companies:', err);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOverview]);
 
   const stats = useMemo(() => {
     const total = companyList.length;
@@ -60,135 +84,137 @@ const SuperAdminDashboard = () => {
     );
   }, [companyList, search]);
 
+  if (!isOverview) {
+    return <TectumGatewayLanding subtitle="Platform Console" />;
+  }
+
   return (
-    <div className="p-3 sm:p-4 max-w-[1600px] mx-auto space-y-3">
-      {/* Header Bar */}
-      <div className="crm-card px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-[#f0f7ff] border border-[#bae6fd] text-[#0284c7] flex items-center justify-center shrink-0">
-            <Building2 className="w-4 h-4" />
-          </div>
+    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 space-y-4">
+      <div className="space-y-2">
+        <TectumBreadcrumb section="Reports" current="Platform Overview" />
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h1 className="text-sm sm:text-base font-bold text-slate-900 tracking-tight">
-              Platform Administration Console
+            <h1 className="text-[24px] sm:text-[26px] font-bold tracking-tight text-[#0f2544] leading-tight">
+              Platform Overview
             </h1>
-            <p className="text-[11px] text-slate-500">
-              Live registered SME tenants, GST profiles &amp; central master directory
+            <p className="text-xs text-[#5e7491] mt-0.5">
+              Registered SME tenants, GST profiles, and central master directory
             </p>
           </div>
-        </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => navigate('/super-admin/data-import-export')}
-            className="btn-secondary h-8 px-2.5 text-xs"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-[#0284c7]" />
-            <span>Import / Export</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => navigate('/companies')}
-            className="btn-primary h-8 px-3 text-xs"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Manage Companies</span>
-          </button>
-          <button
-            type="button"
-            onClick={loadCompanies}
-            className="w-8 h-8 rounded-md border border-slate-200 bg-white hover:bg-[#f0f7ff] text-slate-600 hover:text-[#0284c7] flex items-center justify-center transition"
-            title="Refresh"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-[#0284c7]' : ''}`} />
-          </button>
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => navigate('/super-admin/data-import-export')}
+              className="h-9 px-3.5 bg-white border border-[#cfddef] hover:bg-[#f4f9ff] text-[#0f2544] rounded-lg text-[13px] font-semibold inline-flex items-center gap-1.5 transition"
+            >
+              <FileSpreadsheet className="w-4 h-4 text-[#1d6ce0]" />
+              <span>Import / Export</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/companies')}
+              className="h-9 px-4 bg-[#1d6ce0] hover:bg-[#1458c2] text-white rounded-lg text-[13px] font-semibold inline-flex items-center gap-1.5 transition"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Manage Companies</span>
+            </button>
+            <button
+              type="button"
+              onClick={loadCompanies}
+              className="w-9 h-9 bg-white border border-[#cfddef] hover:bg-[#f4f9ff] text-[#334e6f] rounded-lg flex items-center justify-center transition"
+              title="Refresh"
+            >
+              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-[#1d6ce0]' : ''}`} />
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Live KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div className="crm-card px-3.5 py-3">
-          <div className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400">
+      {/* KPI Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="bg-white border border-[#d6e2f0] rounded-xl p-4 shadow-[0_2px_10px_rgba(15,37,68,0.03)]">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-[#5e7491]">
             Registered Companies
           </div>
-          <div className="text-xl font-bold text-slate-900 mt-1 tabular-nums">{stats.total}</div>
-          <div className="text-[11px] text-slate-500 mt-1">Active organizations in database</div>
+          <div className="text-[24px] font-bold text-[#0f2544] mt-1 tabular-nums">{stats.total}</div>
+          <div className="text-xs text-slate-500 mt-1">Active organizations in database</div>
         </div>
 
-        <div className="crm-card px-3.5 py-3">
-          <div className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400">
+        <div className="bg-white border border-[#d6e2f0] rounded-xl p-4 shadow-[0_2px_10px_rgba(15,37,68,0.03)]">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-[#5e7491]">
             GST-Registered Entities
           </div>
-          <div className="text-xl font-bold text-[#0284c7] mt-1 tabular-nums">{stats.withGst}</div>
-          <div className="text-[11px] text-slate-500 mt-1">With verified GSTIN compliance field</div>
+          <div className="text-[24px] font-bold text-[#0b5ed7] mt-1 tabular-nums">{stats.withGst}</div>
+          <div className="text-xs text-slate-500 mt-1">With verified GSTIN compliance field</div>
         </div>
 
-        <div className="crm-card px-3.5 py-3">
-          <div className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400">
-            Industry Categories / Cities
+        <div className="bg-white border border-[#d6e2f0] rounded-xl p-4 shadow-[0_2px_10px_rgba(15,37,68,0.03)]">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-[#5e7491]">
+            Categories &amp; Cities
           </div>
-          <div className="text-xl font-bold text-slate-900 mt-1 tabular-nums">
+          <div className="text-[24px] font-bold text-[#0f2544] mt-1 tabular-nums">
             {stats.typeBreakdown.length} Types · {stats.uniqueCities} Cities
           </div>
-          <div className="text-[11px] text-slate-500 mt-1">Across platform organizations</div>
+          <div className="text-xs text-slate-500 mt-1">Across platform organizations</div>
         </div>
       </div>
 
-      {/* Directory + Breakdown */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
-        <div className="lg:col-span-8 crm-card overflow-hidden">
-          <div className="px-3.5 py-2.5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+      {/* Directory + Tenant Breakdown */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        <div className="lg:col-span-8 bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] overflow-hidden">
+          <div className="px-4 py-3 border-b border-[#e5eef8] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
             <div>
-              <h2 className="text-xs sm:text-sm font-bold text-slate-900">Registered Companies</h2>
-              <p className="text-[11px] text-slate-500">Live records from companies master table</p>
+              <h2 className="text-[15px] font-bold text-[#0f2544]">Registered Companies</h2>
+              <p className="text-xs text-[#5e7491]">Live records from companies master table</p>
             </div>
-            <div className="relative w-full sm:w-56">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <div className="relative w-full sm:w-64">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search name or code..."
-                className="w-full h-8 pl-8 pr-2.5 bg-[#f8fafd] border border-slate-200 rounded-md text-xs text-slate-800 focus:bg-white focus:border-[#0284c7] focus:outline-none"
+                className="w-full h-9 pl-9 pr-3 bg-[#f8fbff] border border-[#cfddef] rounded-lg text-[13px] text-[#0f2544] focus:bg-white focus:border-[#1d6ce0] focus:outline-none"
               />
             </div>
           </div>
 
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead className="crm-table-head">
-                <tr>
-                  <th className="py-2 px-3.5">Company</th>
-                  <th className="py-2 px-3.5">Code</th>
-                  <th className="py-2 px-3.5">Type</th>
-                  <th className="py-2 px-3.5">GSTIN</th>
-                  <th className="py-2 px-3.5">Contact Email</th>
-                  <th className="py-2 px-3.5 text-right">Open</th>
+            <table className="w-full text-left border-collapse text-[13px]">
+              <thead>
+                <tr className="bg-[#eaf2fc] border-b border-[#d6e4f5] text-[12px] font-semibold text-[#0f2544]">
+                  <th className="py-2.5 px-4">Company</th>
+                  <th className="py-2.5 px-4">Code</th>
+                  <th className="py-2.5 px-4">Type</th>
+                  <th className="py-2.5 px-4">GSTIN</th>
+                  <th className="py-2.5 px-4">Contact Email</th>
+                  <th className="py-2.5 px-4 text-right">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-[#edf3fa]">
                 {filteredCompanies.length === 0 ? (
                   <tr>
-                    <td colSpan="6" className="py-8 text-center text-slate-400">
+                    <td colSpan="6" className="py-10 text-center text-slate-400">
                       {loading ? 'Loading companies...' : 'No companies found.'}
                     </td>
                   </tr>
                 ) : (
                   filteredCompanies.map((c) => (
-                    <tr key={c.company_id} className="hover:bg-[#f8fbff] transition">
-                      <td className="py-2 px-3.5 font-semibold text-slate-900">{c.company_name}</td>
-                      <td className="py-2 px-3.5 font-mono text-[#0369a1]">{c.company_code}</td>
-                      <td className="py-2 px-3.5 text-slate-600">{c.company_type || 'SME'}</td>
-                      <td className="py-2 px-3.5 font-mono text-slate-600">{c.gst_no || '—'}</td>
-                      <td className="py-2 px-3.5 text-slate-500">{c.email_id || '—'}</td>
-                      <td className="py-2 px-3.5 text-right">
+                    <tr key={c.company_id} className="hover:bg-[#f6faff] transition">
+                      <td className="py-2.5 px-4 font-semibold text-[#0f2544]">{c.company_name}</td>
+                      <td className="py-2.5 px-4 font-mono text-[#0b5ed7]">{c.company_code}</td>
+                      <td className="py-2.5 px-4 text-[#334e6f]">{c.company_type || 'SME'}</td>
+                      <td className="py-2.5 px-4 font-mono text-[#334e6f]">{c.gst_no || '—'}</td>
+                      <td className="py-2.5 px-4 text-slate-500">{c.email_id || '—'}</td>
+                      <td className="py-2.5 px-4 text-right">
                         <button
                           type="button"
                           onClick={() => navigate('/companies')}
-                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0284c7] hover:underline"
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-[#0b5ed7] hover:underline"
                         >
-                          Manage <ArrowRight className="w-3 h-3" />
+                          Manage <ArrowRight className="w-3.5 h-3.5" />
                         </button>
                       </td>
                     </tr>
@@ -199,34 +225,47 @@ const SuperAdminDashboard = () => {
           </div>
         </div>
 
-        <div className="lg:col-span-4 crm-card p-3.5 flex flex-col justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2 mb-2.5">
-              <ShieldCheck className="w-4 h-4 text-[#0284c7]" />
-              <h2 className="text-xs sm:text-sm font-bold text-slate-900">Tenant Distribution</h2>
-            </div>
-            {stats.typeBreakdown.length === 0 ? (
-              <p className="text-xs text-slate-400">No company categories available yet.</p>
-            ) : (
-              <div className="space-y-2.5">
-                {stats.typeBreakdown.map((item) => (
-                  <div key={item.label}>
-                    <div className="flex items-center justify-between text-xs mb-1">
-                      <span className="font-medium text-slate-700">{item.label}</span>
-                      <span className="font-semibold text-slate-900 tabular-nums">
-                        {item.count} ({item.pct}%)
-                      </span>
-                    </div>
-                    <div className="w-full h-1.5 bg-[#f0f7ff] rounded-full overflow-hidden">
-                      <div className="h-full bg-[#0284c7] rounded-full" style={{ width: `${item.pct}%` }} />
-                    </div>
+        <div className="lg:col-span-4 bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] p-5 space-y-4">
+          <h2 className="text-[16px] font-bold text-[#0f2544]">Tenant Distribution</h2>
+          {stats.typeBreakdown.length === 0 ? (
+            <p className="text-xs text-slate-400">No company categories available yet.</p>
+          ) : (
+            <div className="divide-y divide-[#edf3fa]">
+              {stats.typeBreakdown.map((item) => (
+                <div key={item.label} className="py-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-[13px]">
+                    <span className="font-medium text-[#0f2544]">{item.label}</span>
+                    <span className="font-semibold text-[#0f2544] tabular-nums">
+                      {item.count} ({item.pct}%)
+                    </span>
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
+                  <div className="w-full h-2.5 bg-[#e6f1fe] rounded-full overflow-hidden">
+                    <div className="h-full bg-[#1d6ce0] rounded-full" style={{ width: `${item.pct}%` }} />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
+
+      <TectumFooter
+        hints={[
+          { keys: ['Alt+G'], label: 'Gateway switcher' },
+          { keys: ['C'], label: 'Companies Directory' },
+          { keys: ['I'], label: 'Import / Export' },
+          { keys: ['Esc'], label: 'Back' }
+        ]}
+        rightContent={
+          <button
+            type="button"
+            onClick={() => navigate('/dashboard')}
+            className="text-xs font-semibold text-[#0b5ed7] hover:underline"
+          >
+            Gateway
+          </button>
+        }
+      />
     </div>
   );
 };
