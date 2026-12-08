@@ -529,3 +529,217 @@ export const getAuthorizedCommands = (roleKey) => {
 
   return items;
 };
+
+/**
+ * Builds Tally-style Parent Menus with shortcuts (`Alt+1`..`Alt+6`) and Child Submenus.
+ * Selecting a parent replaces the root menu panel in-place with that parent's child items.
+ */
+export const buildGatewaySections = (commands = []) => {
+  const byId = new Map(commands.map((c) => [c.id, c]));
+  const pick = (ids) => ids.map((id) => byId.get(id)).filter(Boolean);
+  const override = (id, label) => {
+    const cmd = byId.get(id);
+    return cmd ? { ...cmd, label } : null;
+  };
+
+  // Super Admin
+  if (byId.has('sa-comp')) {
+    return [
+      {
+        groupName: 'Platform Menus',
+        entries: [
+          {
+            type: 'parent',
+            id: 'parent-sa-masters',
+            label: 'Master Data',
+            digit: '1',
+            key: 'Alt+1',
+            icon: 'Database',
+            keywords: 'companies tenants directory organizations',
+            children: pick(['sa-comp'])
+          },
+          {
+            type: 'parent',
+            id: 'parent-sa-reports',
+            label: 'Reports & Data',
+            digit: '2',
+            key: 'Alt+2',
+            icon: 'BarChart3',
+            keywords: 'overview dashboard analytics excel import export',
+            children: pick(['sa-dash', 'sa-imp'])
+          }
+        ].filter((p) => p.children.length > 0)
+      }
+    ];
+  }
+
+  // Employee
+  if (byId.has('emp-dash')) {
+    return [
+      {
+        groupName: 'Workspace Menus',
+        entries: [
+          {
+            type: 'parent',
+            id: 'parent-emp-desk',
+            label: 'Workspace',
+            digit: '1',
+            key: 'Alt+1',
+            icon: 'LayoutDashboard',
+            keywords: 'attendance tasks clock leave desk',
+            children: pick(['emp-dash'])
+          },
+          {
+            type: 'parent',
+            id: 'parent-emp-reports',
+            label: 'Reports & Payroll',
+            digit: '2',
+            key: 'Alt+2',
+            icon: 'ShieldCheck',
+            keywords: 'payroll salary compliance form 16 tds',
+            children: pick(['emp-comp'])
+          }
+        ].filter((p) => p.children.length > 0)
+      }
+    ];
+  }
+
+  // Company Admin & Branch Admin: All top-level items are Parent Menus with unique shortcuts
+  const masterDataChildren = [
+    override('ledger-management', 'Ledger & Banking'),
+    override('chart-of-accounts', 'Chart of Accounts'),
+    override('product-master', 'Item Master (Products)'),
+    override('raw-material-master', 'Raw Material Master'),
+    override('party-master', 'Party Master'),
+    override('service-master', 'Service Master'),
+    override('tax-master', 'GST & Tax Master'),
+    override('production-masters', 'BOM & Production Masters'),
+    override('financial-year', 'Financial Year')
+  ].filter(Boolean);
+
+  const accountingChildren = pick([
+    'sales-voucher',
+    'purchase-voucher',
+    'receipt-voucher',
+    'payment-voucher',
+    'journal-voucher',
+    'contra-voucher',
+    'stock-movement-voucher',
+    'all-voucher-entry'
+  ]);
+
+  const salesPurchaseChildren = pick([
+    'sales-invoices',
+    'quotations-orders',
+    'purchase-invoices',
+    'receipts-settlement'
+  ]);
+
+  const inventoryMfgChildren = pick([
+    'grn',
+    'manufacturing-journal',
+    'raw-material-inventory',
+    'product-inventory',
+    'production-orders',
+    'production-inventory',
+    'production-runs',
+    'quality-checks',
+    'rework-management',
+    'assets-inventory'
+  ]);
+
+  const reportChildren = pick([
+    'trial-balance',
+    'profit-and-loss',
+    'balance-sheet',
+    'day-book',
+    'finance-overview'
+  ]);
+
+  const orgComplianceChildren = pick([
+    'branches-master',
+    'employees',
+    'departments',
+    'roles',
+    'compliance',
+    'data-import-export'
+  ]);
+
+  return [
+    {
+      groupName: 'Masters & Accounting',
+      entries: [
+        {
+          type: 'parent',
+          id: 'parent-master-data',
+          label: 'Master Data',
+          digit: '1',
+          key: 'Alt+1',
+          icon: 'Database',
+          keywords: 'master ledger item product raw material party coa tax fy',
+          children: masterDataChildren
+        },
+        {
+          type: 'parent',
+          id: 'parent-accounting',
+          label: 'Accounting',
+          digit: '2',
+          key: 'Alt+2',
+          icon: 'BookOpen',
+          keywords: 'vouchers sales purchase receipt payment journal contra',
+          children: accountingChildren
+        }
+      ].filter((p) => p.children.length > 0)
+    },
+    {
+      groupName: 'Operations',
+      entries: [
+        {
+          type: 'parent',
+          id: 'parent-sales-purchase',
+          label: 'Sales & Purchase',
+          digit: '3',
+          key: 'Alt+3',
+          icon: 'ShoppingCart',
+          keywords: 'invoices quotations orders purchase bills settlements',
+          children: salesPurchaseChildren
+        },
+        {
+          type: 'parent',
+          id: 'parent-inventory-mfg',
+          label: 'Inventory & Mfg',
+          digit: '4',
+          key: 'Alt+4',
+          icon: 'Boxes',
+          keywords: 'grn stock production manufacturing qc rework fixed assets',
+          children: inventoryMfgChildren
+        }
+      ].filter((p) => p.children.length > 0)
+    },
+    {
+      groupName: 'Reports & Organization',
+      entries: [
+        {
+          type: 'parent',
+          id: 'parent-reports',
+          label: 'Reports',
+          digit: '5',
+          key: 'Alt+5',
+          icon: 'BarChart3',
+          keywords: 'trial balance profit loss balance sheet day book overview',
+          children: reportChildren
+        },
+        {
+          type: 'parent',
+          id: 'parent-org-compliance',
+          label: 'Organization & Compliance',
+          digit: '6',
+          key: 'Alt+6',
+          icon: 'Building2',
+          keywords: 'branches employees departments roles compliance gst tds excel',
+          children: orgComplianceChildren
+        }
+      ].filter((p) => p.children.length > 0)
+    }
+  ].filter((s) => s.entries.length > 0);
+};

@@ -4,6 +4,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useFinancialYear } from '../../context/FinancialYearContext';
 import { useTallyKeyboard } from '../../context/TallyKeyboardContext';
 import { branches as branchesApi } from '../../services/api';
+import { buildGatewaySections } from '../../config/gatewayMenu';
 import TectumGatewayMenu from './TectumGatewayMenu';
 import { Building2, ChevronDown, CalendarRange, LogOut, Menu, Check } from 'lucide-react';
 
@@ -62,6 +63,7 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
     ) && searchParams.get('view') !== 'overview';
 
   const [gatewayOpen, setGatewayOpen] = useState(false);
+  const [gatewayInitialParent, setGatewayInitialParent] = useState(null);
   const [branchMenuOpen, setBranchMenuOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [branchesList, setBranchesList] = useState([]);
@@ -133,7 +135,37 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
     return () => document.removeEventListener('mousedown', onMouseDown);
   }, []);
 
-  // Close open header menus on Escape and restore focus to Gateway trigger
+  // Close open header menus on Escape and restore focus to Gateway trigger; Alt+1..6 opens parent menu directly
+  const parentIdByDigit = useMemo(() => {
+    const sections = buildGatewaySections(tallyKb?.routes || []);
+    const map = new Map();
+    sections.forEach((sec) => {
+      sec.entries.forEach((entry) => {
+        if (entry.type === 'parent' && entry.digit) {
+          map.set(entry.digit, entry.id);
+        }
+      });
+    });
+    return map;
+  }, [tallyKb?.routes]);
+
+  useEffect(() => {
+    if (isGatewayLanding || gatewayOpen) return;
+    const onShortcut = (e) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (!parentIdByDigit.has(e.key)) return;
+      if (document.querySelector('[data-tectum-open-overlay="true"]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setBranchMenuOpen(false);
+      setUserMenuOpen(false);
+      setGatewayInitialParent(parentIdByDigit.get(e.key));
+      setGatewayOpen(true);
+    };
+    window.addEventListener('keydown', onShortcut, true);
+    return () => window.removeEventListener('keydown', onShortcut, true);
+  }, [isGatewayLanding, gatewayOpen, parentIdByDigit]);
+
   useEffect(() => {
     if (!gatewayOpen && !branchMenuOpen && !userMenuOpen) return;
     const onKeyDown = (e) => {
@@ -147,6 +179,7 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
       } else if (gatewayOpen) {
         e.preventDefault();
         setGatewayOpen(false);
+        setGatewayInitialParent(null);
         setTimeout(() => gatewayTriggerRef.current?.focus(), 0);
       }
     };
@@ -184,6 +217,7 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
 
   const closeGatewayAndRestoreFocus = () => {
     setGatewayOpen(false);
+    setGatewayInitialParent(null);
     setTimeout(() => gatewayTriggerRef.current?.focus(), 0);
   };
 
@@ -236,7 +270,10 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
               <button
                 ref={gatewayTriggerRef}
                 type="button"
-                onClick={() => setGatewayOpen((prev) => !prev)}
+                onClick={() => {
+                  setGatewayInitialParent(null);
+                  setGatewayOpen((prev) => !prev);
+                }}
                 aria-expanded={gatewayOpen}
                 aria-haspopup="menu"
                 className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border text-[12.5px] font-medium transition ${
@@ -253,8 +290,10 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
               {gatewayOpen && (
                 <div className="absolute left-0 top-[calc(100%+8px)] z-50">
                   <TectumGatewayMenu
+                    key={gatewayInitialParent || 'root'}
                     commands={tallyKb?.routes || []}
                     variant="dropdown"
+                    initialParentId={gatewayInitialParent}
                     autoFocusSearch
                     onClose={closeGatewayAndRestoreFocus}
                   />
