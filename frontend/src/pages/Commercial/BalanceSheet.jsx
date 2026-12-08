@@ -5,6 +5,7 @@ import { useFinancialYear } from '../../context/FinancialYearContext';
 import { accounting as accountingApi } from '../../services/api';
 import TectumBreadcrumb from '../../components/layout/TectumBreadcrumb';
 import TectumFooter from '../../components/layout/TectumFooter';
+import LedgerStatementModal from '../../components/LedgerStatementModal';
 import { formatINR, formatAmount, formatDisplayDate, downloadCsv } from '../../utils/formatters';
 import toast from 'react-hot-toast';
 import {
@@ -36,8 +37,34 @@ const BalanceSheet = () => {
   const [reportData, setReportData] = useState(null);
   const [expandedKeys, setExpandedKeys] = useState({});
   const [selectedRowKey, setSelectedRowKey] = useState('capital_and_reserves');
+  const [statementLedger, setStatementLedger] = useState(null);
+  const [statementData, setStatementData] = useState(null);
+  const [statementLoading, setStatementLoading] = useState(false);
 
   const dateInputRef = useRef(null);
+
+  const openLedgerStatement = useCallback(
+    async (ledger) => {
+      if (!ledger || !ledger.ledger_id || ['rm-stock', 'fg-stock'].includes(String(ledger.ledger_id))) {
+        return;
+      }
+      setStatementLedger(ledger);
+      setStatementData(null);
+      try {
+        setStatementLoading(true);
+        const res = await accountingApi.getLedgerStatement(ledger.ledger_id, {
+          company_id: companyId
+        });
+        setStatementData(res.data?.data || null);
+      } catch (err) {
+        console.error(err);
+        toast.error('Failed to load ledger statement');
+      } finally {
+        setStatementLoading(false);
+      }
+    },
+    [companyId]
+  );
 
   const fetchBalanceSheet = useCallback(async () => {
     if (!companyId) return;
@@ -209,22 +236,36 @@ const BalanceSheet = () => {
   }, [equityLiabilityRows, assetRows, liabilities?.total, assets?.total, asOnDate]);
 
   useEffect(() => {
+    const selectedEl = document.querySelector('.tectum-row-selected');
+    if (selectedEl) {
+      selectedEl.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+    }
+  }, [selectedRowKey]);
+
+  useEffect(() => {
     const onKeyDown = (e) => {
+      if (statementLedger) return;
       if (document.querySelector('[data-tectum-open-overlay="true"]')) return;
       const activeEl = document.activeElement;
       const inInput = activeEl && ['INPUT', 'SELECT', 'TEXTAREA'].includes(activeEl.tagName);
 
-      if (e.key === 'ArrowDown' && !inInput && allRowKeys.length > 0) {
+      if (e.key === 'ArrowDown' && !e.shiftKey && !inInput && allRowKeys.length > 0) {
         e.preventDefault();
         const idx = allRowKeys.indexOf(selectedRowKey);
         setSelectedRowKey(allRowKeys[(idx + 1) % allRowKeys.length]);
-      } else if (e.key === 'ArrowUp' && !inInput && allRowKeys.length > 0) {
+      } else if (e.key === 'ArrowUp' && !e.shiftKey && !inInput && allRowKeys.length > 0) {
         e.preventDefault();
         const idx = allRowKeys.indexOf(selectedRowKey);
         setSelectedRowKey(allRowKeys[(idx - 1 + allRowKeys.length) % allRowKeys.length]);
       } else if (e.key === 'Enter' && !inInput && selectedRowKey) {
         e.preventDefault();
         toggleExpand(selectedRowKey);
+      } else if (e.key === 'ArrowRight' && !inInput && selectedRowKey) {
+        e.preventDefault();
+        setExpandedKeys((prev) => ({ ...prev, [selectedRowKey]: true }));
+      } else if ((e.key === 'ArrowLeft' || (e.key === 'Backspace' && expandedKeys[selectedRowKey])) && !inInput && selectedRowKey) {
+        e.preventDefault();
+        setExpandedKeys((prev) => ({ ...prev, [selectedRowKey]: false }));
       } else if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toUpperCase() === 'E' && !inInput) {
         e.preventDefault();
         handleExport();
@@ -233,9 +274,9 @@ const BalanceSheet = () => {
         dateInputRef.current?.focus();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [allRowKeys, selectedRowKey, toggleExpand, handleExport]);
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [allRowKeys, selectedRowKey, expandedKeys, toggleExpand, statementLedger, handleExport]);
 
   const renderPanelRows = (rows) => {
     if (loading && !reportData) {
@@ -290,15 +331,23 @@ const BalanceSheet = () => {
 
               {hasLedgers && isExpanded && (
                 <div className="bg-[#f8fbff] border-t border-[#edf3fa] divide-y divide-[#eef4fb]">
-                  {r.ledgers.map((l) => (
-                    <div
-                      key={l.ledger_id || l.ledger_name}
-                      className="pl-10 pr-4 py-2 flex items-center justify-between gap-2 text-[12.5px] text-[#475d79]"
-                    >
-                      <span className="truncate">{l.ledger_name}</span>
-                      <span className="tabular-nums shrink-0">{formatAmount(l.amount)}</span>
-                    </div>
-                  ))}
+                  {r.ledgers.map((l) => {
+                    const isRealLedger = !['rm-stock', 'fg-stock'].includes(String(l.ledger_id));
+                    return (
+                      <button
+                        key={l.ledger_id || l.ledger_name}
+                        type="button"
+                        disabled={!isRealLedger}
+                        onClick={() => isRealLedger && openLedgerStatement(l)}
+                        className={`w-full text-left pl-10 pr-4 py-2 flex items-center justify-between gap-2 text-[12.5px] text-[#475d79] transition ${
+                          isRealLedger ? 'cursor-pointer hover:bg-[#eef6ff] hover:text-[#0f2544]' : ''
+                        }`}
+                      >
+                        <span className="truncate">{l.ledger_name}</span>
+                        <span className="tabular-nums shrink-0">{formatAmount(l.amount)}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -432,7 +481,8 @@ const BalanceSheet = () => {
       <TectumFooter
         hints={[
           { keys: ['↑', '↓'], label: 'Select row' },
-          { keys: ['Enter'], label: 'Expand details' },
+          { keys: ['Enter', '→'], label: 'Expand details' },
+          { keys: ['PgUp/PgDn'], label: 'Scroll page' },
           { keys: ['Shift+E'], label: 'Export' },
           { keys: ['Shift+D'], label: 'Change date' },
           { keys: ['Esc'], label: 'Back to Reports' }
@@ -446,6 +496,20 @@ const BalanceSheet = () => {
             Gateway
           </button>
         }
+      />
+
+      <LedgerStatementModal
+        ledger={statementLedger}
+        statementData={statementData}
+        loading={statementLoading}
+        onClose={() => setStatementLedger(null)}
+        onOpenDayBookVoucher={(ent) => {
+          setStatementLedger(null);
+          const dateOnly = String(ent.voucher_date).split('T')[0];
+          navigate(
+            `${isBranchAdmin ? '/branch' : ''}/day-book?mode=register&date=${dateOnly}&voucher=${ent.voucher_id || ''}`
+          );
+        }}
       />
     </div>
   );

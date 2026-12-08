@@ -1,16 +1,19 @@
-import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { Fragment, useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useFinancialYear } from '../../context/FinancialYearContext';
 import { accounting as accountingApi } from '../../services/api';
 import TectumBreadcrumb from '../../components/layout/TectumBreadcrumb';
 import TectumFooter from '../../components/layout/TectumFooter';
+import LedgerStatementModal from '../../components/LedgerStatementModal';
 import { formatINR, formatAmount, formatDisplayDate, downloadCsv } from '../../utils/formatters';
 import toast from 'react-hot-toast';
 import {
   AlertTriangle,
   Calendar,
   CalendarRange,
+  ChevronDown,
+  ChevronRight,
   Printer,
   Download,
   Edit2,
@@ -45,6 +48,7 @@ const TrialBalance = () => {
   const [selectedGroupName, setSelectedGroupName] = useState(
     () => searchParams.get('group') || sessionStorage.getItem('tectum_tb_group') || ''
   );
+  const [expandedGroups, setExpandedGroups] = useState({});
 
   // Drill-down Group / Ledger Detail modal state
   const [detailModalOpen, setDetailModalOpen] = useState(false);
@@ -249,7 +253,15 @@ const TrialBalance = () => {
     return () => window.removeEventListener('keydown', onEsc);
   }, [editingLedger, statementLedger, detailModalOpen]);
 
-  // Keyboard navigation: ↑/↓ select group, Enter view details, Shift+E export, Shift+D date
+  // Auto-scroll highlighted group row into view instantly (no smooth-scroll lag)
+  useEffect(() => {
+    const selectedEl = document.querySelector('.tectum-row-selected');
+    if (selectedEl) {
+      selectedEl.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+    }
+  }, [selectedGroupName]);
+
+  // Keyboard navigation: ↑/↓ select group, →/← or Backspace inline expand/collapse, Enter view all ledgers, Shift+E export, Shift+D date
   useEffect(() => {
     const onKeyDown = (e) => {
       if (editingLedger || statementLedger || detailModalOpen) return;
@@ -259,16 +271,25 @@ const TrialBalance = () => {
         activeEl &&
         ['INPUT', 'SELECT', 'TEXTAREA'].includes(activeEl.tagName);
 
-      if (e.key === 'ArrowDown' && !inInput && groupedRows.length > 0) {
+      if (e.key === 'ArrowDown' && !e.shiftKey && !inInput && groupedRows.length > 0) {
         e.preventDefault();
         const curIdx = groupedRows.findIndex((g) => g.group_name === selectedGroup?.group_name);
         const nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % groupedRows.length;
         selectGroup(groupedRows[nextIdx].group_name);
-      } else if (e.key === 'ArrowUp' && !inInput && groupedRows.length > 0) {
+      } else if (e.key === 'ArrowUp' && !e.shiftKey && !inInput && groupedRows.length > 0) {
         e.preventDefault();
         const curIdx = groupedRows.findIndex((g) => g.group_name === selectedGroup?.group_name);
         const prevIdx = curIdx <= 0 ? groupedRows.length - 1 : curIdx - 1;
         selectGroup(groupedRows[prevIdx].group_name);
+      } else if (e.key === 'ArrowRight' && !inInput && selectedGroup) {
+        e.preventDefault();
+        setExpandedGroups((prev) => ({ ...prev, [selectedGroup.group_name]: true }));
+      } else if ((e.key === 'ArrowLeft' || e.key === 'Backspace') && !inInput && selectedGroup && expandedGroups[selectedGroup.group_name]) {
+        e.preventDefault();
+        setExpandedGroups((prev) => ({ ...prev, [selectedGroup.group_name]: false }));
+      } else if (e.key === 'ArrowLeft' && !inInput && selectedGroup) {
+        e.preventDefault();
+        setExpandedGroups((prev) => ({ ...prev, [selectedGroup.group_name]: false }));
       } else if (e.key === 'Enter' && !inInput && selectedGroup) {
         e.preventDefault();
         setDetailModalOpen(true);
@@ -280,9 +301,9 @@ const TrialBalance = () => {
         dateInputRef.current?.focus();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [groupedRows, selectedGroup, selectGroup, editingLedger, statementLedger, detailModalOpen, handleExport]);
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [groupedRows, selectedGroup, selectGroup, expandedGroups, editingLedger, statementLedger, detailModalOpen, handleExport]);
 
   const totalDebit = parseFloat(reportData.totals?.total_debit || 0);
   const totalCredit = parseFloat(reportData.totals?.total_credit || 0);
@@ -409,33 +430,68 @@ const TrialBalance = () => {
                 ) : (
                   groupedRows.map((g) => {
                     const isSelected = selectedGroup?.group_name === g.group_name;
+                    const isExpanded = Boolean(expandedGroups[g.group_name]);
                     return (
-                      <tr
-                        key={g.group_name}
-                        onClick={() => selectGroup(g.group_name)}
-                        onDoubleClick={() => {
-                          selectGroup(g.group_name);
-                          setDetailModalOpen(true);
-                        }}
-                        className={`cursor-pointer transition ${
-                          isSelected ? 'tectum-row-selected font-semibold text-[#0f2544]' : 'bg-white text-[#0f2544] hover:bg-[#f6faff]'
-                        }`}
-                      >
-                        <td className="py-3 px-4">
-                          <div className="flex items-center justify-between gap-2">
-                            <span>{g.group_name}</span>
-                            <span className="text-[11px] font-normal text-slate-400">
-                              {g.ledgers.length} {g.ledgers.length === 1 ? 'ledger' : 'ledgers'}
-                            </span>
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 text-right tabular-nums">
-                          {formatAmount(g.debit, { dashIfZero: true })}
-                        </td>
-                        <td className="py-3 px-4 text-right tabular-nums">
-                          {formatAmount(g.credit, { dashIfZero: true })}
-                        </td>
-                      </tr>
+                      <Fragment key={g.group_name}>
+                        <tr
+                          onClick={() => {
+                            selectGroup(g.group_name);
+                            setExpandedGroups((prev) => ({
+                              ...prev,
+                              [g.group_name]: !prev[g.group_name]
+                            }));
+                          }}
+                          onDoubleClick={() => {
+                            selectGroup(g.group_name);
+                            setDetailModalOpen(true);
+                          }}
+                          className={`cursor-pointer transition ${
+                            isSelected ? 'tectum-row-selected font-semibold text-[#0f2544]' : 'bg-white text-[#0f2544] hover:bg-[#f6faff]'
+                          }`}
+                        >
+                          <td className="py-3 px-4">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="inline-flex items-center gap-1.5 min-w-0">
+                                {isExpanded ? (
+                                  <ChevronDown className="w-3.5 h-3.5 text-[#0b5ed7] shrink-0" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                )}
+                                <span className="truncate">{g.group_name}</span>
+                              </span>
+                              <span className="text-[11px] font-normal text-slate-400 shrink-0">
+                                {g.ledgers.length} {g.ledgers.length === 1 ? 'ledger' : 'ledgers'}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-right tabular-nums">
+                            {formatAmount(g.debit, { dashIfZero: true })}
+                          </td>
+                          <td className="py-3 px-4 text-right tabular-nums">
+                            {formatAmount(g.credit, { dashIfZero: true })}
+                          </td>
+                        </tr>
+                        {isExpanded &&
+                          g.ledgers.map((l) => (
+                            <tr
+                              key={`sub-${l.ledger_id || l.ledger_name}`}
+                              onClick={() => !l.is_balancing_account && openLedgerStatement(l)}
+                              className={`bg-[#f8fbff] text-[12.5px] text-[#334e6f] ${
+                                !l.is_balancing_account ? 'cursor-pointer hover:bg-[#eef6ff]' : ''
+                              }`}
+                            >
+                              <td className="py-2 pl-10 pr-4">
+                                <span className="font-medium text-[#0f2544]">{l.ledger_name}</span>
+                              </td>
+                              <td className="py-2 px-4 text-right tabular-nums">
+                                {formatAmount(l.closing_debit, { dashIfZero: true })}
+                              </td>
+                              <td className="py-2 px-4 text-right tabular-nums">
+                                {formatAmount(l.closing_credit, { dashIfZero: true })}
+                              </td>
+                            </tr>
+                          ))}
+                      </Fragment>
                     );
                   })
                 )}
@@ -559,7 +615,9 @@ const TrialBalance = () => {
       <TectumFooter
         hints={[
           { keys: ['↑', '↓'], label: 'Select row' },
-          { keys: ['Enter'], label: 'View details' },
+          { keys: ['→', '←'], label: 'Expand / Collapse' },
+          { keys: ['Enter'], label: 'All ledgers' },
+          { keys: ['PgUp/PgDn'], label: 'Scroll page' },
           { keys: ['Shift+E'], label: 'Export' },
           { keys: ['Shift+D'], label: 'Change date' },
           { keys: ['Esc'], label: 'Back to Reports' }
@@ -662,68 +720,20 @@ const TrialBalance = () => {
         </div>
       )}
 
-      {/* Ledger Statement Modal */}
-      {statementLedger && (
-        <div
-          data-tectum-open-overlay="true"
-          className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-xs flex items-center justify-center p-4"
-          onMouseDown={() => setStatementLedger(null)}
-        >
-          <div
-            className="bg-white w-full max-w-3xl max-h-[85vh] rounded-xl border border-[#d6e2f0] shadow-xl overflow-hidden flex flex-col"
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-3.5 border-b border-[#dbe7f5] bg-[#f4f9ff] flex items-center justify-between">
-              <div>
-                <p className="text-[11px] font-bold uppercase tracking-wider text-[#0b5ed7]">Ledger Statement</p>
-                <h3 className="text-base font-bold text-[#0f2544]">{statementLedger.ledger_name}</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setStatementLedger(null)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-5 overflow-y-auto flex-1">
-              {statementLoading ? (
-                <div className="py-10 text-center text-xs text-slate-400">Loading ledger transactions…</div>
-              ) : !statementData?.entries || statementData.entries.length === 0 ? (
-                <div className="py-10 text-center text-xs text-slate-400">No posted voucher lines found for this ledger.</div>
-              ) : (
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead className="bg-[#eaf2fc] border-b border-[#d6e4f5] text-[#0f2544] font-semibold">
-                    <tr>
-                      <th className="py-2 px-3">Date</th>
-                      <th className="py-2 px-3">Voucher #</th>
-                      <th className="py-2 px-3">Narration</th>
-                      <th className="py-2 px-3 text-right">Debit ₹</th>
-                      <th className="py-2 px-3 text-right">Credit ₹</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#edf3fa]">
-                    {statementData.entries.map((ent, idx) => (
-                      <tr key={idx}>
-                        <td className="py-2 px-3 whitespace-nowrap">{formatDisplayDate(ent.voucher_date)}</td>
-                        <td className="py-2 px-3 font-mono font-semibold text-[#0b5ed7]">{ent.voucher_number}</td>
-                        <td className="py-2 px-3 text-slate-600">{ent.narration || '—'}</td>
-                        <td className="py-2 px-3 text-right tabular-nums">
-                          {formatAmount(ent.debit_amount, { dashIfZero: true })}
-                        </td>
-                        <td className="py-2 px-3 text-right tabular-nums">
-                          {formatAmount(ent.credit_amount, { dashIfZero: true })}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Tally Ledger Vouchers Drill-Down Modal */}
+      <LedgerStatementModal
+        ledger={statementLedger}
+        statementData={statementData}
+        loading={statementLoading}
+        onClose={() => setStatementLedger(null)}
+        onOpenDayBookVoucher={(ent) => {
+          setStatementLedger(null);
+          const dateOnly = String(ent.voucher_date).split('T')[0];
+          navigate(
+            `${isBranchAdmin ? '/branch' : ''}/day-book?mode=register&date=${dateOnly}&voucher=${ent.voucher_id || ''}`
+          );
+        }}
+      />
 
       {/* Edit Ledger Modal */}
       {editingLedger && (

@@ -267,12 +267,12 @@ const FinanceWorkspaceDashboard = ({ mode = 'branch', fySectionTitle = 'Financia
   }, [staffList, tableSearch]);
 
   const tallyShortcuts = [
-    { key: 'F9', title: 'Purchase / GRN Inward', sub: 'Stock receipt & bill posting', path: `${prefix}/voucher-entry` },
-    { key: 'F8', title: 'Sales Invoice Outward', sub: 'GST billing & auto collection', path: `${prefix}/sales-invoices` },
-    { key: 'F6', title: 'Receipt & Settlement', sub: 'Customer dues against bill', path: `${prefix}/receipts-settlement` },
-    { key: 'F5', title: 'Vendor Bill Payment', sub: 'Payables & bank disbursement', path: `${prefix}/purchase-invoices` },
-    { key: 'P&L', title: 'Profit & Loss Statement', sub: 'Trading & Net Margin account', path: `${prefix}/profit-and-loss` },
-    { key: 'TB', title: 'Trial Balance & B/S', sub: 'Audit closing & ledger proof', path: `${prefix}/trial-balance` }
+    { key: 'F9', title: 'Purchase / GRN Inward', sub: 'Stock receipt & bill posting', path: `${prefix}/voucher-entry?mode=PURCHASE_INWARD` },
+    { key: 'F8', title: 'Sales Invoice Outward', sub: 'GST billing & auto collection', path: `${prefix}/voucher-entry?mode=SALES_OUTWARD` },
+    { key: 'F6', title: 'Receipt & Settlement', sub: 'Customer dues against bill', path: `${prefix}/voucher-entry?mode=RECEIPT` },
+    { key: 'F5', title: 'Vendor Bill Payment', sub: 'Payables & bank disbursement', path: `${prefix}/voucher-entry?mode=PAYMENT` },
+    { key: 'P', title: 'Profit & Loss Statement', sub: 'Trading & Net Margin account', path: `${prefix}/profit-and-loss` },
+    { key: 'T', title: 'Trial Balance & B/S', sub: 'Audit closing & ledger proof', path: `${prefix}/trial-balance` }
   ];
 
   return (

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useFinancialYear } from '../../context/FinancialYearContext';
@@ -189,23 +189,23 @@ const FinancialYearSettings = () => {
   return (
     <div className="p-3 sm:p-4 max-w-[1580px] mx-auto space-y-3">
       {/* Header Banner */}
-      <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      <div className="bg-white rounded-xl border border-[#d6e2f0] p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex items-start gap-3">
-          <div className="p-2.5 bg-[#eff6ff] text-[#0065ff] rounded-lg border border-blue-100">
+          <div className="p-2.5 bg-[#eff6ff] text-[#1d6ce0] rounded-lg border border-[#d0e2f7]">
             <CalendarRange className="w-5 h-5" />
           </div>
           <div>
             <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="text-base sm:text-lg font-bold text-slate-900">
+              <h1 className="text-base sm:text-lg font-bold text-[#0f2544]">
                 Financial Year &amp; Tally Period Configuration
               </h1>
               {activeFY && (
-                <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-[#eff6ff] text-[#0065ff] border border-blue-200">
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-[#eff6ff] text-[#1d6ce0] border border-[#cde0f7]">
                   Active: {activeFY.year_label}
                 </span>
               )}
             </div>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <p className="text-xs text-[#5e7491] mt-0.5">
               Define Financial Years, set Books Beginning From dates, manage monthly period locks, and switch active reporting year.
             </p>
           </div>
@@ -215,7 +215,7 @@ const FinancialYearSettings = () => {
           <button
             type="button"
             onClick={() => navigate(dayBookRoute)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0065ff] hover:bg-[#0052cc] text-white rounded-lg text-xs font-semibold shadow-xs transition"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#1d6ce0] hover:bg-[#1458c2] text-white rounded-lg text-xs font-semibold shadow-xs transition"
           >
             <BookOpen className="w-3.5 h-3.5" />
             Open Day Book (Monthly P&amp;L)
@@ -223,18 +223,18 @@ const FinancialYearSettings = () => {
           <button
             type="button"
             onClick={() => navigate(plRoute)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold transition"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-[#cfddef] hover:bg-[#f4f9ff] text-[#0f2544] rounded-lg text-xs font-semibold transition"
           >
             Profit &amp; Loss Account
-            <ArrowRight className="w-3.5 h-3.5 text-[#0065ff]" />
+            <ArrowRight className="w-3.5 h-3.5 text-[#1d6ce0]" />
           </button>
           <button
             type="button"
             onClick={refreshFinancialYears}
-            className="p-2 border border-slate-200 hover:bg-slate-50 rounded-lg text-slate-600"
+            className="p-2 border border-[#cfddef] hover:bg-[#f4f9ff] rounded-lg text-[#334e6f]"
             title="Refresh"
           >
-            <RefreshCw className={`w-4 h-4 ${loadingFY ? 'animate-spin text-[#0065ff]' : ''}`} />
+            <RefreshCw className={`w-4 h-4 ${loadingFY ? 'animate-spin text-[#1d6ce0]' : ''}`} />
           </button>
         </div>
       </div>

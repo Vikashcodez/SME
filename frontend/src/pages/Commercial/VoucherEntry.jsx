@@ -221,6 +221,11 @@ const SalesItemLookup = ({
             setOpen(true);
             setHighlightIdx(0);
           }}
+          onBlur={(e) => {
+            if (!wrapRef.current?.contains(e.relatedTarget)) {
+              setOpen(false);
+            }
+          }}
           onChange={(e) => {
             setQuery(e.target.value);
             setOpen(true);
@@ -536,6 +541,20 @@ const VoucherEntry = () => {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
+
+  // Auto-focus first editable field when opening or switching Voucher modes (zero-mouse Tally UX)
+  useEffect(() => {
+    const t = setTimeout(() => {
+      if (document.querySelector('[data-tectum-open-overlay="true"]')) return;
+      const firstField = activeFormRef.current?.querySelector(
+        'select:not([disabled]), input:not([type="hidden"]):not([disabled]):not([readonly])'
+      );
+      if (firstField && document.activeElement?.closest?.('form') !== activeFormRef.current) {
+        firstField.focus();
+      }
+    }, 60);
+    return () => clearTimeout(t);
+  }, [activeMode]);
 
   // Sync active branch changes broadcast from TectumWorkspaceHeader
   useEffect(() => {

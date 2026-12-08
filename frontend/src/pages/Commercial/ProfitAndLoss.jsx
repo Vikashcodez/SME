@@ -5,11 +5,14 @@ import { useFinancialYear } from '../../context/FinancialYearContext';
 import { accounting as accountingApi } from '../../services/api';
 import TectumBreadcrumb from '../../components/layout/TectumBreadcrumb';
 import TectumFooter from '../../components/layout/TectumFooter';
+import LedgerStatementModal from '../../components/LedgerStatementModal';
 import { formatINR, formatAmount, downloadCsv } from '../../utils/formatters';
 import toast from 'react-hot-toast';
 import {
   Calendar,
   CalendarRange,
+  ChevronDown,
+  ChevronRight,
   RefreshCw,
   Printer,
   Download
@@ -30,8 +33,44 @@ const ProfitAndLoss = () => {
   const [loading, setLoading] = useState(false);
   const [reportData, setReportData] = useState(null);
   const [selectedSectionKey, setSelectedSectionKey] = useState('indirect_expenses');
+  const [expandedSections, setExpandedSections] = useState({
+    indirect_incomes: true,
+    indirect_expenses: true
+  });
+  const [statementLedger, setStatementLedger] = useState(null);
+  const [statementData, setStatementData] = useState(null);
+  const [statementLoading, setStatementLoading] = useState(false);
 
   const fromDateRef = useRef(null);
+
+  const toggleSectionExpand = useCallback((secKey) => {
+    setExpandedSections((prev) => ({ ...prev, [secKey]: !prev[secKey] }));
+  }, []);
+
+  const openLedgerStatement = useCallback(
+    async (ledger) => {
+      if (!ledger || !ledger.ledger_id || ['op-stock', 'cl-stock'].includes(String(ledger.ledger_id))) {
+        return;
+      }
+      setStatementLedger(ledger);
+      setStatementData(null);
+      try {
+        setStatementLoading(true);
+        const res = await accountingApi.getLedgerStatement(ledger.ledger_id, {
+          company_id: companyId,
+          from_date: fromDate,
+          to_date: toDate
+        });
+        setStatementData(res.data?.data || null);
+      } catch (err) {
+        console.error(err);
+        toast.error('Failed to load ledger statement');
+      } finally {
+        setStatementLoading(false);
+      }
+    },
+    [companyId, fromDate, toDate]
+  );
 
   useEffect(() => {
     if (activeFY) {
@@ -165,19 +204,36 @@ const ProfitAndLoss = () => {
   }, [salesTotalNum, cogsNetNum, openingStockNum, closingStockNum, grossProfitNum, indirectIncNum, indirectExpNum, netProfitNum, trading, pl, fromDate, toDate]);
 
   useEffect(() => {
+    const selectedEl = document.querySelector('.tectum-row-selected');
+    if (selectedEl) {
+      selectedEl.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+    }
+  }, [selectedSectionKey]);
+
+  useEffect(() => {
     const onKeyDown = (e) => {
+      if (statementLedger) return;
       if (document.querySelector('[data-tectum-open-overlay="true"]')) return;
       const activeEl = document.activeElement;
       const inInput = activeEl && ['INPUT', 'SELECT', 'TEXTAREA'].includes(activeEl.tagName);
 
-      if (e.key === 'ArrowDown' && !inInput) {
+      if (e.key === 'ArrowDown' && !e.shiftKey && !inInput) {
         e.preventDefault();
         const idx = selectableKeys.indexOf(selectedSectionKey);
         setSelectedSectionKey(selectableKeys[(idx + 1) % selectableKeys.length]);
-      } else if (e.key === 'ArrowUp' && !inInput) {
+      } else if (e.key === 'ArrowUp' && !e.shiftKey && !inInput) {
         e.preventDefault();
         const idx = selectableKeys.indexOf(selectedSectionKey);
         setSelectedSectionKey(selectableKeys[(idx - 1 + selectableKeys.length) % selectableKeys.length]);
+      } else if (e.key === 'Enter' && !inInput && selectedSectionKey) {
+        e.preventDefault();
+        toggleSectionExpand(selectedSectionKey);
+      } else if (e.key === 'ArrowRight' && !inInput && selectedSectionKey) {
+        e.preventDefault();
+        setExpandedSections((prev) => ({ ...prev, [selectedSectionKey]: true }));
+      } else if ((e.key === 'ArrowLeft' || (e.key === 'Backspace' && expandedSections[selectedSectionKey])) && !inInput && selectedSectionKey) {
+        e.preventDefault();
+        setExpandedSections((prev) => ({ ...prev, [selectedSectionKey]: false }));
       } else if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toUpperCase() === 'E' && !inInput) {
         e.preventDefault();
         handleExport();
@@ -186,9 +242,9 @@ const ProfitAndLoss = () => {
         fromDateRef.current?.focus();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectableKeys, selectedSectionKey, handleExport]);
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [selectableKeys, selectedSectionKey, expandedSections, toggleSectionExpand, statementLedger, handleExport]);
 
   return (
     <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 space-y-4">
@@ -295,29 +351,84 @@ const ProfitAndLoss = () => {
                   <>
                     {/* Sales Revenue */}
                     <tr
-                      onClick={() => setSelectedSectionKey('sales')}
+                      onClick={() => {
+                        setSelectedSectionKey('sales');
+                        toggleSectionExpand('sales');
+                      }}
                       className={`cursor-pointer transition ${
                         selectedSectionKey === 'sales' ? 'tectum-row-selected font-semibold' : 'hover:bg-[#f6faff]'
                       }`}
                     >
-                      <td className="py-2.5 px-4 text-[#0f2544]">Sales revenue</td>
+                      <td className="py-2.5 px-4 text-[#0f2544]">
+                        <span className="inline-flex items-center gap-1.5">
+                          {expandedSections.sales ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-[#0b5ed7] shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          )}
+                          <span>Sales revenue</span>
+                        </span>
+                      </td>
                       <td className="py-2.5 px-4 text-right tabular-nums text-[#0f2544]">
                         {formatAmount(salesTotalNum)}
                       </td>
                     </tr>
+                    {expandedSections.sales &&
+                      sectionDetailsMap.sales.items.map((l) => (
+                        <tr
+                          key={`sal-${l.ledger_id || l.ledger_name}`}
+                          onClick={() => openLedgerStatement(l)}
+                          className="cursor-pointer bg-[#f8fbff] hover:bg-[#eef6ff] text-[#334e6f]"
+                        >
+                          <td className="py-2 pl-9 pr-4 text-[13px]">{l.ledger_name}</td>
+                          <td className="py-2 px-4 text-right tabular-nums text-[13px]">
+                            {formatAmount(l.amount)}
+                          </td>
+                        </tr>
+                      ))}
 
                     {/* Cost of Goods Sold / Direct Costs */}
                     <tr
-                      onClick={() => setSelectedSectionKey('direct_costs')}
+                      onClick={() => {
+                        setSelectedSectionKey('direct_costs');
+                        toggleSectionExpand('direct_costs');
+                      }}
                       className={`cursor-pointer transition ${
                         selectedSectionKey === 'direct_costs' ? 'tectum-row-selected font-semibold' : 'hover:bg-[#f6faff]'
                       }`}
                     >
-                      <td className="py-2.5 px-4 text-[#0f2544]">Cost of goods sold</td>
+                      <td className="py-2.5 px-4 text-[#0f2544]">
+                        <span className="inline-flex items-center gap-1.5">
+                          {expandedSections.direct_costs ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-[#0b5ed7] shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          )}
+                          <span>Cost of goods sold</span>
+                        </span>
+                      </td>
                       <td className="py-2.5 px-4 text-right tabular-nums text-[#0f2544]">
                         {formatAmount(cogsNetNum)}
                       </td>
                     </tr>
+                    {expandedSections.direct_costs &&
+                      sectionDetailsMap.direct_costs.items.map((l) => {
+                        const isRealLedger = !['op-stock', 'cl-stock'].includes(String(l.ledger_id));
+                        return (
+                          <tr
+                            key={`dc-${l.ledger_id || l.ledger_name}`}
+                            onClick={() => isRealLedger && openLedgerStatement(l)}
+                            className={`bg-[#f8fbff] text-[#334e6f] ${
+                              isRealLedger ? 'cursor-pointer hover:bg-[#eef6ff]' : ''
+                            }`}
+                          >
+                            <td className="py-2 pl-9 pr-4 text-[13px]">{l.ledger_name}</td>
+                            <td className="py-2 px-4 text-right tabular-nums text-[13px]">
+                              {formatAmount(l.amount)}
+                            </td>
+                          </tr>
+                        );
+                      })}
 
                     {/* Gross Profit / Gross Loss Subtotal */}
                     <tr
@@ -339,68 +450,94 @@ const ProfitAndLoss = () => {
                     {(indirectIncNum !== 0 || (pl?.credit?.indirect_incomes?.ledgers?.length || 0) > 0) && (
                       <>
                         <tr
-                          onClick={() => setSelectedSectionKey('indirect_incomes')}
+                          onClick={() => {
+                            setSelectedSectionKey('indirect_incomes');
+                            toggleSectionExpand('indirect_incomes');
+                          }}
                           className={`cursor-pointer transition font-semibold ${
                             selectedSectionKey === 'indirect_incomes'
                               ? 'tectum-row-selected'
                               : 'hover:bg-[#f6faff]'
                           }`}
                         >
-                          <td className="py-2.5 px-4 text-[#0f2544]">Indirect incomes</td>
+                          <td className="py-2.5 px-4 text-[#0f2544]">
+                            <span className="inline-flex items-center gap-1.5">
+                              {expandedSections.indirect_incomes ? (
+                                <ChevronDown className="w-3.5 h-3.5 text-[#0b5ed7] shrink-0" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                              )}
+                              <span>Indirect incomes</span>
+                            </span>
+                          </td>
                           <td className="py-2.5 px-4 text-right tabular-nums text-[#0f2544]">
                             {formatAmount(indirectIncNum)}
                           </td>
                         </tr>
-                        {(pl?.credit?.indirect_incomes?.ledgers || []).map((l) => (
-                          <tr
-                            key={`ii-${l.ledger_id}`}
-                            onClick={() => setSelectedSectionKey('indirect_incomes')}
-                            className="cursor-pointer hover:bg-[#f8fbff] text-[#334e6f]"
-                          >
-                            <td className="py-2 pl-9 pr-4 text-[13px]">{l.ledger_name}</td>
-                            <td className="py-2 px-4 text-right tabular-nums text-[13px]">
-                              {formatAmount(l.amount)}
-                            </td>
-                          </tr>
-                        ))}
+                        {expandedSections.indirect_incomes &&
+                          (pl?.credit?.indirect_incomes?.ledgers || []).map((l) => (
+                            <tr
+                              key={`ii-${l.ledger_id}`}
+                              onClick={() => openLedgerStatement(l)}
+                              className="cursor-pointer bg-[#f8fbff] hover:bg-[#eef6ff] text-[#334e6f]"
+                            >
+                              <td className="py-2 pl-9 pr-4 text-[13px]">{l.ledger_name}</td>
+                              <td className="py-2 px-4 text-right tabular-nums text-[13px]">
+                                {formatAmount(l.amount)}
+                              </td>
+                            </tr>
+                          ))}
                       </>
                     )}
 
                     {/* Operating Expenses (Indirect Expenses) */}
                     <tr
-                      onClick={() => setSelectedSectionKey('indirect_expenses')}
+                      onClick={() => {
+                        setSelectedSectionKey('indirect_expenses');
+                        toggleSectionExpand('indirect_expenses');
+                      }}
                       className={`cursor-pointer transition font-semibold ${
                         selectedSectionKey === 'indirect_expenses'
                           ? 'tectum-row-selected'
                           : 'hover:bg-[#f6faff]'
                       }`}
                     >
-                      <td className="py-2.5 px-4 text-[#0f2544]">Operating expenses</td>
+                      <td className="py-2.5 px-4 text-[#0f2544]">
+                        <span className="inline-flex items-center gap-1.5">
+                          {expandedSections.indirect_expenses ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-[#0b5ed7] shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          )}
+                          <span>Operating expenses</span>
+                        </span>
+                      </td>
                       <td className="py-2.5 px-4 text-right tabular-nums text-[#0f2544]">
                         {formatAmount(indirectExpNum)}
                       </td>
                     </tr>
 
-                    {(pl?.debit?.indirect_expenses?.ledgers || []).length === 0 ? (
-                      <tr>
-                        <td colSpan={2} className="py-2.5 pl-9 pr-4 text-xs text-slate-400 italic">
-                          No operating / indirect expenses recorded in this period.
-                        </td>
-                      </tr>
-                    ) : (
-                      (pl?.debit?.indirect_expenses?.ledgers || []).map((l) => (
-                        <tr
-                          key={`ie-${l.ledger_id}`}
-                          onClick={() => setSelectedSectionKey('indirect_expenses')}
-                          className="cursor-pointer hover:bg-[#f8fbff] text-[#334e6f]"
-                        >
-                          <td className="py-2 pl-9 pr-4 text-[13px]">{l.ledger_name}</td>
-                          <td className="py-2 px-4 text-right tabular-nums text-[13px]">
-                            {formatAmount(l.amount)}
+                    {expandedSections.indirect_expenses &&
+                      ((pl?.debit?.indirect_expenses?.ledgers || []).length === 0 ? (
+                        <tr>
+                          <td colSpan={2} className="py-2.5 pl-9 pr-4 text-xs text-slate-400 italic">
+                            No operating / indirect expenses recorded in this period.
                           </td>
                         </tr>
-                      ))
-                    )}
+                      ) : (
+                        (pl?.debit?.indirect_expenses?.ledgers || []).map((l) => (
+                          <tr
+                            key={`ie-${l.ledger_id}`}
+                            onClick={() => openLedgerStatement(l)}
+                            className="cursor-pointer bg-[#f8fbff] hover:bg-[#eef6ff] text-[#334e6f]"
+                          >
+                            <td className="py-2 pl-9 pr-4 text-[13px]">{l.ledger_name}</td>
+                            <td className="py-2 px-4 text-right tabular-nums text-[13px]">
+                              {formatAmount(l.amount)}
+                            </td>
+                          </tr>
+                        ))
+                      ))}
 
                     {/* Net Profit / Net Loss */}
                     <tr
@@ -442,8 +579,17 @@ const ProfitAndLoss = () => {
               {activeBreakdown.items.map((item, idx) => {
                 const color = BAR_COLORS[idx % BAR_COLORS.length];
                 const barWidth = Math.max(6, (Math.abs(item.amount || 0) / maxItemAbs) * 100);
+                const isRealLedger = !['op-stock', 'cl-stock'].includes(String(item.ledger_id));
                 return (
-                  <div key={item.ledger_id || item.ledger_name} className="py-3 space-y-2">
+                  <button
+                    key={item.ledger_id || item.ledger_name}
+                    type="button"
+                    disabled={!isRealLedger}
+                    onClick={() => isRealLedger && openLedgerStatement(item)}
+                    className={`w-full text-left py-3 space-y-2 transition ${
+                      isRealLedger ? 'cursor-pointer hover:bg-[#f8fbff] rounded-lg px-1 -mx-1' : ''
+                    }`}
+                  >
                     <div className="flex items-center justify-between gap-2 text-[13.5px]">
                       <span className="flex items-center gap-2 min-w-0">
                         <span
@@ -462,7 +608,7 @@ const ProfitAndLoss = () => {
                         style={{ width: `${barWidth}%`, backgroundColor: color }}
                       />
                     </div>
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -482,6 +628,8 @@ const ProfitAndLoss = () => {
       <TectumFooter
         hints={[
           { keys: ['↑', '↓'], label: 'Select row' },
+          { keys: ['Enter', '→'], label: 'Expand / Collapse' },
+          { keys: ['PgUp/PgDn'], label: 'Scroll page' },
           { keys: ['Shift+E'], label: 'Export' },
           { keys: ['Shift+D'], label: 'Change date range' },
           { keys: ['Esc'], label: 'Back to Reports' }
@@ -495,6 +643,20 @@ const ProfitAndLoss = () => {
             Gateway
           </button>
         }
+      />
+
+      <LedgerStatementModal
+        ledger={statementLedger}
+        statementData={statementData}
+        loading={statementLoading}
+        onClose={() => setStatementLedger(null)}
+        onOpenDayBookVoucher={(ent) => {
+          setStatementLedger(null);
+          const dateOnly = String(ent.voucher_date).split('T')[0];
+          navigate(
+            `${isBranchAdmin ? '/branch' : ''}/day-book?mode=register&date=${dateOnly}&voucher=${ent.voucher_id || ''}`
+          );
+        }}
       />
     </div>
   );

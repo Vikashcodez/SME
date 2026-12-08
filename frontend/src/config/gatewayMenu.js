@@ -78,13 +78,13 @@ export const getAuthorizedCommands = (roleKey) => {
     {
       id: 'financial-year',
       key: 'Y',
-      label: 'Financial Year',
+      label: 'Financial Year Configuration',
       path: `${prefix}/financial-year`,
       group: 'Masters',
       gatewayGroup: 'Masters',
       primary: false,
       icon: 'CalendarRange',
-      keywords: 'fy period lock F2'
+      keywords: 'fy period lock config settings F2 financial year'
     },
     {
       id: 'tax-master',
@@ -768,7 +768,8 @@ export const getQuickAccessItems = (commands = []) => {
     { id: 'day-book', label: 'Day Book' },
     { id: 'ledger-management', label: 'Ledger' },
     { id: 'product-master', label: 'Item Master' },
-    { id: 'compliance', label: 'Payroll & Statutory' }
+    { id: 'compliance', label: 'Payroll & Statutory' },
+    { id: 'financial-year', label: 'Financial Year Config (F2)' }
   ];
 
   return quickSpecs

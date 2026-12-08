@@ -29,7 +29,7 @@ const getActiveContainer = (el) => {
 const getFocusableInScope = (scope) => {
   if (!scope) return [];
   const raw = scope.querySelectorAll(
-    'input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]):not([tabindex="-1"])'
+    'input:not([type="hidden"]):not([disabled]):not([readonly]), select:not([disabled]), textarea:not([disabled]):not([readonly]), button[type="submit"]:not([disabled]), [data-tally-focusable="true"]:not([disabled])'
   );
   return Array.from(raw).filter(isVisible);
 };
@@ -41,10 +41,14 @@ const focusRelative = (currentEl, delta) => {
   const idx = list.indexOf(currentEl);
   const nextIdx = idx === -1 ? 0 : idx + delta;
   if (nextIdx >= 0 && nextIdx < list.length) {
-    list[nextIdx].focus();
-    if (typeof list[nextIdx].select === 'function' && list[nextIdx].tagName === 'INPUT') {
+    const nextEl = list[nextIdx];
+    if (nextEl.tagName === 'SELECT') {
+      nextEl.dataset.tallyNavFocus = 'true';
+    }
+    nextEl.focus();
+    if (typeof nextEl.select === 'function' && nextEl.tagName === 'INPUT') {
       try {
-        list[nextIdx].select();
+        nextEl.select();
       } catch {
         // date/number inputs may not support select()
       }
@@ -75,6 +79,46 @@ const isTextEntryElement = (el) => {
     return !['button', 'submit', 'reset', 'checkbox', 'radio', 'file'].includes(t);
   }
   return false;
+};
+
+const findScrollableTarget = (startEl) => {
+  // Prefer open modal/drawer scroll container if present
+  const modalRoot = document.querySelector(
+    '[data-tectum-open-overlay="true"], [data-tally-page-modal="true"], .crm-modal-dialog'
+  );
+  if (modalRoot) {
+    const innerScroll =
+      modalRoot.querySelector('.overflow-y-auto') ||
+      (modalRoot.scrollHeight > modalRoot.clientHeight + 2 ? modalRoot : null);
+    if (innerScroll) return innerScroll;
+  }
+
+  let el = startEl instanceof Element ? startEl : null;
+  while (el && el !== document.body && el !== document.documentElement) {
+    const style = window.getComputedStyle(el);
+    const canScrollY = style.overflowY === 'auto' || style.overflowY === 'scroll';
+    if (canScrollY && el.scrollHeight > el.clientHeight + 2) {
+      return el;
+    }
+    el = el.parentElement;
+  }
+
+  return document.scrollingElement || document.documentElement || document.body;
+};
+
+const scrollContainerBy = (container, deltaY) => {
+  if (!container) return;
+  if (
+    container === document.documentElement ||
+    container === document.body ||
+    container === document.scrollingElement
+  ) {
+    window.scrollBy({ top: deltaY, behavior: 'auto' });
+  } else if (typeof container.scrollBy === 'function') {
+    container.scrollBy({ top: deltaY, behavior: 'auto' });
+  } else {
+    container.scrollTop += deltaY;
+  }
 };
 
 export const TallyKeyboardProvider = ({ children }) => {
@@ -241,8 +285,12 @@ export const TallyKeyboardProvider = ({ children }) => {
         }
         return;
       }
-      // Open cleanly when navigated via keyboard or click shortly before focus
-      if (Date.now() - lastUserActionRef.current < 400) {
+      const viaNavFocus = target.dataset.tallyNavFocus === 'true';
+      if (viaNavFocus) {
+        delete target.dataset.tallyNavFocus;
+      }
+      // Open cleanly when navigated via keyboard (Enter/Backspace/Tab) or click shortly before focus
+      if (viaNavFocus || Date.now() - lastUserActionRef.current < 400) {
         openSelectOverlay(target);
       }
     };
@@ -418,7 +466,7 @@ export const TallyKeyboardProvider = ({ children }) => {
         }
       }
 
-      // 5. Escape -> Close Modal Page / Blur Search / Step Back
+      // 5. Escape -> Close Modal Page / Blur Search / Step Back to previous stage or Gateway
       if (e.key === 'Escape') {
         if (tryCloseTopModal()) {
           e.preventDefault();
@@ -428,9 +476,19 @@ export const TallyKeyboardProvider = ({ children }) => {
           activeEl.blur();
           return;
         }
-        if (location.pathname !== routes[0]?.path) {
+        const gatewayHome = routes[0]?.path || '/';
+        if (location.search.includes('view=overview')) {
           e.preventDefault();
-          navigate(-1);
+          navigate(gatewayHome);
+          return;
+        }
+        if (location.pathname !== gatewayHome) {
+          e.preventDefault();
+          if (window.history.length > 1) {
+            navigate(-1);
+          } else {
+            navigate(gatewayHome);
+          }
         }
         return;
       }
@@ -450,6 +508,14 @@ export const TallyKeyboardProvider = ({ children }) => {
           e.preventDefault();
           focusRelative(activeEl, +1);
           return;
+        }
+        if (tag === 'TEXTAREA') {
+          const scope = getActiveContainer(activeEl);
+          if (scope) {
+            e.preventDefault();
+            focusRelative(activeEl, +1);
+            return;
+          }
         }
         if (tag === 'INPUT') {
           const inputType = (activeEl.type || 'text').toLowerCase();
@@ -478,11 +544,12 @@ export const TallyKeyboardProvider = ({ children }) => {
       ) {
         if (isTextEntryElement(activeEl)) {
           const t = (activeEl.type || 'text').toLowerCase();
-          if (activeEl.tagName === 'INPUT' && (activeEl.value === '' || ['checkbox', 'radio', 'date'].includes(t))) {
-            if (activeEl.value === '') {
-              e.preventDefault();
-              focusRelative(activeEl, -1);
-            }
+          if (
+            (activeEl.tagName === 'INPUT' && (activeEl.value === '' || ['checkbox', 'radio', 'date'].includes(t))) ||
+            (activeEl.tagName === 'TEXTAREA' && activeEl.value === '')
+          ) {
+            e.preventDefault();
+            focusRelative(activeEl, -1);
           }
           return;
         }
@@ -496,7 +563,7 @@ export const TallyKeyboardProvider = ({ children }) => {
           }
         }
 
-        // Outside editable inputs/forms: step back like Tally Esc/Backspace
+        // Outside editable inputs/forms: close modal immediately if one is open; otherwise bubble handles route back
         if (!activeEl?.closest?.('nav')) {
           if (tryCloseTopModal()) {
             e.preventDefault();
@@ -548,6 +615,7 @@ export const TallyKeyboardProvider = ({ children }) => {
   }, [
     isAuthenticated,
     location.pathname,
+    location.search,
     routes,
     goToOpen,
     selectOverlay,
@@ -557,6 +625,99 @@ export const TallyKeyboardProvider = ({ children }) => {
     tryCloseTopModal,
     navigate
   ]);
+
+  // Universal Zero-Mouse Keyboard Scrolling + Bubble-Phase Tally Backspace Route Back
+  useEffect(() => {
+    if (!isAuthenticated || location.pathname === '/login') return;
+
+    const onScrollOrBackKeyDown = (e) => {
+      if (e.defaultPrevented) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (goToOpen || selectOverlay?.el) return;
+
+      const activeEl = document.activeElement;
+      if (isTextEntryElement(activeEl) || activeEl?.tagName === 'SELECT') return;
+
+      const key = e.key;
+
+      // Tally Backspace outside inputs/forms -> step back one stage/page if page handler did not handle it
+      if (
+        key === 'Backspace' &&
+        !e.shiftKey &&
+        !activeEl?.closest?.('.crm-modal-dialog, .fixed.inset-0:not([data-keep-popup="true"]) form, form, nav') &&
+        !document.querySelector('[data-tectum-open-overlay="true"]')
+      ) {
+        const gatewayHome = routes[0]?.path || '/';
+        if (location.search.includes('view=overview')) {
+          e.preventDefault();
+          navigate(gatewayHome);
+          return;
+        }
+        if (location.pathname !== gatewayHome) {
+          e.preventDefault();
+          if (window.history.length > 1) {
+            navigate(-1);
+          } else {
+            navigate(gatewayHome);
+          }
+          return;
+        }
+      }
+
+      const isShiftScrollArrow = e.shiftKey && (key === 'ArrowDown' || key === 'ArrowUp');
+      const isPlainArrow = !e.shiftKey && (key === 'ArrowDown' || key === 'ArrowUp');
+      const isPageKey = !e.shiftKey && (key === 'PageDown' || key === 'PageUp' || key === 'Home' || key === 'End');
+      const isSpaceScroll =
+        key === ' ' &&
+        !activeEl?.closest?.('button, a, summary, [role="button"], [role="link"], input, select, textarea');
+
+      if (!isShiftScrollArrow && !isPlainArrow && !isPageKey && !isSpaceScroll) return;
+
+      const scrollTarget = findScrollableTarget(activeEl);
+      const viewportH =
+        scrollTarget === document.documentElement ||
+        scrollTarget === document.body ||
+        scrollTarget === document.scrollingElement
+          ? window.innerHeight
+          : scrollTarget?.clientHeight || window.innerHeight;
+      const pageStep = Math.max(260, Math.round(viewportH * 0.8));
+
+      e.preventDefault();
+      if (key === 'PageDown' || (isSpaceScroll && !e.shiftKey)) {
+        scrollContainerBy(scrollTarget, pageStep);
+      } else if (key === 'PageUp' || (isSpaceScroll && e.shiftKey)) {
+        scrollContainerBy(scrollTarget, -pageStep);
+      } else if (key === 'ArrowDown') {
+        scrollContainerBy(scrollTarget, isShiftScrollArrow ? 180 : 120);
+      } else if (key === 'ArrowUp') {
+        scrollContainerBy(scrollTarget, isShiftScrollArrow ? -180 : -120);
+      } else if (key === 'Home') {
+        if (
+          scrollTarget === document.documentElement ||
+          scrollTarget === document.body ||
+          scrollTarget === document.scrollingElement
+        ) {
+          window.scrollTo({ top: 0, behavior: 'auto' });
+        } else if (scrollTarget?.scrollTo) {
+          scrollTarget.scrollTo({ top: 0, behavior: 'auto' });
+        }
+      } else if (key === 'End') {
+        const maxTop = scrollTarget?.scrollHeight || document.documentElement.scrollHeight;
+        if (
+          scrollTarget === document.documentElement ||
+          scrollTarget === document.body ||
+          scrollTarget === document.scrollingElement
+        ) {
+          window.scrollTo({ top: maxTop, behavior: 'auto' });
+        } else if (scrollTarget?.scrollTo) {
+          scrollTarget.scrollTo({ top: maxTop, behavior: 'auto' });
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onScrollOrBackKeyDown, false);
+    return () => window.removeEventListener('keydown', onScrollOrBackKeyDown, false);
+  }, [isAuthenticated, location.pathname, location.search, routes, navigate, goToOpen, selectOverlay?.el]);
 
   // Helper to return Tally hotkey string for a route path
   const getHotkeyForPath = useCallback(
