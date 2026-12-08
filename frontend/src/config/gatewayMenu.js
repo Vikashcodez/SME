@@ -1,0 +1,529 @@
+/**
+ * Unified authorized navigation commands, Gateway menu groups, and keyboard bindings.
+ * Shared across Gateway landing page, Header Gateway dropdown, and TallyKeyboardContext.
+ */
+
+export const GATEWAY_GROUPS = ['Masters', 'Transactions', 'Reports'];
+
+export const getAuthorizedCommands = (roleKey) => {
+  if (roleKey === 'super_admin') {
+    return [
+      { id: 'sa-dash', key: 'H', label: 'Platform Overview', path: '/dashboard', group: 'Platform', gatewayGroup: 'Reports', primary: true, icon: 'LayoutDashboard' },
+      { id: 'sa-comp', key: 'C', label: 'Companies Directory', path: '/companies', group: 'Platform', gatewayGroup: 'Masters', primary: true, icon: 'Building2' },
+      { id: 'sa-imp', key: 'I', label: 'Data Import / Export', path: '/super-admin/data-import-export', group: 'Data', gatewayGroup: 'Reports', primary: true, icon: 'FileSpreadsheet' }
+    ];
+  }
+
+  if (roleKey === 'employee') {
+    return [
+      { id: 'emp-dash', key: 'H', label: 'My Workspace', path: '/employee-dashboard', group: 'Desk', gatewayGroup: 'Reports', primary: true, icon: 'LayoutDashboard' },
+      { id: 'emp-comp', key: 'P', label: 'Payroll & Form-16', path: '/employee/compliance', group: 'Statutory', gatewayGroup: 'Reports', primary: true, icon: 'ShieldCheck' }
+    ];
+  }
+
+  const isBranch = roleKey === 'branch_admin';
+  const prefix = isBranch ? '/branch' : '';
+  const gatewayHomePath = isBranch ? '/branch-dashboard' : '/company-dashboard';
+
+  const items = [
+    // Gateway & Overview
+    {
+      id: 'gateway-home',
+      key: 'H',
+      label: 'Gateway Workspace',
+      path: gatewayHomePath,
+      group: 'Gateway',
+      gatewayGroup: null,
+      primary: false,
+      icon: 'LayoutDashboard',
+      keywords: 'home workspace gateway'
+    },
+
+    // MASTERS
+    {
+      id: 'chart-of-accounts',
+      key: 'C',
+      label: 'Chart of Accounts',
+      path: `${prefix}/chart-of-accounts`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: true,
+      icon: 'Network',
+      keywords: 'create alter account groups ledgers coa'
+    },
+    {
+      id: 'ledger-management',
+      key: 'L',
+      label: 'Ledgers & Banking',
+      path: `${prefix}/ledger-management`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: true,
+      icon: 'Wallet',
+      keywords: 'alter create ledger bank cash opening balance'
+    },
+    {
+      id: 'party-master',
+      key: 'M',
+      label: 'Party Master',
+      path: `${prefix}/party-master`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: true,
+      icon: 'Users',
+      keywords: 'customer vendor supplier party'
+    },
+    {
+      id: 'financial-year',
+      key: 'Y',
+      label: 'Financial Year',
+      path: `${prefix}/financial-year`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: false,
+      icon: 'CalendarRange',
+      keywords: 'fy period lock F2'
+    },
+    {
+      id: 'tax-master',
+      key: '',
+      label: 'GST & Tax Master',
+      path: `${prefix}/tax-master`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: false,
+      icon: 'FileText',
+      keywords: 'gst cgst sgst igst tax'
+    },
+    {
+      id: 'product-master',
+      key: 'O',
+      label: 'Product Master',
+      path: `${prefix}/products`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: false,
+      icon: 'Boxes',
+      keywords: 'items products finished goods sku'
+    },
+    {
+      id: 'raw-material-master',
+      key: 'K',
+      label: 'Raw Material Master',
+      path: `${prefix}/raw-materials`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: false,
+      icon: 'Package',
+      keywords: 'raw materials items inventory'
+    },
+    {
+      id: 'service-master',
+      key: '',
+      label: 'Service Master',
+      path: `${prefix}/services`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: false,
+      icon: 'Briefcase',
+      keywords: 'services sac'
+    },
+    {
+      id: 'production-masters',
+      key: '',
+      label: 'BOM & Production Masters',
+      path: `${prefix}/production-masters`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: false,
+      icon: 'Factory',
+      keywords: 'bom bill of materials routing'
+    },
+    {
+      id: 'employees',
+      key: 'E',
+      label: 'Staff / Employees',
+      path: `${prefix}/employees`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: false,
+      icon: 'UserCheck',
+      keywords: 'hr staff directory'
+    },
+    {
+      id: 'departments',
+      key: '',
+      label: 'Departments',
+      path: `${prefix}/departments`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: false,
+      icon: 'Network',
+      keywords: 'org departments'
+    },
+    {
+      id: 'roles',
+      key: '',
+      label: 'Roles Master',
+      path: `${prefix}/roles`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: false,
+      icon: 'ShieldCheck',
+      keywords: 'permissions roles'
+    },
+
+    // TRANSACTIONS
+    {
+      id: 'sales-voucher',
+      key: 'F8',
+      label: 'Sales voucher',
+      path: `${prefix}/voucher-entry?mode=SALES_OUTWARD`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: true,
+      voucherMode: 'SALES_OUTWARD',
+      icon: 'FileText',
+      keywords: 'sales outward invoice billing'
+    },
+    {
+      id: 'purchase-voucher',
+      key: 'F9',
+      label: 'Purchase voucher',
+      path: `${prefix}/voucher-entry?mode=PURCHASE_INWARD`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: true,
+      voucherMode: 'PURCHASE_INWARD',
+      icon: 'ShoppingCart',
+      keywords: 'purchase grn inward supplier bill'
+    },
+    {
+      id: 'receipt-voucher',
+      key: 'F6',
+      label: 'Receipt',
+      path: `${prefix}/voucher-entry?mode=RECEIPT`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: true,
+      voucherMode: 'RECEIPT',
+      icon: 'Receipt',
+      keywords: 'receipt collection customer payment'
+    },
+    {
+      id: 'payment-voucher',
+      key: 'F5',
+      label: 'Payment',
+      path: `${prefix}/voucher-entry?mode=PAYMENT`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: true,
+      voucherMode: 'PAYMENT',
+      icon: 'CreditCard',
+      keywords: 'payment vendor supplier bank cash'
+    },
+    {
+      id: 'journal-voucher',
+      key: 'F7',
+      label: 'Journal voucher',
+      path: `${prefix}/voucher-entry?mode=ACCOUNTING_VOUCHER&acct=JOURNAL`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: false,
+      voucherMode: 'ACCOUNTING_VOUCHER',
+      acct: 'JOURNAL',
+      icon: 'ArrowRightLeft',
+      keywords: 'journal double entry adjustment'
+    },
+    {
+      id: 'contra-voucher',
+      key: 'F4',
+      label: 'Contra voucher',
+      path: `${prefix}/voucher-entry?mode=ACCOUNTING_VOUCHER&acct=CONTRA`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: false,
+      voucherMode: 'ACCOUNTING_VOUCHER',
+      acct: 'CONTRA',
+      icon: 'ArrowRightLeft',
+      keywords: 'contra cash bank transfer'
+    },
+    {
+      id: 'stock-movement-voucher',
+      key: 'Alt+F7',
+      label: 'Stock In / Out & Mfg Journal',
+      path: `${prefix}/voucher-entry?mode=STOCK_MOVEMENT`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: false,
+      voucherMode: 'STOCK_MOVEMENT',
+      icon: 'Boxes',
+      keywords: 'stock inward outward manufacturing conversion'
+    },
+    {
+      id: 'all-voucher-entry',
+      key: 'V',
+      label: 'All Vouchers Entry',
+      path: `${prefix}/voucher-entry`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: false,
+      icon: 'BookOpen',
+      keywords: 'tally voucher entry'
+    },
+    {
+      id: 'sales-invoices',
+      key: 'S',
+      label: 'Sales Invoices',
+      path: `${prefix}/sales-invoices`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: false,
+      icon: 'Receipt',
+      keywords: 'invoices register billing'
+    },
+    {
+      id: 'quotations-orders',
+      key: 'Q',
+      label: 'Quotations & Orders',
+      path: `${prefix}/quotations-orders`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: false,
+      icon: 'FileText',
+      keywords: 'sales orders quotations'
+    },
+    {
+      id: 'purchase-invoices',
+      key: 'U',
+      label: 'Purchase Bills',
+      path: `${prefix}/purchase-invoices`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: false,
+      icon: 'FileText',
+      keywords: 'purchase bills payable'
+    },
+    {
+      id: 'receipts-settlement',
+      key: 'R',
+      label: 'Receipts & Settlements',
+      path: `${prefix}/receipts-settlement`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: false,
+      icon: 'Landmark',
+      keywords: 'settlement receipts collection'
+    },
+    {
+      id: 'grn',
+      key: 'N',
+      label: 'Goods Receipt (GRN)',
+      path: `${prefix}/grn`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: false,
+      icon: 'Truck',
+      keywords: 'grn warehouse receipt'
+    },
+    {
+      id: 'manufacturing-journal',
+      key: 'J',
+      label: 'Stock & Mfg Journal',
+      path: `${prefix}/manufacturing-journal`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: false,
+      icon: 'Factory',
+      keywords: 'manufacturing production journal'
+    },
+    {
+      id: 'production-orders',
+      key: '',
+      label: 'Production Orders',
+      path: `${prefix}/production-orders`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: false,
+      icon: 'Factory',
+      keywords: 'work orders production'
+    },
+    ...(isBranch
+      ? [
+          {
+            id: 'production-runs',
+            key: '',
+            label: 'Production Runs',
+            path: '/branch/production',
+            group: 'Transactions',
+            gatewayGroup: 'Transactions',
+            primary: false,
+            icon: 'Factory',
+            keywords: 'production inventory runs'
+          }
+        ]
+      : [
+          {
+            id: 'production-inventory',
+            key: '',
+            label: 'Production Inventory',
+            path: '/production',
+            group: 'Transactions',
+            gatewayGroup: 'Transactions',
+            primary: false,
+            icon: 'Factory',
+            keywords: 'production inventory'
+          }
+        ]),
+    {
+      id: 'quality-checks',
+      key: '',
+      label: 'Quality Check (QC)',
+      path: `${prefix}/quality-checks`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: false,
+      icon: 'ShieldCheck',
+      keywords: 'qc inspection'
+    },
+    {
+      id: 'rework-management',
+      key: '',
+      label: 'Rework & Scrap',
+      path: `${prefix}/rework-management`,
+      group: 'Transactions',
+      gatewayGroup: 'Transactions',
+      primary: false,
+      icon: 'RefreshCw',
+      keywords: 'rework scrap'
+    },
+
+    // REPORTS
+    {
+      id: 'trial-balance',
+      key: 'T',
+      label: 'Trial balance',
+      path: `${prefix}/trial-balance`,
+      group: 'Reports',
+      gatewayGroup: 'Reports',
+      primary: true,
+      icon: 'BarChart3',
+      keywords: 'trial balance groups audit'
+    },
+    {
+      id: 'profit-and-loss',
+      key: 'P',
+      label: 'Profit & Loss Account',
+      path: `${prefix}/profit-and-loss`,
+      group: 'Reports',
+      gatewayGroup: 'Reports',
+      primary: true,
+      icon: 'TrendingUp',
+      keywords: 'p&l income expense trading net profit'
+    },
+    {
+      id: 'balance-sheet',
+      key: 'B',
+      label: 'Balance Sheet',
+      path: `${prefix}/balance-sheet`,
+      group: 'Reports',
+      gatewayGroup: 'Reports',
+      primary: true,
+      icon: 'Scale',
+      keywords: 'assets liabilities equity capital'
+    },
+    {
+      id: 'day-book',
+      key: 'D',
+      label: 'Day Book',
+      path: `${prefix}/day-book`,
+      group: 'Reports',
+      gatewayGroup: 'Reports',
+      primary: true,
+      icon: 'BookOpen',
+      keywords: 'day book daily vouchers register monthly summary'
+    },
+    {
+      id: 'finance-overview',
+      key: '',
+      label: 'Finance Overview Dashboard',
+      path: `${gatewayHomePath}?view=overview`,
+      group: 'Reports',
+      gatewayGroup: 'Reports',
+      primary: false,
+      icon: 'LayoutDashboard',
+      keywords: 'command center kpi charts dashboard'
+    },
+    {
+      id: 'raw-material-inventory',
+      key: '',
+      label: 'Raw Materials Stock',
+      path: `${prefix}/raw-material-inventory`,
+      group: 'Reports',
+      gatewayGroup: 'Reports',
+      primary: false,
+      icon: 'Layers',
+      keywords: 'stock summary raw materials inventory'
+    },
+    {
+      id: 'product-inventory',
+      key: '',
+      label: 'Finished Goods Stock',
+      path: `${prefix}/product-inventory`,
+      group: 'Reports',
+      gatewayGroup: 'Reports',
+      primary: false,
+      icon: 'Boxes',
+      keywords: 'stock summary finished goods inventory'
+    },
+    {
+      id: 'assets-inventory',
+      key: '',
+      label: 'Fixed Assets',
+      path: `${prefix}/assets-inventory`,
+      group: 'Reports',
+      gatewayGroup: 'Reports',
+      primary: false,
+      icon: 'Briefcase',
+      keywords: 'fixed assets register'
+    },
+    {
+      id: 'compliance',
+      key: '',
+      label: 'Statutory & GST/TDS',
+      path: `${prefix}/compliance`,
+      group: 'Reports',
+      gatewayGroup: 'Reports',
+      primary: false,
+      icon: 'ShieldCheck',
+      keywords: 'gst tds payroll compliance'
+    },
+    {
+      id: 'data-import-export',
+      key: 'I',
+      label: 'Excel Import / Export Hub',
+      path: `${prefix}/data-import-export`,
+      group: 'Reports',
+      gatewayGroup: 'Reports',
+      primary: false,
+      icon: 'FileSpreadsheet',
+      keywords: 'excel import export hub'
+    }
+  ];
+
+  if (!isBranch) {
+    items.push({
+      id: 'branches-master',
+      key: 'A',
+      label: 'Branches Master',
+      path: '/branch',
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: false,
+      icon: 'Building2',
+      keywords: 'branches organization'
+    });
+  }
+
+  return items;
+};

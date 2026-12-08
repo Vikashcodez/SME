@@ -1,47 +1,56 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useFinancialYear } from '../../context/FinancialYearContext';
 import { accounting as accountingApi } from '../../services/api';
+import TectumBreadcrumb from '../../components/layout/TectumBreadcrumb';
+import TectumFooter from '../../components/layout/TectumFooter';
+import { formatINR, formatAmount, formatDisplayDate, downloadCsv } from '../../utils/formatters';
 import toast from 'react-hot-toast';
 import {
-  Scale,
-  CheckCircle2,
   AlertTriangle,
   Calendar,
   CalendarRange,
-  Search,
-  Filter,
   Printer,
   Download,
-  BookOpen,
   Edit2,
+  Eye,
   X,
-  Info
+  Info,
+  RefreshCw
 } from 'lucide-react';
 
-const NATURE_COLORS = {
-  ASSET: 'text-blue-600 bg-blue-50',
-  LIABILITY: 'text-amber-600 bg-amber-50',
-  EQUITY: 'text-purple-600 bg-purple-50',
-  INCOME: 'text-emerald-600 bg-emerald-50',
-  EXPENSE: 'text-rose-600 bg-rose-50'
-};
+const SEGMENT_COLORS = ['#1d6ce0', '#5eb5f7', '#9dd3fb', '#cbe6fc', '#e2effd'];
 
 const TrialBalance = () => {
-  const { user } = useAuth();
+  const { user, isBranchAdmin } = useAuth();
   const { financialYears, activeFY, switchFinancialYear, getDefaultRangeForFY } = useFinancialYear();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const companyId = user?.company_id;
+  const homePath = isBranchAdmin ? '/branch-dashboard' : '/company-dashboard';
 
-  const [asOnDate, setAsOnDate] = useState(() => getDefaultRangeForFY().asOnDate);
+  const [asOnDate, setAsOnDate] = useState(() => searchParams.get('date') || getDefaultRangeForFY().asOnDate);
   useEffect(() => {
-    if (activeFY) {
+    if (activeFY && !searchParams.get('date')) {
       setAsOnDate(getDefaultRangeForFY(activeFY).asOnDate);
     }
   }, [activeFY?.financial_year_id]);
-  const [reportData, setReportData] = useState({ rows: [], totals: { total_debit: '0.00', total_credit: '0.00', difference: '0.00', is_balanced: true } });
+
+  const [reportData, setReportData] = useState({
+    rows: [],
+    totals: { total_debit: '0.00', total_credit: '0.00', difference: '0.00', is_balanced: true }
+  });
   const [loading, setLoading] = useState(false);
-  const [search, setSearch] = useState('');
-  const [selectedNature, setSelectedNature] = useState('ALL');
+  const [selectedGroupName, setSelectedGroupName] = useState(
+    () => searchParams.get('group') || sessionStorage.getItem('tectum_tb_group') || ''
+  );
+
+  // Drill-down Group / Ledger Detail modal state
+  const [detailModalOpen, setDetailModalOpen] = useState(false);
+  const [statementLedger, setStatementLedger] = useState(null);
+  const [statementData, setStatementData] = useState(null);
+  const [statementLoading, setStatementLoading] = useState(false);
 
   // Edit Ledger modal state
   const [editingLedger, setEditingLedger] = useState(null);
@@ -56,10 +65,12 @@ const TrialBalance = () => {
   });
   const [savingEdit, setSavingEdit] = useState(false);
 
+  const dateInputRef = useRef(null);
+
   const fetchGroups = async () => {
     if (groups.length > 0 || !companyId) return;
     try {
-      const res = await accountingApi.getAccountGroups({ company_id: companyId });
+      const res = await accountingApi.getGroups({ company_id: companyId });
       setGroups(res.data?.data || []);
     } catch (err) {
       console.error('Failed to load groups:', err);
@@ -67,6 +78,7 @@ const TrialBalance = () => {
   };
 
   const openEditModal = async (ledger) => {
+    if (!ledger || ledger.is_balancing_account) return;
     setEditingLedger(ledger);
     setEditForm({
       group_id: ledger.group_id || '',
@@ -78,6 +90,43 @@ const TrialBalance = () => {
     });
     await fetchGroups();
   };
+
+  const openLedgerStatement = async (ledger) => {
+    if (!ledger || ledger.is_balancing_account) return;
+    setStatementLedger(ledger);
+    setStatementData(null);
+    try {
+      setStatementLoading(true);
+      const res = await accountingApi.getLedgerStatement(ledger.ledger_id, { company_id: companyId });
+      setStatementData(res.data?.data || null);
+    } catch (err) {
+      console.error(err);
+      toast.error('Failed to load ledger statement');
+    } finally {
+      setStatementLoading(false);
+    }
+  };
+
+  const fetchTrialBalance = useCallback(async () => {
+    if (!companyId) return;
+    try {
+      setLoading(true);
+      const res = await accountingApi.getTrialBalance({
+        company_id: companyId,
+        as_on_date: asOnDate
+      });
+      setReportData(res.data?.data || { rows: [], totals: {} });
+    } catch (err) {
+      console.error(err);
+      toast.error('Failed to load Trial Balance');
+    } finally {
+      setLoading(false);
+    }
+  }, [companyId, asOnDate]);
+
+  useEffect(() => {
+    fetchTrialBalance();
+  }, [fetchTrialBalance]);
 
   const handleUpdateLedger = async (e) => {
     e.preventDefault();
@@ -104,398 +153,614 @@ const TrialBalance = () => {
     }
   };
 
-  const fetchTrialBalance = async () => {
-    if (!companyId) return;
-    try {
-      setLoading(true);
-      const res = await accountingApi.getTrialBalance({
-        company_id: companyId,
-        as_on_date: asOnDate
-      });
-      setReportData(res.data.data || { rows: [], totals: {} });
-    } catch (err) {
-      console.error(err);
-      toast.error('Failed to load Trial Balance');
-    } finally {
-      setLoading(false);
+  // Aggregate ledgers into Account Group rows preserving exact Debit & Credit totals
+  const groupedRows = useMemo(() => {
+    const map = new Map();
+    for (const r of reportData.rows || []) {
+      const gName = r.group_name || 'Ungrouped';
+      if (!map.has(gName)) {
+        map.set(gName, {
+          group_name: gName,
+          nature: r.nature,
+          debit: 0,
+          credit: 0,
+          ledgers: []
+        });
+      }
+      const entry = map.get(gName);
+      entry.debit += parseFloat(r.closing_debit) || 0;
+      entry.credit += parseFloat(r.closing_credit) || 0;
+      entry.ledgers.push(r);
     }
-  };
+    return Array.from(map.values()).map((g) => ({
+      ...g,
+      debit: Math.round((g.debit + Number.EPSILON) * 100) / 100,
+      credit: Math.round((g.credit + Number.EPSILON) * 100) / 100,
+      net: Math.round((Math.abs(g.debit - g.credit) + Number.EPSILON) * 100) / 100,
+      netSide: g.debit >= g.credit ? 'DR' : 'CR'
+    }));
+  }, [reportData.rows]);
 
+  const selectGroup = useCallback(
+    (groupName) => {
+      setSelectedGroupName(groupName);
+      sessionStorage.setItem('tectum_tb_group', groupName);
+      const next = new URLSearchParams(searchParams);
+      next.set('group', groupName);
+      next.set('date', asOnDate);
+      setSearchParams(next, { replace: true });
+    },
+    [searchParams, setSearchParams, asOnDate]
+  );
+
+  const selectedGroup = useMemo(
+    () => groupedRows.find((g) => g.group_name === selectedGroupName) || groupedRows[0] || null,
+    [groupedRows, selectedGroupName]
+  );
+
+  // Ledgers inside the selected group sorted by magnitude for breakdown bar + list
+  const selectedGroupBreakdown = useMemo(() => {
+    if (!selectedGroup) return { items: [], totalAbs: 0 };
+    const items = selectedGroup.ledgers
+      .map((l) => {
+        const dr = parseFloat(l.closing_debit) || 0;
+        const cr = parseFloat(l.closing_credit) || 0;
+        const amount = Math.max(dr, cr);
+        return {
+          ...l,
+          amount,
+          side: dr >= cr ? 'DR' : 'CR'
+        };
+      })
+      .filter((l) => l.amount > 0)
+      .sort((a, b) => b.amount - a.amount);
+
+    const totalAbs = items.reduce((sum, l) => sum + l.amount, 0);
+    return { items, totalAbs };
+  }, [selectedGroup]);
+
+  const handleExport = useCallback(() => {
+    const headers = ['Account Group', 'Ledger Code', 'Ledger Name', 'Nature', 'Opening Balance', 'Closing Debit (INR)', 'Closing Credit (INR)'];
+    const rows = (reportData.rows || []).map((r) => [
+      r.group_name,
+      r.ledger_code,
+      r.ledger_name,
+      r.nature,
+      `${parseFloat(r.opening_balance || 0).toFixed(2)} ${r.opening_balance_type || 'DR'}`,
+      parseFloat(r.closing_debit || 0).toFixed(2),
+      parseFloat(r.closing_credit || 0).toFixed(2)
+    ]);
+    downloadCsv(`trial-balance-${asOnDate}.csv`, headers, rows);
+    toast.success('Trial Balance exported');
+  }, [reportData.rows, asOnDate]);
+
+  // Close top-most modal on Escape
   useEffect(() => {
-    fetchTrialBalance();
-  }, [companyId, asOnDate]);
-
-  const filteredRows = useMemo(() => {
-    return (reportData.rows || []).filter(r => {
-      const matchNature = selectedNature === 'ALL' || r.nature === selectedNature;
-      const matchSearch = search ? (
-        r.ledger_name.toLowerCase().includes(search.toLowerCase()) ||
-        r.group_name.toLowerCase().includes(search.toLowerCase()) ||
-        r.ledger_code.toLowerCase().includes(search.toLowerCase())
-      ) : true;
-      return matchNature && matchSearch;
-    });
-  }, [reportData.rows, selectedNature, search]);
-
-  const nominalSummary = useMemo(() => (reportData.rows || []).reduce((summary, row) => {
-    if (row.nature === 'EXPENSE') {
-      summary.expense += parseFloat(row.closing_debit) || 0;
-    }
-    if (row.nature === 'INCOME') {
-      summary.income += parseFloat(row.closing_credit) || 0;
-    }
-    return summary;
-  }, { expense: 0, income: 0 }), [reportData.rows]);
-
-  const tableTotals = useMemo(() => {
-    if (selectedNature === 'ALL' && !search) {
-      return {
-        debit: reportData.totals?.total_debit || '0.00',
-        credit: reportData.totals?.total_credit || '0.00'
-      };
-    }
-    const dr = filteredRows.reduce((s, r) => s + (parseFloat(r.closing_debit) || 0), 0);
-    const cr = filteredRows.reduce((s, r) => s + (parseFloat(r.closing_credit) || 0), 0);
-    return {
-      debit: dr.toFixed(2),
-      credit: cr.toFixed(2)
+    if (!editingLedger && !statementLedger && !detailModalOpen) return;
+    const onEsc = (e) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (editingLedger) setEditingLedger(null);
+      else if (statementLedger) setStatementLedger(null);
+      else if (detailModalOpen) setDetailModalOpen(false);
     };
-  }, [filteredRows, reportData.totals, selectedNature, search]);
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [editingLedger, statementLedger, detailModalOpen]);
+
+  // Keyboard navigation: ↑/↓ select group, Enter view details, Shift+E export, Shift+D date
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (editingLedger || statementLedger || detailModalOpen) return;
+      if (document.querySelector('[data-tectum-open-overlay="true"]')) return;
+      const activeEl = document.activeElement;
+      const inInput =
+        activeEl &&
+        ['INPUT', 'SELECT', 'TEXTAREA'].includes(activeEl.tagName);
+
+      if (e.key === 'ArrowDown' && !inInput && groupedRows.length > 0) {
+        e.preventDefault();
+        const curIdx = groupedRows.findIndex((g) => g.group_name === selectedGroup?.group_name);
+        const nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % groupedRows.length;
+        selectGroup(groupedRows[nextIdx].group_name);
+      } else if (e.key === 'ArrowUp' && !inInput && groupedRows.length > 0) {
+        e.preventDefault();
+        const curIdx = groupedRows.findIndex((g) => g.group_name === selectedGroup?.group_name);
+        const prevIdx = curIdx <= 0 ? groupedRows.length - 1 : curIdx - 1;
+        selectGroup(groupedRows[prevIdx].group_name);
+      } else if (e.key === 'Enter' && !inInput && selectedGroup) {
+        e.preventDefault();
+        setDetailModalOpen(true);
+      } else if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toUpperCase() === 'E' && !inInput) {
+        e.preventDefault();
+        handleExport();
+      } else if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toUpperCase() === 'D' && !inInput) {
+        e.preventDefault();
+        dateInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [groupedRows, selectedGroup, selectGroup, editingLedger, statementLedger, detailModalOpen, handleExport]);
+
+  const totalDebit = parseFloat(reportData.totals?.total_debit || 0);
+  const totalCredit = parseFloat(reportData.totals?.total_credit || 0);
 
   return (
-    <div className="p-3 sm:p-4 max-w-[1580px] mx-auto space-y-3">
-      {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-white px-4 py-3 rounded-xl border border-slate-200">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <span className="p-2 bg-[#eff6ff] text-[#0065ff] rounded-lg border border-blue-100">
-              <Scale className="w-5 h-5" />
-            </span>
-            <div>
-              <h1 className="text-base sm:text-lg font-bold text-slate-900">Trial Balance Statement</h1>
-              <p className="text-xs text-slate-500">
-                Tally-style closing balances: expenses on debit side, income on credit side.
-              </p>
-            </div>
+    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 space-y-4">
+      <div className="space-y-2">
+        <TectumBreadcrumb section="Reports" />
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3 flex-wrap">
+            <h1 className="text-[24px] sm:text-[26px] font-bold tracking-tight text-[#0f2544] leading-tight">
+              Trial balance
+            </h1>
+            {!loading && reportData.totals && !reportData.totals.is_balanced && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Out of balance by {formatINR(reportData.totals.difference)}
+              </span>
+            )}
           </div>
+
+          <button
+            type="button"
+            onClick={fetchTrialBalance}
+            className="self-start sm:self-auto inline-flex items-center gap-1.5 h-8 px-2.5 bg-white border border-[#d6e2f0] hover:bg-[#f4f9ff] rounded-lg text-xs font-medium text-[#334e6f] transition"
+            title="Refresh Trial Balance"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-[#1d6ce0]' : ''}`} />
+            <span>Refresh</span>
+          </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        {/* Period controls + Export */}
+        <div className="flex flex-wrap items-center gap-2.5 pt-1">
           {financialYears.length > 0 && activeFY && (
-            <div className="flex items-center gap-1.5 bg-indigo-50 border border-indigo-200 px-3 py-2 rounded-xl text-xs">
-              <CalendarRange className="w-3.5 h-3.5 text-indigo-600" />
+            <div className="inline-flex items-center gap-1.5 h-9 px-3 bg-white border border-[#cfddef] rounded-lg text-[13px]">
+              <CalendarRange className="w-4 h-4 text-[#1d6ce0] shrink-0" />
               <select
                 value={String(activeFY.financial_year_id)}
                 onChange={(e) => switchFinancialYear(e.target.value, true)}
-                className="bg-transparent font-bold text-indigo-900 focus:outline-none cursor-pointer"
+                className="bg-transparent font-medium text-[#0f2544] focus:outline-none cursor-pointer"
+                aria-label="Financial Year"
               >
                 {financialYears.map((fy) => (
-                  <option key={fy.financial_year_id} value={fy.financial_year_id}>{fy.year_label}</option>
+                  <option key={fy.financial_year_id} value={fy.financial_year_id}>
+                    {fy.year_label}
+                  </option>
                 ))}
               </select>
             </div>
           )}
-          <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 px-3 py-2 rounded-xl text-xs">
-            <Calendar className="w-4 h-4 text-slate-400" />
-            <span className="text-slate-500 font-medium">As of:</span>
+
+          <div className="inline-flex items-center gap-2 h-9 px-3 bg-white border border-[#cfddef] rounded-lg text-[13px]">
+            <Calendar className="w-4 h-4 text-slate-400 shrink-0" />
+            <span className="text-slate-500 text-xs font-medium">As at</span>
             <input
+              ref={dateInputRef}
               type="date"
               value={asOnDate}
               onChange={(e) => setAsOnDate(e.target.value)}
-              className="bg-transparent font-semibold text-slate-800 focus:outline-none"
+              aria-label="As on date"
+              className="bg-transparent font-medium text-[#0f2544] focus:outline-none tabular-nums"
             />
           </div>
+
           <button
+            type="button"
+            onClick={handleExport}
+            className="inline-flex items-center gap-1.5 h-9 px-3.5 bg-white border border-[#8db7ed] hover:bg-[#f0f7ff] text-[#0b5ed7] rounded-lg text-[13px] font-semibold transition"
+          >
+            <Download className="w-4 h-4" />
+            <span>Export</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => window.print()}
-            className="p-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl transition"
-            title="Print"
+            className="inline-flex items-center justify-center w-9 h-9 bg-white border border-[#cfddef] hover:bg-[#f4f9ff] text-[#334e6f] rounded-lg transition"
+            title="Print Trial Balance"
           >
             <Printer className="w-4 h-4" />
           </button>
         </div>
       </div>
 
-      {/* Balance Verification Banner */}
-      <div className={`p-4 rounded-2xl border ${
-        reportData.totals?.is_balanced
-          ? 'bg-emerald-50/60 border-emerald-200 text-emerald-800'
-          : 'bg-rose-50 border-rose-200 text-rose-800'
-      }`}>
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            {reportData.totals?.is_balanced ? (
-              <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
-                <CheckCircle2 className="w-6 h-6" />
-              </div>
-            ) : (
-              <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
-                <AlertTriangle className="w-6 h-6" />
-              </div>
-            )}
-            <div>
-              <h3 className="font-bold text-sm">
-                {reportData.totals?.is_balanced ? 'Trial Balance is In Balance' : 'Trial Balance Out of Balance'}
-              </h3>
-              <p className="text-xs opacity-80">
-                {reportData.totals?.is_balanced
-                  ? `Total Debits strictly match Total Credits (₹${Number(reportData.totals?.total_debit || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}).`
-                  : `Discrepancy detected: ₹${reportData.totals?.difference}`}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-6 font-mono text-xs">
-            <div>
-              <span className="opacity-75">Opening:</span>{' '}
-              <span className="font-bold">₹{reportData.totals?.total_opening_debit || '0.00'} Dr / ₹{reportData.totals?.total_opening_credit || '0.00'} Cr</span>
-            </div>
-            <div>
-              <span className="opacity-75">Period Debit:</span>{' '}
-              <span className="font-bold text-sm">₹{reportData.totals?.total_period_debit || reportData.totals?.total_debit}</span>
-            </div>
-            <div>
-              <span className="opacity-75">Period Credit:</span>{' '}
-              <span className="font-bold text-sm">₹{reportData.totals?.total_period_credit || reportData.totals?.total_credit}</span>
-            </div>
-          </div>
+      {/* Opening Difference Notice (if backend generated Diff. in Opening Balances) */}
+      {reportData.totals?.has_opening_difference && (
+        <div className="bg-amber-50/90 border border-amber-200 rounded-xl px-4 py-2.5 text-xs text-amber-900 flex items-start gap-2.5">
+          <Info className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          <span>
+            <strong>Diff. in Opening Balances ({reportData.totals.opening_difference_side}):</strong>{' '}
+            {formatINR(reportData.totals.opening_difference)} included so grand totals balance while period vouchers are tallied.
+          </span>
         </div>
+      )}
 
-        {/* Note if Tally Diff in Opening Balances was applied */}
-        {reportData.totals?.has_opening_difference && (
-          <div className="mt-3 text-xs bg-amber-50/80 border border-amber-200 p-3 rounded-xl text-amber-900 flex items-start gap-2.5">
-            <Info className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-            <div>
-              <strong className="font-bold">Tally-Style Balancing Line Included: ₹{Number(reportData.totals?.opening_difference || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })} ({reportData.totals?.opening_difference_side})</strong>
-              <p className="mt-0.5 opacity-90 leading-relaxed">
-                Opening balances had a difference of ₹{reportData.totals?.opening_difference} (Dr: ₹{reportData.totals?.total_opening_debit} vs Cr: ₹{reportData.totals?.total_opening_credit}), while period vouchers are completely balanced (₹{reportData.totals?.total_period_debit} Dr = ₹{reportData.totals?.total_period_credit} Cr).
-                The Trial Balance Grand Totals strictly match with <strong>Diff. in Opening Balances</strong> included. You can use the <strong>Edit</strong> button on any ledger below to adjust original opening balances directly if desired.
-              </p>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Financial Integration Summary: P&L and Balance Sheet */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div className="bg-rose-50/70 border border-rose-200 rounded-xl px-4 py-3 flex items-center justify-between">
-          <div>
-            <p className="text-[10px] font-bold uppercase tracking-wider text-rose-700">Expenses · Debit</p>
-            <p className="text-[11px] text-rose-600 mt-0.5">Charged to P&L</p>
-          </div>
-          <p className="text-lg font-bold font-mono text-rose-700">
-            ₹{Number(reportData.profit_and_loss_summary?.total_expense || nominalSummary.expense || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-          </p>
-        </div>
-
-        <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl px-4 py-3 flex items-center justify-between">
-          <div>
-            <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-700">Income · Credit</p>
-            <p className="text-[11px] text-emerald-600 mt-0.5">Earned & Credited</p>
-          </div>
-          <p className="text-lg font-bold font-mono text-emerald-700">
-            ₹{Number(reportData.profit_and_loss_summary?.total_income || nominalSummary.income || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-          </p>
-        </div>
-
-        <div className={`border rounded-xl px-4 py-3 flex items-center justify-between ${
-          (reportData.profit_and_loss_summary?.is_profit ?? (nominalSummary.income >= nominalSummary.expense))
-            ? 'bg-indigo-50/70 border-indigo-200 text-indigo-900'
-            : 'bg-amber-50/70 border-amber-200 text-amber-900'
-        }`}>
-          <div>
-            <p className="text-[10px] font-bold uppercase tracking-wider">
-              {(reportData.profit_and_loss_summary?.is_profit ?? (nominalSummary.income >= nominalSummary.expense)) ? 'Net Profit' : 'Net Loss'}
-            </p>
-            <p className="text-[11px] opacity-75 mt-0.5">Trial Balance P&L Result</p>
-          </div>
-          <p className="text-lg font-bold font-mono">
-            ₹{Number(reportData.profit_and_loss_summary?.net_profit_loss ?? Math.abs(nominalSummary.income - nominalSummary.expense)).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-          </p>
-        </div>
-      </div>
-
-      {/* Filters */}
-      <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm">
-        <div className="relative w-full sm:w-80">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            placeholder="Search account name, code..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="w-full pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-          />
-        </div>
-
-        <div className="flex items-center gap-2 overflow-x-auto w-full sm:w-auto">
-          {['ALL', 'ASSET', 'LIABILITY', 'EQUITY', 'INCOME', 'EXPENSE'].map(nature => (
-            <button
-              key={nature}
-              onClick={() => setSelectedNature(nature)}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold border transition ${
-                selectedNature === nature
-                  ? 'bg-[#e0f2fe] text-[#0369a1] border-[#bae6fd]'
-                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-[#f0f7ff]'
-              }`}
-            >
-              {nature}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Trial Balance Table */}
-      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs text-slate-600">
-            <thead className="bg-slate-50/75 border-b border-slate-200 uppercase font-semibold text-slate-500">
-              <tr>
-                <th className="px-6 py-4">Ledger Account</th>
-                <th className="px-6 py-4">Account Group</th>
-                <th className="px-6 py-4">Nature</th>
-                <th className="px-6 py-4 text-right">Opening Balance</th>
-                <th className="px-6 py-4 text-right">Debit (₹)</th>
-                <th className="px-6 py-4 text-right">Credit (₹)</th>
-                <th className="px-6 py-4 text-center">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 font-mono">
-              {loading ? (
-                <tr>
-                  <td colSpan={7} className="text-center py-12 text-slate-400 font-sans">Calculating Trial Balance...</td>
+      {/* Main 2-Column Statement + Group Detail Panel */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        {/* Wide Account-Group Table */}
+        <div className="lg:col-span-8 bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="bg-[#eaf2fc] border-b border-[#d6e4f5] text-[12.5px] font-semibold text-[#0f2544]">
+                  <th className="py-3 px-4">Account group</th>
+                  <th className="py-3 px-4 text-right w-40">Debit ₹</th>
+                  <th className="py-3 px-4 text-right w-40">Credit ₹</th>
                 </tr>
-              ) : filteredRows.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="text-center py-12 text-slate-400 font-sans">No ledger accounts found.</td>
-                </tr>
-              ) : (
-                filteredRows.map((r, index) => {
-                  if (r.is_balancing_account) {
+              </thead>
+              <tbody className="divide-y divide-[#edf3fa] text-[13.5px]">
+                {loading ? (
+                  <tr>
+                    <td colSpan={3} className="py-12 text-center text-sm text-slate-400">
+                      Calculating Trial Balance…
+                    </td>
+                  </tr>
+                ) : groupedRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={3} className="py-12 text-center text-sm text-slate-400">
+                      No account groups found as at {formatDisplayDate(asOnDate)}.
+                    </td>
+                  </tr>
+                ) : (
+                  groupedRows.map((g) => {
+                    const isSelected = selectedGroup?.group_name === g.group_name;
                     return (
-                      <tr key={r.ledger_id} className="bg-amber-50/70 border-y-2 border-amber-200 font-medium">
-                        <td className="px-6 py-3 font-sans">
-                          <div className="flex items-center gap-2">
-                            <span className="font-semibold text-amber-900">{r.ledger_name}</span>
-                            <span className="px-1.5 py-0.5 rounded bg-amber-200 text-amber-800 text-[9px] uppercase font-bold tracking-wider">
-                              Tally Balancing Line
+                      <tr
+                        key={g.group_name}
+                        onClick={() => selectGroup(g.group_name)}
+                        onDoubleClick={() => {
+                          selectGroup(g.group_name);
+                          setDetailModalOpen(true);
+                        }}
+                        className={`cursor-pointer transition ${
+                          isSelected ? 'tectum-row-selected font-semibold text-[#0f2544]' : 'bg-white text-[#0f2544] hover:bg-[#f6faff]'
+                        }`}
+                      >
+                        <td className="py-3 px-4">
+                          <div className="flex items-center justify-between gap-2">
+                            <span>{g.group_name}</span>
+                            <span className="text-[11px] font-normal text-slate-400">
+                              {g.ledgers.length} {g.ledgers.length === 1 ? 'ledger' : 'ledgers'}
                             </span>
                           </div>
-                          <div className="text-[10px] text-amber-700 font-normal">
-                            Offsetting unbacked opening balances
-                          </div>
                         </td>
-                        <td className="px-6 py-3 font-sans text-amber-700">{r.group_name}</td>
-                        <td className="px-6 py-3 font-sans">
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800">
-                            {r.nature}
-                          </span>
+                        <td className="py-3 px-4 text-right tabular-nums">
+                          {formatAmount(g.debit, { dashIfZero: true })}
                         </td>
-                        <td className="px-6 py-3 text-right text-amber-700 font-mono">
-                          {parseFloat(r.opening_balance).toFixed(2)} {r.opening_balance_type}
-                        </td>
-                        <td className="px-6 py-3 text-right font-mono font-bold text-amber-800">
-                          {parseFloat(r.closing_debit) > 0 ? parseFloat(r.closing_debit).toFixed(2) : '-'}
-                        </td>
-                        <td className="px-6 py-3 text-right font-mono font-bold text-amber-800">
-                          {parseFloat(r.closing_credit) > 0 ? parseFloat(r.closing_credit).toFixed(2) : '-'}
-                        </td>
-                        <td className="px-6 py-3 text-center">
-                          <span className="text-[10px] text-amber-600 font-medium italic">Balancing</span>
+                        <td className="py-3 px-4 text-right tabular-nums">
+                          {formatAmount(g.credit, { dashIfZero: true })}
                         </td>
                       </tr>
                     );
-                  }
+                  })
+                )}
+              </tbody>
+              <tfoot>
+                <tr className="bg-[#e6f0fc] border-t border-[#cde0f5] font-bold text-[14px] text-[#0f2544]">
+                  <td className="py-3 px-4">Total</td>
+                  <td className="py-3 px-4 text-right tabular-nums">{formatAmount(totalDebit)}</td>
+                  <td className="py-3 px-4 text-right tabular-nums">{formatAmount(totalCredit)}</td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>
 
-                  return (
-                    <React.Fragment key={r.ledger_id}>
-                      {(index === 0 || (filteredRows[index - 1] && filteredRows[index - 1].nature !== r.nature)) && (
-                        <tr className="bg-slate-100/80 border-y border-slate-200">
-                          <td colSpan={7} className="px-6 py-2 font-sans text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                            {r.nature === 'EXPENSE' ? 'Debit side · Expenses' : r.nature === 'INCOME' ? 'Credit side · Income' : `${r.nature} accounts`}
-                          </td>
-                        </tr>
-                      )}
-                      <tr className={`transition ${r.nature === 'EXPENSE' ? 'bg-rose-50/20 hover:bg-rose-50/60' : r.nature === 'INCOME' ? 'bg-emerald-50/20 hover:bg-emerald-50/60' : 'hover:bg-slate-50/50'}`}>
-                        <td className="px-6 py-3 font-sans font-medium text-slate-900">
-                          <div>{r.ledger_name}</div>
-                          <div className="text-[10px] text-slate-400 font-mono">{r.ledger_code}</div>
-                        </td>
-                        <td className="px-6 py-3 font-sans text-slate-600">{r.group_name}</td>
-                        <td className="px-6 py-3 font-sans">
-                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${NATURE_COLORS[r.nature] || ''}`}>
-                            {r.nature}
-                          </span>
-                        </td>
-                        <td className="px-6 py-3 text-right text-slate-500">
-                          {parseFloat(r.opening_balance) > 0 ? `${parseFloat(r.opening_balance).toFixed(2)} ${r.opening_balance_type}` : '-'}
-                        </td>
-                        <td className={`px-6 py-3 text-right font-medium ${r.nature === 'EXPENSE' ? 'text-rose-700' : 'text-slate-900'}`}>
-                          {parseFloat(r.closing_debit) > 0 ? parseFloat(r.closing_debit).toFixed(2) : '-'}
-                        </td>
-                        <td className={`px-6 py-3 text-right font-medium ${r.nature === 'INCOME' ? 'text-emerald-700' : 'text-slate-900'}`}>
-                          {parseFloat(r.closing_credit) > 0 ? parseFloat(r.closing_credit).toFixed(2) : '-'}
-                        </td>
-                        <td className="px-6 py-3 text-center">
-                          <button
-                            onClick={() => openEditModal(r)}
-                            className="px-2.5 py-1 bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-600 rounded-lg text-xs font-semibold transition inline-flex items-center gap-1 border border-slate-200 hover:border-indigo-200"
-                            title="Edit Ledger Opening Balance & Details"
-                          >
-                            <Edit2 className="w-3 h-3" />
-                            Edit
-                          </button>
-                        </td>
-                      </tr>
-                    </React.Fragment>
-                  );
-                })
+        {/* Narrower Group Detail Panel */}
+        <div className="lg:col-span-4 bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] p-5 space-y-4">
+          {!selectedGroup ? (
+            <div className="py-10 text-center text-xs text-slate-400">
+              Select an account group to view its ledger breakdown.
+            </div>
+          ) : (
+            <>
+              <div>
+                <div className="flex items-start justify-between gap-2">
+                  <h2 className="text-[18px] font-bold text-[#0f2544] leading-snug">
+                    {selectedGroup.group_name}
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setDetailModalOpen(true)}
+                    className="text-xs font-semibold text-[#0b5ed7] hover:underline shrink-0"
+                  >
+                    All ledgers
+                  </button>
+                </div>
+                <p className="text-[12.5px] text-[#5e7491] mt-1">Closing balance</p>
+                <p className="text-[26px] font-bold text-[#0f2544] tabular-nums tracking-tight mt-0.5">
+                  {formatINR(selectedGroup.net)}{' '}
+                  <span className="text-xs font-semibold text-[#5e7491]">{selectedGroup.netSide}</span>
+                </p>
+              </div>
+
+              {/* Stacked Proportional Horizontal Bar */}
+              {selectedGroupBreakdown.totalAbs > 0 && (
+                <div className="h-3.5 w-full rounded-md overflow-hidden bg-[#eef5fd] flex">
+                  {selectedGroupBreakdown.items.slice(0, 5).map((item, idx) => {
+                    const pct = Math.max(4, (item.amount / selectedGroupBreakdown.totalAbs) * 100);
+                    return (
+                      <div
+                        key={item.ledger_id}
+                        style={{
+                          width: `${pct}%`,
+                          backgroundColor: SEGMENT_COLORS[idx % SEGMENT_COLORS.length]
+                        }}
+                        title={`${item.ledger_name}: ${formatINR(item.amount)}`}
+                      />
+                    );
+                  })}
+                </div>
               )}
-            </tbody>
-            <tfoot className="bg-slate-50 border-t-2 border-slate-300 font-mono text-xs font-bold text-slate-900">
-              <tr>
-                <td colSpan={4} className="px-6 py-4 font-sans uppercase">
-                  {selectedNature === 'ALL' && !search ? 'Grand Totals' : 'Filtered Totals'}
-                </td>
-                <td className="px-6 py-4 text-right text-indigo-600 text-sm">₹{tableTotals.debit}</td>
-                <td className="px-6 py-4 text-right text-indigo-600 text-sm">₹{tableTotals.credit}</td>
-                <td className="px-6 py-4 text-center">
-                  {tableTotals.debit === tableTotals.credit && (
-                    <span className="px-2.5 py-1 bg-emerald-100 text-emerald-700 rounded-full text-[10px] font-bold uppercase tracking-wider inline-block">
-                      Tallied
-                    </span>
-                  )}
-                </td>
-              </tr>
-            </tfoot>
-          </table>
+
+              {/* Ledger Breakdown List */}
+              <div className="divide-y divide-[#edf3fa] max-h-[340px] overflow-y-auto">
+                {selectedGroup.ledgers.length === 0 ? (
+                  <div className="py-6 text-center text-xs text-slate-400">
+                    No ledgers in this group.
+                  </div>
+                ) : (
+                  selectedGroup.ledgers.map((l, idx) => {
+                    const dr = parseFloat(l.closing_debit) || 0;
+                    const cr = parseFloat(l.closing_credit) || 0;
+                    const amt = Math.max(dr, cr);
+                    const side = dr >= cr ? 'Dr' : 'Cr';
+                    return (
+                      <div
+                        key={l.ledger_id}
+                        className="py-2.5 flex items-center justify-between gap-2 text-[13px] group"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-2.5 h-2.5 rounded-xs shrink-0"
+                            style={{ backgroundColor: SEGMENT_COLORS[idx % SEGMENT_COLORS.length] }}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => openLedgerStatement(l)}
+                            disabled={Boolean(l.is_balancing_account)}
+                            className="truncate text-left font-medium text-[#0f2544] hover:text-[#0b5ed7] disabled:hover:text-[#0f2544]"
+                            title="View Ledger Statement"
+                          >
+                            {l.ledger_name}
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="tabular-nums font-medium text-[#0f2544]">
+                            {amt > 0 ? `${formatINR(amt)} ${side}` : '—'}
+                          </span>
+                          {!l.is_balancing_account && (
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(l)}
+                              className="p-1 text-slate-400 hover:text-[#0b5ed7] hover:bg-[#eef6ff] rounded opacity-70 group-hover:opacity-100 transition"
+                              title="Edit Ledger"
+                            >
+                              <Edit2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          )}
         </div>
       </div>
 
+      <TectumFooter
+        hints={[
+          { keys: ['↑', '↓'], label: 'Select row' },
+          { keys: ['Enter'], label: 'View details' },
+          { keys: ['Shift+E'], label: 'Export' },
+          { keys: ['Shift+D'], label: 'Change date' },
+          { keys: ['Esc'], label: 'Back to Reports' }
+        ]}
+        rightContent={
+          <button
+            type="button"
+            onClick={() => navigate(homePath)}
+            className="text-xs font-semibold text-[#0b5ed7] hover:underline"
+          >
+            Gateway
+          </button>
+        }
+      />
+
+      {/* Group Ledgers Drill-Down Modal */}
+      {detailModalOpen && selectedGroup && (
+        <div
+          data-tectum-open-overlay="true"
+          className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-xs flex items-center justify-center p-4"
+          onMouseDown={() => setDetailModalOpen(false)}
+        >
+          <div
+            className="bg-white w-full max-w-3xl max-h-[85vh] rounded-xl border border-[#d6e2f0] shadow-xl overflow-hidden flex flex-col"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-[#dbe7f5] bg-[#f4f9ff] flex items-center justify-between">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#0b5ed7]">
+                  Account Group Drill-Down
+                </p>
+                <h3 className="text-base font-bold text-[#0f2544]">
+                  {selectedGroup.group_name} ({selectedGroup.ledgers.length} ledgers)
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailModalOpen(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto flex-1">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead className="bg-[#eaf2fc] border-b border-[#d6e4f5] text-[#0f2544] font-semibold">
+                  <tr>
+                    <th className="py-2.5 px-4">Ledger</th>
+                    <th className="py-2.5 px-3 text-right">Opening</th>
+                    <th className="py-2.5 px-3 text-right">Debit ₹</th>
+                    <th className="py-2.5 px-3 text-right">Credit ₹</th>
+                    <th className="py-2.5 px-4 text-center">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#edf3fa]">
+                  {selectedGroup.ledgers.map((l) => (
+                    <tr key={l.ledger_id} className="hover:bg-[#f6faff]">
+                      <td className="py-2.5 px-4">
+                        <div className="font-semibold text-[#0f2544]">{l.ledger_name}</div>
+                        <div className="text-[11px] font-mono text-slate-400">{l.ledger_code}</div>
+                      </td>
+                      <td className="py-2.5 px-3 text-right tabular-nums text-slate-500">
+                        {parseFloat(l.opening_balance || 0) > 0
+                          ? `${formatAmount(l.opening_balance)} ${l.opening_balance_type}`
+                          : '—'}
+                      </td>
+                      <td className="py-2.5 px-3 text-right tabular-nums font-medium text-[#0f2544]">
+                        {formatAmount(l.closing_debit, { dashIfZero: true })}
+                      </td>
+                      <td className="py-2.5 px-3 text-right tabular-nums font-medium text-[#0f2544]">
+                        {formatAmount(l.closing_credit, { dashIfZero: true })}
+                      </td>
+                      <td className="py-2.5 px-4 text-center">
+                        {!l.is_balancing_account && (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openLedgerStatement(l)}
+                              className="px-2 py-1 rounded bg-[#eef6ff] hover:bg-[#dfeeff] text-[#0b5ed7] font-semibold inline-flex items-center gap-1"
+                            >
+                              <Eye className="w-3 h-3" /> Statement
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(l)}
+                              className="px-2 py-1 rounded border border-[#d6e2f0] hover:bg-slate-50 text-[#334e6f] font-semibold inline-flex items-center gap-1"
+                            >
+                              <Edit2 className="w-3 h-3" /> Edit
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Ledger Statement Modal */}
+      {statementLedger && (
+        <div
+          data-tectum-open-overlay="true"
+          className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-xs flex items-center justify-center p-4"
+          onMouseDown={() => setStatementLedger(null)}
+        >
+          <div
+            className="bg-white w-full max-w-3xl max-h-[85vh] rounded-xl border border-[#d6e2f0] shadow-xl overflow-hidden flex flex-col"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-[#dbe7f5] bg-[#f4f9ff] flex items-center justify-between">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#0b5ed7]">Ledger Statement</p>
+                <h3 className="text-base font-bold text-[#0f2544]">{statementLedger.ledger_name}</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStatementLedger(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto flex-1">
+              {statementLoading ? (
+                <div className="py-10 text-center text-xs text-slate-400">Loading ledger transactions…</div>
+              ) : !statementData?.entries || statementData.entries.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-400">No posted voucher lines found for this ledger.</div>
+              ) : (
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-[#eaf2fc] border-b border-[#d6e4f5] text-[#0f2544] font-semibold">
+                    <tr>
+                      <th className="py-2 px-3">Date</th>
+                      <th className="py-2 px-3">Voucher #</th>
+                      <th className="py-2 px-3">Narration</th>
+                      <th className="py-2 px-3 text-right">Debit ₹</th>
+                      <th className="py-2 px-3 text-right">Credit ₹</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#edf3fa]">
+                    {statementData.entries.map((ent, idx) => (
+                      <tr key={idx}>
+                        <td className="py-2 px-3 whitespace-nowrap">{formatDisplayDate(ent.voucher_date)}</td>
+                        <td className="py-2 px-3 font-mono font-semibold text-[#0b5ed7]">{ent.voucher_number}</td>
+                        <td className="py-2 px-3 text-slate-600">{ent.narration || '—'}</td>
+                        <td className="py-2 px-3 text-right tabular-nums">
+                          {formatAmount(ent.debit_amount, { dashIfZero: true })}
+                        </td>
+                        <td className="py-2 px-3 text-right tabular-nums">
+                          {formatAmount(ent.credit_amount, { dashIfZero: true })}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Edit Ledger Modal */}
       {editingLedger && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white w-full max-w-lg rounded-2xl shadow-xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95">
-            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50/50">
+        <div
+          data-tectum-open-overlay="true"
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4"
+          onMouseDown={() => setEditingLedger(null)}
+        >
+          <div
+            className="bg-white w-full max-w-lg rounded-xl shadow-xl border border-[#d6e2f0] overflow-hidden"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-[#dbe7f5] flex items-center justify-between bg-[#f4f9ff]">
               <div>
-                <p className="text-[10px] uppercase tracking-wider text-indigo-600 font-bold">Edit Account & Balances</p>
-                <h3 className="text-lg font-bold text-slate-900">Edit Ledger: {editingLedger.ledger_name}</h3>
+                <p className="text-[10.5px] uppercase tracking-wider text-[#0b5ed7] font-bold">Edit Account &amp; Balances</p>
+                <h3 className="text-base font-bold text-[#0f2544]">Edit Ledger: {editingLedger.ledger_name}</h3>
               </div>
-              <button onClick={() => setEditingLedger(null)} className="p-1 text-slate-400 hover:text-slate-600 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setEditingLedger(null)}
+                className="p-1 text-slate-400 hover:text-slate-600 rounded-lg"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleUpdateLedger} className="p-6 space-y-4">
+            <form onSubmit={handleUpdateLedger} className="p-5 space-y-4">
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Parent Account Group *</label>
+                <label className="block text-xs font-semibold text-[#0f2544] mb-1">Parent Account Group *</label>
                 <select
                   required
                   value={editForm.group_id}
                   onChange={(e) => setEditForm({ ...editForm, group_id: e.target.value })}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                  className="w-full px-3 py-2 border border-[#cfddef] rounded-lg text-sm focus:outline-none focus:border-[#1d6ce0]"
                 >
                   <option value="">Select Parent Group</option>
-                  {groups.map(g => (
+                  {groups.map((g) => (
                     <option key={g.group_id} value={g.group_id}>
                       {g.group_name} ({g.nature})
                     </option>
@@ -504,29 +769,29 @@ const TrialBalance = () => {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Ledger Name *</label>
+                <label className="block text-xs font-semibold text-[#0f2544] mb-1">Ledger Name *</label>
                 <input
                   required
                   type="text"
                   value={editForm.ledger_name}
                   onChange={(e) => setEditForm({ ...editForm, ledger_name: e.target.value })}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                  className="w-full px-3 py-2 border border-[#cfddef] rounded-lg text-sm focus:outline-none focus:border-[#1d6ce0]"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Ledger Code</label>
+                <label className="block text-xs font-semibold text-[#0f2544] mb-1">Ledger Code</label>
                 <input
                   type="text"
                   value={editForm.ledger_code}
                   onChange={(e) => setEditForm({ ...editForm, ledger_code: e.target.value.toUpperCase() })}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                  className="w-full px-3 py-2 border border-[#cfddef] rounded-lg text-sm font-mono focus:outline-none focus:border-[#1d6ce0]"
                 />
               </div>
 
               <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Opening Balance</label>
+                  <label className="block text-xs font-semibold text-[#0f2544] mb-1">Opening Balance</label>
                   <input
                     type="number"
                     step="0.01"
@@ -534,15 +799,15 @@ const TrialBalance = () => {
                     placeholder="0.00"
                     value={editForm.opening_balance}
                     onChange={(e) => setEditForm({ ...editForm, opening_balance: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                    className="w-full px-3 py-2 border border-[#cfddef] rounded-lg text-sm font-mono focus:outline-none focus:border-[#1d6ce0]"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Balance Type</label>
+                  <label className="block text-xs font-semibold text-[#0f2544] mb-1">Balance Type</label>
                   <select
                     value={editForm.opening_balance_type}
                     onChange={(e) => setEditForm({ ...editForm, opening_balance_type: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                    className="w-full px-3 py-2 border border-[#cfddef] rounded-lg text-sm focus:outline-none focus:border-[#1d6ce0]"
                   >
                     <option value="DR">DR (Debit)</option>
                     <option value="CR">CR (Credit)</option>
@@ -551,28 +816,28 @@ const TrialBalance = () => {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Notes / Description</label>
+                <label className="block text-xs font-semibold text-[#0f2544] mb-1">Notes / Description</label>
                 <textarea
-                  rows="2"
+                  rows={2}
                   placeholder="Optional notes or details..."
                   value={editForm.notes}
                   onChange={(e) => setEditForm({ ...editForm, notes: e.target.value })}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                  className="w-full px-3 py-2 border border-[#cfddef] rounded-lg text-sm focus:outline-none focus:border-[#1d6ce0]"
                 />
               </div>
 
-              <div className="flex justify-end gap-3 pt-3 border-t border-slate-100">
+              <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-100">
                 <button
                   type="button"
                   onClick={() => setEditingLedger(null)}
-                  className="px-4 py-2 border border-slate-200 text-slate-600 rounded-xl text-sm hover:bg-slate-50 transition"
+                  className="px-4 py-2 border border-[#cfddef] text-[#334e6f] rounded-lg text-xs font-semibold hover:bg-slate-50 transition"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={savingEdit}
-                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-semibold transition disabled:opacity-50"
+                  className="px-4 py-2 bg-[#1d6ce0] hover:bg-[#1458c2] text-white rounded-lg text-xs font-semibold transition disabled:opacity-50"
                 >
                   {savingEdit ? 'Saving...' : 'Update Ledger & Rebalance'}
                 </button>

@@ -1,33 +1,37 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useFinancialYear } from '../../context/FinancialYearContext';
 import { accounting as accountingApi } from '../../services/api';
+import TectumBreadcrumb from '../../components/layout/TectumBreadcrumb';
+import TectumFooter from '../../components/layout/TectumFooter';
+import { formatINR, formatAmount, downloadCsv } from '../../utils/formatters';
 import toast from 'react-hot-toast';
 import {
-  TrendingUp,
-  TrendingDown,
   Calendar,
   CalendarRange,
   RefreshCw,
   Printer,
-  ChevronDown,
-  ChevronRight,
-  Package,
-  ArrowRight,
-  ShieldCheck,
-  Percent
+  Download
 } from 'lucide-react';
 
+const BAR_COLORS = ['#1d6ce0', '#5eb5f7', '#9dd3fb', '#cbe6fc'];
+
 const ProfitAndLoss = () => {
-  const { user } = useAuth();
+  const { user, isBranchAdmin } = useAuth();
   const { financialYears, activeFY, switchFinancialYear, getDefaultRangeForFY } = useFinancialYear();
+  const navigate = useNavigate();
   const companyId = user?.company_id;
+  const homePath = isBranchAdmin ? '/branch-dashboard' : '/company-dashboard';
 
   const initialRange = getDefaultRangeForFY();
   const [fromDate, setFromDate] = useState(initialRange.fromDate);
   const [toDate, setToDate] = useState(initialRange.toDate);
   const [loading, setLoading] = useState(false);
   const [reportData, setReportData] = useState(null);
+  const [selectedSectionKey, setSelectedSectionKey] = useState('indirect_expenses');
+
+  const fromDateRef = useRef(null);
 
   useEffect(() => {
     if (activeFY) {
@@ -37,7 +41,7 @@ const ProfitAndLoss = () => {
     }
   }, [activeFY?.financial_year_id]);
 
-  const fetchPL = async () => {
+  const fetchPL = useCallback(async () => {
     if (!companyId) return;
     try {
       setLoading(true);
@@ -46,90 +50,221 @@ const ProfitAndLoss = () => {
         from_date: fromDate,
         to_date: toDate
       });
-      setReportData(res.data.data);
+      setReportData(res.data?.data || null);
     } catch (err) {
       console.error(err);
       toast.error('Failed to load Profit & Loss Statement');
     } finally {
       setLoading(false);
     }
-  };
+  }, [companyId, fromDate, toDate]);
 
   useEffect(() => {
     fetchPL();
-  }, [companyId, fromDate, toDate]);
+  }, [fetchPL]);
 
   const trading = reportData?.trading_account;
   const pl = reportData?.profit_and_loss;
   const taxSummary = reportData?.tax_summary;
 
-  const grossProfitNum = parseFloat(trading?.gross_profit || 0);
-  const netProfitNum = parseFloat(pl?.net_profit || 0);
   const salesTotalNum = parseFloat(trading?.credit?.sales?.total || 0);
+  const openingStockNum = parseFloat(trading?.debit?.opening_stock || 0);
+  const purchasesTotalNum = parseFloat(trading?.debit?.purchases?.total || 0);
+  const directExpNum = parseFloat(trading?.debit?.direct_expenses?.total || 0);
+  const closingStockNum = parseFloat(trading?.credit?.closing_stock?.total || 0);
+  const cogsNetNum = openingStockNum + purchasesTotalNum + directExpNum - closingStockNum;
+  const grossProfitNum = parseFloat(trading?.gross_profit || 0);
+  const indirectIncNum = parseFloat(pl?.credit?.indirect_incomes?.total || 0);
+  const indirectExpNum = parseFloat(pl?.debit?.indirect_expenses?.total || 0);
+  const netProfitNum = parseFloat(pl?.net_profit || 0);
   const outputGstNum = parseFloat(taxSummary?.output_gst_collected || 0);
-  const grossMargin = salesTotalNum > 0 ? ((grossProfitNum / salesTotalNum) * 100).toFixed(1) : '0.0';
-  const netMargin = salesTotalNum > 0 ? ((netProfitNum / salesTotalNum) * 100).toFixed(1) : '0.0';
+  const inputGstNum = parseFloat(taxSummary?.input_gst_credit || 0);
+
+  const sectionDetailsMap = useMemo(() => {
+    const directCostItems = [];
+    if (openingStockNum !== 0) {
+      directCostItems.push({ ledger_id: 'op-stock', ledger_name: 'Opening stock', amount: openingStockNum });
+    }
+    for (const l of trading?.debit?.purchases?.ledgers || []) {
+      directCostItems.push({ ...l, amount: parseFloat(l.amount || 0) });
+    }
+    for (const l of trading?.debit?.direct_expenses?.ledgers || []) {
+      directCostItems.push({ ...l, amount: parseFloat(l.amount || 0) });
+    }
+    if (closingStockNum !== 0) {
+      directCostItems.push({ ledger_id: 'cl-stock', ledger_name: 'Less: Closing stock', amount: -closingStockNum });
+    }
+
+    return {
+      sales: {
+        title: 'Sales revenue',
+        items: (trading?.credit?.sales?.ledgers || []).map((l) => ({
+          ...l,
+          amount: parseFloat(l.amount || 0)
+        }))
+      },
+      direct_costs: {
+        title: 'Cost of goods sold & direct costs',
+        items: directCostItems
+      },
+      indirect_incomes: {
+        title: 'Indirect incomes',
+        items: (pl?.credit?.indirect_incomes?.ledgers || []).map((l) => ({
+          ...l,
+          amount: parseFloat(l.amount || 0)
+        }))
+      },
+      indirect_expenses: {
+        title: 'Operating expenses',
+        items: (pl?.debit?.indirect_expenses?.ledgers || []).map((l) => ({
+          ...l,
+          amount: parseFloat(l.amount || 0)
+        }))
+      }
+    };
+  }, [trading, pl, openingStockNum, closingStockNum]);
+
+  const selectableKeys = useMemo(() => {
+    const keys = ['sales', 'direct_costs'];
+    if (indirectIncNum !== 0 || (pl?.credit?.indirect_incomes?.ledgers?.length || 0) > 0) {
+      keys.push('indirect_incomes');
+    }
+    keys.push('indirect_expenses');
+    return keys;
+  }, [indirectIncNum, pl?.credit?.indirect_incomes?.ledgers?.length]);
+
+  const activeBreakdown = sectionDetailsMap[selectedSectionKey] || sectionDetailsMap.indirect_expenses;
+  const maxItemAbs = useMemo(
+    () => Math.max(1, ...activeBreakdown.items.map((it) => Math.abs(it.amount || 0))),
+    [activeBreakdown.items]
+  );
+
+  const handleExport = useCallback(() => {
+    const headers = ['Section / Particulars', 'Group', 'Amount (INR)'];
+    const rows = [
+      ['Sales revenue', 'Income', salesTotalNum.toFixed(2)],
+      ...(trading?.credit?.sales?.ledgers || []).map((l) => [`  ${l.ledger_name}`, l.group_name || 'Sales', parseFloat(l.amount || 0).toFixed(2)]),
+      ['Cost of goods sold', 'Direct Costs', cogsNetNum.toFixed(2)],
+      ['  Opening stock', 'Inventory', openingStockNum.toFixed(2)],
+      ...(trading?.debit?.purchases?.ledgers || []).map((l) => [`  ${l.ledger_name}`, l.group_name || 'Purchases', parseFloat(l.amount || 0).toFixed(2)]),
+      ...(trading?.debit?.direct_expenses?.ledgers || []).map((l) => [`  ${l.ledger_name}`, l.group_name || 'Direct Expenses', parseFloat(l.amount || 0).toFixed(2)]),
+      ['  Closing stock (Credit)', 'Inventory', (-closingStockNum).toFixed(2)],
+      [grossProfitNum >= 0 ? 'Gross profit' : 'Gross loss', 'Subtotal', grossProfitNum.toFixed(2)],
+      ...(indirectIncNum !== 0
+        ? [
+            ['Indirect incomes', 'Income', indirectIncNum.toFixed(2)],
+            ...(pl?.credit?.indirect_incomes?.ledgers || []).map((l) => [`  ${l.ledger_name}`, l.group_name || 'Indirect Income', parseFloat(l.amount || 0).toFixed(2)])
+          ]
+        : []),
+      ['Operating expenses', 'Indirect Expenses', indirectExpNum.toFixed(2)],
+      ...(pl?.debit?.indirect_expenses?.ledgers || []).map((l) => [`  ${l.ledger_name}`, l.group_name || 'Operating Expenses', parseFloat(l.amount || 0).toFixed(2)]),
+      [netProfitNum >= 0 ? 'Net profit' : 'Net loss', 'Result', netProfitNum.toFixed(2)]
+    ];
+    downloadCsv(`profit-and-loss-${fromDate}-to-${toDate}.csv`, headers, rows);
+    toast.success('Profit & Loss statement exported');
+  }, [salesTotalNum, cogsNetNum, openingStockNum, closingStockNum, grossProfitNum, indirectIncNum, indirectExpNum, netProfitNum, trading, pl, fromDate, toDate]);
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (document.querySelector('[data-tectum-open-overlay="true"]')) return;
+      const activeEl = document.activeElement;
+      const inInput = activeEl && ['INPUT', 'SELECT', 'TEXTAREA'].includes(activeEl.tagName);
+
+      if (e.key === 'ArrowDown' && !inInput) {
+        e.preventDefault();
+        const idx = selectableKeys.indexOf(selectedSectionKey);
+        setSelectedSectionKey(selectableKeys[(idx + 1) % selectableKeys.length]);
+      } else if (e.key === 'ArrowUp' && !inInput) {
+        e.preventDefault();
+        const idx = selectableKeys.indexOf(selectedSectionKey);
+        setSelectedSectionKey(selectableKeys[(idx - 1 + selectableKeys.length) % selectableKeys.length]);
+      } else if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toUpperCase() === 'E' && !inInput) {
+        e.preventDefault();
+        handleExport();
+      } else if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toUpperCase() === 'D' && !inInput) {
+        e.preventDefault();
+        fromDateRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectableKeys, selectedSectionKey, handleExport]);
 
   return (
-    <div className="p-3 sm:p-4 max-w-[1580px] mx-auto space-y-3">
-      {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-white px-4 py-3 rounded-xl border border-slate-200">
-        <div className="flex items-center gap-3">
-          <div className="p-2 bg-[#eff6ff] text-[#0065ff] rounded-lg border border-blue-100">
-            <TrendingUp className="w-5 h-5" />
-          </div>
-          <div>
-            <h1 className="text-base sm:text-lg font-bold text-slate-900">Profit &amp; Loss Account</h1>
-            <p className="text-xs text-slate-500">
-              Trading &amp; Profit &amp; Loss Statement for {fromDate} to {toDate}
-            </p>
-          </div>
+    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 space-y-4">
+      <div className="space-y-2">
+        <TectumBreadcrumb section="Reports" />
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <h1 className="text-[24px] sm:text-[26px] font-bold tracking-tight text-[#0f2544] leading-tight">
+            Profit &amp; Loss Account
+          </h1>
+
+          <button
+            type="button"
+            onClick={fetchPL}
+            className="self-start sm:self-auto inline-flex items-center gap-1.5 h-8 px-2.5 bg-white border border-[#d6e2f0] hover:bg-[#f4f9ff] rounded-lg text-xs font-medium text-[#334e6f] transition"
+            title="Refresh Profit & Loss"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-[#1d6ce0]' : ''}`} />
+            <span>Refresh</span>
+          </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        {/* Period Selector + Export */}
+        <div className="flex flex-wrap items-center gap-2.5 pt-1">
           {financialYears.length > 0 && activeFY && (
-            <div className="flex items-center gap-1.5 bg-indigo-50 border border-indigo-200 px-3 py-2 rounded-xl text-xs">
-              <CalendarRange className="w-3.5 h-3.5 text-indigo-600" />
+            <div className="inline-flex items-center gap-1.5 h-9 px-3 bg-white border border-[#cfddef] rounded-lg text-[13px]">
+              <CalendarRange className="w-4 h-4 text-[#1d6ce0] shrink-0" />
               <select
                 value={String(activeFY.financial_year_id)}
                 onChange={(e) => switchFinancialYear(e.target.value, true)}
-                className="bg-transparent font-bold text-indigo-900 focus:outline-none cursor-pointer"
+                className="bg-transparent font-medium text-[#0f2544] focus:outline-none cursor-pointer"
+                aria-label="Financial Year"
               >
                 {financialYears.map((fy) => (
-                  <option key={fy.financial_year_id} value={fy.financial_year_id}>{fy.year_label}</option>
+                  <option key={fy.financial_year_id} value={fy.financial_year_id}>
+                    {fy.year_label}
+                  </option>
                 ))}
               </select>
             </div>
           )}
-          <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 px-3 py-2 rounded-xl text-sm">
-            <Calendar className="w-4 h-4 text-slate-400" />
-            <span className="text-xs text-slate-400">From:</span>
+
+          <div className="inline-flex flex-wrap items-center gap-2 min-h-[36px] px-3 py-1 bg-white border border-[#cfddef] rounded-lg text-[13px]">
+            <Calendar className="w-4 h-4 text-slate-400 shrink-0" />
             <input
+              ref={fromDateRef}
               type="date"
               value={fromDate}
               onChange={(e) => setFromDate(e.target.value)}
-              className="bg-transparent border-none text-slate-700 font-medium focus:outline-none"
+              aria-label="From date"
+              className="bg-transparent font-medium text-[#0f2544] focus:outline-none tabular-nums"
             />
-            <span className="text-xs text-slate-400">To:</span>
+            <span className="text-slate-400">–</span>
             <input
               type="date"
               value={toDate}
+              min={fromDate}
               onChange={(e) => setToDate(e.target.value)}
-              className="bg-transparent border-none text-slate-700 font-medium focus:outline-none"
+              aria-label="To date"
+              className="bg-transparent font-medium text-[#0f2544] focus:outline-none tabular-nums"
             />
           </div>
 
           <button
-            onClick={fetchPL}
-            className="p-2.5 border border-slate-200 hover:bg-slate-50 rounded-xl text-slate-600"
-            title="Refresh"
+            type="button"
+            onClick={handleExport}
+            className="inline-flex items-center gap-1.5 h-9 px-3.5 bg-white border border-[#8db7ed] hover:bg-[#f0f7ff] text-[#0b5ed7] rounded-lg text-[13px] font-semibold transition"
           >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-indigo-600' : ''}`} />
+            <Download className="w-4 h-4" />
+            <span>Export</span>
           </button>
 
           <button
+            type="button"
             onClick={() => window.print()}
-            className="p-2.5 border border-slate-200 hover:bg-slate-50 rounded-xl text-slate-600"
+            className="inline-flex items-center justify-center w-9 h-9 bg-white border border-[#cfddef] hover:bg-[#f4f9ff] text-[#334e6f] rounded-lg transition"
             title="Print Statement"
           >
             <Printer className="w-4 h-4" />
@@ -137,253 +272,230 @@ const ProfitAndLoss = () => {
         </div>
       </div>
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm">
-          <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Total Sales Revenue</p>
-          <p className="text-2xl font-bold text-slate-900 mt-1">
-            ₹{salesTotalNum.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-          </p>
-          <span className="text-xs text-slate-400 mt-1 block">
-            Direct Income (Ex-Tax){outputGstNum > 0 ? ` • Output GST Tax: ₹${outputGstNum.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` : ''}
-          </span>
-        </div>
+      {/* Main 2-Column Layout: Vertical Statement on Left + Selected Group Breakdown on Right */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        {/* Vertical Profit & Loss Statement */}
+        <div className="lg:col-span-7 bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] p-4 sm:p-5">
+          <div className="border border-[#dce7f4] rounded-xl overflow-hidden">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="bg-[#eaf2fc] border-b border-[#d6e4f5] text-[12.5px] font-semibold text-[#0f2544]">
+                  <th className="py-2.5 px-4">Particulars</th>
+                  <th className="py-2.5 px-4 text-right w-40">Amount (₹)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#edf3fa] text-[13.5px]">
+                {loading && !reportData ? (
+                  <tr>
+                    <td colSpan={2} className="py-12 text-center text-sm text-slate-400">
+                      Calculating Profit &amp; Loss Account…
+                    </td>
+                  </tr>
+                ) : (
+                  <>
+                    {/* Sales Revenue */}
+                    <tr
+                      onClick={() => setSelectedSectionKey('sales')}
+                      className={`cursor-pointer transition ${
+                        selectedSectionKey === 'sales' ? 'tectum-row-selected font-semibold' : 'hover:bg-[#f6faff]'
+                      }`}
+                    >
+                      <td className="py-2.5 px-4 text-[#0f2544]">Sales revenue</td>
+                      <td className="py-2.5 px-4 text-right tabular-nums text-[#0f2544]">
+                        {formatAmount(salesTotalNum)}
+                      </td>
+                    </tr>
 
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm">
-          <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Gross Profit</p>
-          <div className="flex items-baseline gap-2 mt-1">
-            <span className={`text-2xl font-bold ${grossProfitNum >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-              ₹{grossProfitNum.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-            </span>
-            <span className="text-xs font-semibold text-slate-500">({grossMargin}%)</span>
+                    {/* Cost of Goods Sold / Direct Costs */}
+                    <tr
+                      onClick={() => setSelectedSectionKey('direct_costs')}
+                      className={`cursor-pointer transition ${
+                        selectedSectionKey === 'direct_costs' ? 'tectum-row-selected font-semibold' : 'hover:bg-[#f6faff]'
+                      }`}
+                    >
+                      <td className="py-2.5 px-4 text-[#0f2544]">Cost of goods sold</td>
+                      <td className="py-2.5 px-4 text-right tabular-nums text-[#0f2544]">
+                        {formatAmount(cogsNetNum)}
+                      </td>
+                    </tr>
+
+                    {/* Gross Profit / Gross Loss Subtotal */}
+                    <tr
+                      className={
+                        grossProfitNum >= 0
+                          ? 'bg-[#e6f1fe] font-bold text-[#0f2544]'
+                          : 'bg-rose-50 font-bold text-rose-800'
+                      }
+                    >
+                      <td className="py-2.5 px-4">
+                        {grossProfitNum >= 0 ? 'Gross profit' : 'Gross loss'}
+                      </td>
+                      <td className="py-2.5 px-4 text-right tabular-nums">
+                        {formatAmount(grossProfitNum)}
+                      </td>
+                    </tr>
+
+                    {/* Indirect Incomes (when present) */}
+                    {(indirectIncNum !== 0 || (pl?.credit?.indirect_incomes?.ledgers?.length || 0) > 0) && (
+                      <>
+                        <tr
+                          onClick={() => setSelectedSectionKey('indirect_incomes')}
+                          className={`cursor-pointer transition font-semibold ${
+                            selectedSectionKey === 'indirect_incomes'
+                              ? 'tectum-row-selected'
+                              : 'hover:bg-[#f6faff]'
+                          }`}
+                        >
+                          <td className="py-2.5 px-4 text-[#0f2544]">Indirect incomes</td>
+                          <td className="py-2.5 px-4 text-right tabular-nums text-[#0f2544]">
+                            {formatAmount(indirectIncNum)}
+                          </td>
+                        </tr>
+                        {(pl?.credit?.indirect_incomes?.ledgers || []).map((l) => (
+                          <tr
+                            key={`ii-${l.ledger_id}`}
+                            onClick={() => setSelectedSectionKey('indirect_incomes')}
+                            className="cursor-pointer hover:bg-[#f8fbff] text-[#334e6f]"
+                          >
+                            <td className="py-2 pl-9 pr-4 text-[13px]">{l.ledger_name}</td>
+                            <td className="py-2 px-4 text-right tabular-nums text-[13px]">
+                              {formatAmount(l.amount)}
+                            </td>
+                          </tr>
+                        ))}
+                      </>
+                    )}
+
+                    {/* Operating Expenses (Indirect Expenses) */}
+                    <tr
+                      onClick={() => setSelectedSectionKey('indirect_expenses')}
+                      className={`cursor-pointer transition font-semibold ${
+                        selectedSectionKey === 'indirect_expenses'
+                          ? 'tectum-row-selected'
+                          : 'hover:bg-[#f6faff]'
+                      }`}
+                    >
+                      <td className="py-2.5 px-4 text-[#0f2544]">Operating expenses</td>
+                      <td className="py-2.5 px-4 text-right tabular-nums text-[#0f2544]">
+                        {formatAmount(indirectExpNum)}
+                      </td>
+                    </tr>
+
+                    {(pl?.debit?.indirect_expenses?.ledgers || []).length === 0 ? (
+                      <tr>
+                        <td colSpan={2} className="py-2.5 pl-9 pr-4 text-xs text-slate-400 italic">
+                          No operating / indirect expenses recorded in this period.
+                        </td>
+                      </tr>
+                    ) : (
+                      (pl?.debit?.indirect_expenses?.ledgers || []).map((l) => (
+                        <tr
+                          key={`ie-${l.ledger_id}`}
+                          onClick={() => setSelectedSectionKey('indirect_expenses')}
+                          className="cursor-pointer hover:bg-[#f8fbff] text-[#334e6f]"
+                        >
+                          <td className="py-2 pl-9 pr-4 text-[13px]">{l.ledger_name}</td>
+                          <td className="py-2 px-4 text-right tabular-nums text-[13px]">
+                            {formatAmount(l.amount)}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+
+                    {/* Net Profit / Net Loss */}
+                    <tr
+                      className={
+                        netProfitNum >= 0
+                          ? 'bg-[#dfeeff] font-bold text-[#0f2544] text-[15px]'
+                          : 'bg-rose-100/80 font-bold text-rose-900 text-[15px]'
+                      }
+                    >
+                      <td className="py-3 px-4">
+                        {netProfitNum >= 0 ? 'Net profit' : 'Net loss'}
+                      </td>
+                      <td className="py-3 px-4 text-right tabular-nums">
+                        {formatAmount(netProfitNum)}
+                      </td>
+                    </tr>
+                  </>
+                )}
+              </tbody>
+            </table>
           </div>
-          <span className="text-xs text-slate-400 mt-1 block">Trading Gross Margin</span>
         </div>
 
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm">
-          <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Closing Inventory Value</p>
-          <p className="text-2xl font-bold text-slate-900 mt-1">
-            ₹{parseFloat(trading?.credit?.closing_stock?.total || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-          </p>
-          <span className="text-xs text-slate-400 mt-1 block">RM + FG Valuation</span>
-        </div>
-
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm">
-          <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Net Profit / (Loss)</p>
-          <div className="flex items-baseline gap-2 mt-1">
-            <span className={`text-2xl font-bold ${netProfitNum >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>
-              ₹{netProfitNum.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+        {/* Right Panel: Selected Group Breakdown */}
+        <div className="lg:col-span-5 bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-[18px] font-bold text-[#0f2544]">{activeBreakdown.title}</h2>
+            <span className="text-[11px] font-medium text-slate-400">
+              {activeBreakdown.items.length} {activeBreakdown.items.length === 1 ? 'item' : 'items'}
             </span>
-            <span className="text-xs font-semibold text-slate-500">({netMargin}%)</span>
           </div>
-          <span className="text-xs text-slate-400 mt-1 block">Carried to Balance Sheet</span>
+
+          {activeBreakdown.items.length === 0 ? (
+            <div className="py-8 text-center text-xs text-slate-400 border border-dashed border-[#dce7f4] rounded-lg">
+              No ledger entries in {activeBreakdown.title.toLowerCase()} for this period.
+            </div>
+          ) : (
+            <div className="divide-y divide-[#edf3fa]">
+              {activeBreakdown.items.map((item, idx) => {
+                const color = BAR_COLORS[idx % BAR_COLORS.length];
+                const barWidth = Math.max(6, (Math.abs(item.amount || 0) / maxItemAbs) * 100);
+                return (
+                  <div key={item.ledger_id || item.ledger_name} className="py-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-[13.5px]">
+                      <span className="flex items-center gap-2 min-w-0">
+                        <span
+                          className="w-3 h-3 rounded-xs shrink-0"
+                          style={{ backgroundColor: color }}
+                        />
+                        <span className="font-medium text-[#0f2544] truncate">{item.ledger_name}</span>
+                      </span>
+                      <span className="font-semibold text-[#0f2544] tabular-nums shrink-0">
+                        {formatAmount(item.amount)}
+                      </span>
+                    </div>
+                    <div className="h-2.5 w-full rounded-full bg-[#e6f1fe] overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all"
+                        style={{ width: `${barWidth}%`, backgroundColor: color }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {(outputGstNum > 0 || inputGstNum > 0) && (
+            <div className="pt-3 border-t border-[#edf3fa] text-xs text-[#5e7491] flex flex-wrap items-center justify-between gap-2">
+              <span>Duties &amp; Taxes (Excluded from P&amp;L)</span>
+              <span className="tabular-nums font-medium text-[#0f2544]">
+                Output GST: {formatINR(outputGstNum)} · Input GST: {formatINR(inputGstNum)}
+              </span>
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Main Statement (Horizontal T-Shape Trading & P&L) */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Left: Debit Side (Expenses & Outflows) */}
-        <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden flex flex-col justify-between">
-          <div>
-            <div className="bg-slate-50/80 px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Particulars (Debit Side)</span>
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Amount (₹)</span>
-            </div>
-
-            <div className="p-6 space-y-6">
-              {/* SECTION 1: TRADING DEBIT */}
-              <div>
-                <h3 className="text-xs font-bold text-indigo-600 uppercase tracking-wider mb-3">1. Trading Account (Direct Costs)</h3>
-                
-                {/* Opening Stock */}
-                <div className="flex justify-between py-2 border-b border-slate-100 text-sm">
-                  <span className="font-semibold text-slate-700">Opening Stock</span>
-                  <span className="font-mono text-slate-900 font-medium">₹{parseFloat(trading?.debit?.opening_stock || 0).toFixed(2)}</span>
-                </div>
-
-                {/* Purchases */}
-                <div className="py-2 border-b border-slate-100 text-sm">
-                  <div className="flex justify-between font-semibold text-slate-700">
-                    <span>Purchases (Direct)</span>
-                    <span className="font-mono text-slate-900">₹{parseFloat(trading?.debit?.purchases?.total || 0).toFixed(2)}</span>
-                  </div>
-                  {trading?.debit?.purchases?.ledgers?.map(l => (
-                    <div key={l.ledger_id} className="flex justify-between text-xs text-slate-500 pl-4 py-1">
-                      <span>• {l.ledger_name}</span>
-                      <span className="font-mono">₹{parseFloat(l.amount).toFixed(2)}</span>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Direct Expenses */}
-                <div className="py-2 border-b border-slate-100 text-sm">
-                  <div className="flex justify-between font-semibold text-slate-700">
-                    <span>Direct Expenses (Manufacturing / Freight)</span>
-                    <span className="font-mono text-slate-900">₹{parseFloat(trading?.debit?.direct_expenses?.total || 0).toFixed(2)}</span>
-                  </div>
-                  {trading?.debit?.direct_expenses?.ledgers?.map(l => (
-                    <div key={l.ledger_id} className="flex justify-between text-xs text-slate-500 pl-4 py-1">
-                      <span>• {l.ledger_name}</span>
-                      <span className="font-mono">₹{parseFloat(l.amount).toFixed(2)}</span>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Gross Profit c/d (if positive) */}
-                {grossProfitNum >= 0 && (
-                  <div className="flex justify-between py-2 border-b border-slate-200 text-sm bg-emerald-50/50 px-2 rounded-lg font-bold text-emerald-800 mt-2">
-                    <span>Gross Profit c/d</span>
-                    <span className="font-mono">₹{grossProfitNum.toFixed(2)}</span>
-                  </div>
-                )}
-              </div>
-
-              {/* SECTION 2: P&L DEBIT */}
-              <div className="pt-4 border-t border-slate-200">
-                <h3 className="text-xs font-bold text-purple-600 uppercase tracking-wider mb-3">2. Profit & Loss (Indirect Expenses)</h3>
-
-                {/* Gross Loss b/d (if negative) */}
-                {grossProfitNum < 0 && (
-                  <div className="flex justify-between py-2 border-b border-slate-200 text-sm bg-rose-50 px-2 rounded-lg font-bold text-rose-800 mb-2">
-                    <span>Gross Loss b/d</span>
-                    <span className="font-mono">₹{Math.abs(grossProfitNum).toFixed(2)}</span>
-                  </div>
-                )}
-
-                {/* Indirect Expenses */}
-                <div className="py-2 text-sm">
-                  <div className="flex justify-between font-semibold text-slate-700 mb-1">
-                    <span>Indirect Expenses (Admin / Scrap / Rework)</span>
-                    <span className="font-mono text-slate-900">₹{parseFloat(pl?.debit?.indirect_expenses?.total || 0).toFixed(2)}</span>
-                  </div>
-                  {pl?.debit?.indirect_expenses?.ledgers?.length === 0 ? (
-                    <p className="text-xs text-slate-400 italic pl-4">No indirect expenses recorded.</p>
-                  ) : (
-                    pl?.debit?.indirect_expenses?.ledgers?.map(l => (
-                      <div key={l.ledger_id} className="flex justify-between text-xs text-slate-500 pl-4 py-1">
-                        <span>• {l.ledger_name}</span>
-                        <span className="font-mono">₹{parseFloat(l.amount).toFixed(2)}</span>
-                      </div>
-                    ))
-                  )}
-                </div>
-
-                {/* Net Profit (if positive) */}
-                {netProfitNum >= 0 && (
-                  <div className="flex justify-between py-2.5 border border-indigo-200 text-sm bg-indigo-50/70 px-3 rounded-xl font-bold text-indigo-900 mt-4">
-                    <span>Net Profit (Transferred to Capital / Reserves)</span>
-                    <span className="font-mono">₹{netProfitNum.toFixed(2)}</span>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-
-          <div className="bg-slate-50 px-6 py-4 border-t border-slate-200 flex justify-between items-center font-bold text-slate-900">
-            <span className="text-xs uppercase tracking-wider">Total Debit Flow</span>
-            <span className="font-mono text-base">₹{(parseFloat(trading?.debit?.total_debit || 0) + (grossProfitNum >= 0 ? grossProfitNum : 0) + parseFloat(pl?.debit?.total_debit || 0)).toFixed(2)}</span>
-          </div>
-        </div>
-
-        {/* Right: Credit Side (Incomes & Inflows) */}
-        <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden flex flex-col justify-between">
-          <div>
-            <div className="bg-slate-50/80 px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Particulars (Credit Side)</span>
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Amount (₹)</span>
-            </div>
-
-            <div className="p-6 space-y-6">
-              {/* SECTION 1: TRADING CREDIT */}
-              <div>
-                <h3 className="text-xs font-bold text-indigo-600 uppercase tracking-wider mb-3">1. Trading Account (Direct Revenues)</h3>
-
-                {/* Sales */}
-                <div className="py-2 border-b border-slate-100 text-sm">
-                  <div className="flex justify-between font-semibold text-slate-700">
-                    <span>Sales Revenue (Direct Income)</span>
-                    <span className="font-mono text-slate-900">₹{parseFloat(trading?.credit?.sales?.total || 0).toFixed(2)}</span>
-                  </div>
-                  {trading?.credit?.sales?.ledgers?.map(l => (
-                    <div key={l.ledger_id} className="flex justify-between text-xs text-slate-500 pl-4 py-1">
-                      <span>• {l.ledger_name}</span>
-                      <span className="font-mono">₹{parseFloat(l.amount).toFixed(2)}</span>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Closing Stock */}
-                <div className="py-2 border-b border-slate-100 text-sm">
-                  <div className="flex justify-between font-semibold text-slate-700">
-                    <span>Closing Stock (Valuation)</span>
-                    <span className="font-mono text-slate-900">₹{parseFloat(trading?.credit?.closing_stock?.total || 0).toFixed(2)}</span>
-                  </div>
-                  <div className="flex justify-between text-xs text-slate-500 pl-4 py-1">
-                    <span>• Raw Material Inventory Valuation</span>
-                    <span className="font-mono">₹{parseFloat(trading?.credit?.closing_stock?.raw_materials || 0).toFixed(2)}</span>
-                  </div>
-                  <div className="flex justify-between text-xs text-slate-500 pl-4 py-1">
-                    <span>• Finished Goods Inventory Valuation</span>
-                    <span className="font-mono">₹{parseFloat(trading?.credit?.closing_stock?.finished_goods || 0).toFixed(2)}</span>
-                  </div>
-                </div>
-
-                {/* Gross Loss c/d (if negative) */}
-                {grossProfitNum < 0 && (
-                  <div className="flex justify-between py-2 border-b border-slate-200 text-sm bg-rose-50 px-2 rounded-lg font-bold text-rose-800 mt-2">
-                    <span>Gross Loss c/d</span>
-                    <span className="font-mono">₹{Math.abs(grossProfitNum).toFixed(2)}</span>
-                  </div>
-                )}
-              </div>
-
-              {/* SECTION 2: P&L CREDIT */}
-              <div className="pt-4 border-t border-slate-200">
-                <h3 className="text-xs font-bold text-purple-600 uppercase tracking-wider mb-3">2. Profit & Loss (Incomes)</h3>
-
-                {/* Gross Profit b/d */}
-                {grossProfitNum >= 0 && (
-                  <div className="flex justify-between py-2 border-b border-slate-200 text-sm bg-emerald-50/50 px-2 rounded-lg font-bold text-emerald-800 mb-2">
-                    <span>Gross Profit b/d</span>
-                    <span className="font-mono">₹{grossProfitNum.toFixed(2)}</span>
-                  </div>
-                )}
-
-                {/* Indirect Incomes */}
-                <div className="py-2 text-sm">
-                  <div className="flex justify-between font-semibold text-slate-700 mb-1">
-                    <span>Indirect Incomes (Discounts / Scrap Sales)</span>
-                    <span className="font-mono text-slate-900">₹{parseFloat(pl?.credit?.indirect_incomes?.total || 0).toFixed(2)}</span>
-                  </div>
-                  {pl?.credit?.indirect_incomes?.ledgers?.length === 0 ? (
-                    <p className="text-xs text-slate-400 italic pl-4">No indirect incomes recorded.</p>
-                  ) : (
-                    pl?.credit?.indirect_incomes?.ledgers?.map(l => (
-                      <div key={l.ledger_id} className="flex justify-between text-xs text-slate-500 pl-4 py-1">
-                        <span>• {l.ledger_name}</span>
-                        <span className="font-mono">₹{parseFloat(l.amount).toFixed(2)}</span>
-                      </div>
-                    ))
-                  )}
-                </div>
-
-                {/* Net Loss (if negative) */}
-                {netProfitNum < 0 && (
-                  <div className="flex justify-between py-2.5 border border-rose-200 text-sm bg-rose-50 px-3 rounded-xl font-bold text-rose-900 mt-4">
-                    <span>Net Loss (Deducted from Capital)</span>
-                    <span className="font-mono">₹{Math.abs(netProfitNum).toFixed(2)}</span>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-
-          <div className="bg-slate-50 px-6 py-4 border-t border-slate-200 flex justify-between items-center font-bold text-slate-900">
-            <span className="text-xs uppercase tracking-wider">Total Credit Flow</span>
-            <span className="font-mono text-base">₹{(parseFloat(trading?.credit?.total_credit || 0) + parseFloat(pl?.credit?.indirect_incomes?.total || 0) + (grossProfitNum >= 0 ? grossProfitNum : 0)).toFixed(2)}</span>
-          </div>
-        </div>
-      </div>
+      <TectumFooter
+        hints={[
+          { keys: ['↑', '↓'], label: 'Select row' },
+          { keys: ['Shift+E'], label: 'Export' },
+          { keys: ['Shift+D'], label: 'Change date range' },
+          { keys: ['Esc'], label: 'Back to Reports' }
+        ]}
+        rightContent={
+          <button
+            type="button"
+            onClick={() => navigate(homePath)}
+            className="text-xs font-semibold text-[#0b5ed7] hover:underline"
+          >
+            Gateway
+          </button>
+        }
+      />
     </div>
   );
 };

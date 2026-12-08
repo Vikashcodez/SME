@@ -1,6 +1,5 @@
-import React from 'react';
-import FinanceWorkspaceDashboard from '../components/dashboard/FinanceWorkspaceDashboard';
+import TectumGatewayWorkspace from '../components/dashboard/TectumGatewayWorkspace';
 
-const CompanyDashboard = () => <FinanceWorkspaceDashboard mode="company" />;
+const CompanyDashboard = () => <TectumGatewayWorkspace mode="company" />;
 
 export default CompanyDashboard;

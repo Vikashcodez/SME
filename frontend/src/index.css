@@ -1,20 +1,20 @@
 @import "tailwindcss";
 
 :root {
-  --crm-canvas: #f4f7fb;
+  --crm-canvas: #ebf3fc;
   --crm-surface: #ffffff;
-  --crm-surface-subtle: #f8fafd;
-  --crm-ice: #f0f7ff;
-  --crm-ice-strong: #e0f2fe;
-  --crm-border: #e2e8f0;
-  --crm-border-light: #edf2f7;
-  --crm-border-blue: #bae6fd;
-  --crm-primary: #0284c7;
-  --crm-primary-hover: #0369a1;
-  --crm-primary-soft: #eff6ff;
-  --crm-text: #0f172a;
-  --crm-text-secondary: #334155;
-  --crm-text-muted: #64748b;
+  --crm-surface-subtle: #f7fbff;
+  --crm-ice: #eef6ff;
+  --crm-ice-strong: #dfeeff;
+  --crm-border: #d8e5f3;
+  --crm-border-light: #e8f0fa;
+  --crm-border-blue: #bfd7f2;
+  --crm-primary: #1d6ce0;
+  --crm-primary-hover: #1458c2;
+  --crm-primary-soft: #e8f2ff;
+  --crm-text: #0f2544;
+  --crm-text-secondary: #334e6f;
+  --crm-text-muted: #5e7491;
   --crm-sidebar-w: 224px;
 }
 
@@ -67,6 +67,26 @@ body {
   width: calc(100% - var(--crm-sidebar-w, 224px));
   min-width: 0;
   padding-bottom: 30px;
+}
+
+.tectum-workspace-shell .tectum-main-shell {
+  margin-left: 0;
+  width: 100%;
+  padding-bottom: 0;
+}
+
+.tectum-workspace-shell .crm-modal-backdrop,
+.tectum-workspace-shell .crm-content-canvas .fixed.inset-0:not([data-keep-popup="true"]) {
+  bottom: 0 !important;
+}
+
+.tectum-row-selected {
+  background-color: #dfeeff !important;
+  box-shadow: inset 3px 0 0 #1d6ce0;
+}
+
+.tectum-row-selected:hover {
+  background-color: #d6e9ff !important;
 }
 
 .crm-header {

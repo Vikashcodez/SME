@@ -1,62 +1,14 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from './AuthContext';
+import { getAuthorizedCommands } from '../config/gatewayMenu';
 import { Search, ArrowRight, Keyboard, X } from 'lucide-react';
-import toast from 'react-hot-toast';
 
 const TallyKeyboardContext = createContext(null);
 
 export const useTallyKeyboard = () => useContext(TallyKeyboardContext);
 
-const HOTKEY_ROUTES = (prefix, role) => {
-  if (role === 'super_admin') {
-    return [
-      { key: 'H', label: 'Platform Overview', path: '/dashboard', group: 'Platform' },
-      { key: 'C', label: 'Companies Directory', path: '/companies', group: 'Platform' },
-      { key: 'I', label: 'Data Import / Export', path: '/super-admin/data-import-export', group: 'Data' }
-    ];
-  }
-  if (role === 'employee') {
-    return [
-      { key: 'H', label: 'My Workspace', path: '/employee-dashboard', group: 'Desk' },
-      { key: 'P', label: 'Payroll & Form-16', path: '/employee/compliance', group: 'Statutory' }
-    ];
-  }
-  const dashPath = role === 'branch_admin' ? '/branch-dashboard' : '/company-dashboard';
-  const items = [
-    { key: 'H', label: 'Finance Dashboard', path: dashPath, group: 'Gateway' },
-    { key: 'V', label: 'Tally Voucher Entry (All)', path: `${prefix}/voucher-entry`, group: 'Tally' },
-    { key: 'F9', label: 'Purchase / GRN Inward Voucher', path: `${prefix}/voucher-entry?mode=PURCHASE_INWARD`, group: 'F-Key', voucherMode: 'PURCHASE_INWARD' },
-    { key: 'F8', label: 'Sales Outward Voucher', path: `${prefix}/voucher-entry?mode=SALES_OUTWARD`, group: 'F-Key', voucherMode: 'SALES_OUTWARD' },
-    { key: 'F6', label: 'Receipt Voucher', path: `${prefix}/voucher-entry?mode=RECEIPT`, group: 'F-Key', voucherMode: 'RECEIPT' },
-    { key: 'F5', label: 'Payment Voucher', path: `${prefix}/voucher-entry?mode=PAYMENT`, group: 'F-Key', voucherMode: 'PAYMENT' },
-    { key: 'F7', label: 'Journal Voucher', path: `${prefix}/voucher-entry?mode=ACCOUNTING_VOUCHER&acct=JOURNAL`, group: 'F-Key', voucherMode: 'ACCOUNTING_VOUCHER', acct: 'JOURNAL' },
-    { key: 'F4', label: 'Contra Voucher', path: `${prefix}/voucher-entry?mode=ACCOUNTING_VOUCHER&acct=CONTRA`, group: 'F-Key', voucherMode: 'ACCOUNTING_VOUCHER', acct: 'CONTRA' },
-    { key: 'Alt+F7', label: 'Stock In / Out & Mfg Journal', path: `${prefix}/voucher-entry?mode=STOCK_MOVEMENT`, group: 'F-Key', voucherMode: 'STOCK_MOVEMENT' },
-    { key: 'D', label: 'Day Book & Monthly P&L', path: `${prefix}/day-book`, group: 'Accounting' },
-    { key: 'Y', label: 'Financial Year Configuration', path: `${prefix}/financial-year`, group: 'Accounting' },
-    { key: 'L', label: 'Ledgers & Banking', path: `${prefix}/ledger-management`, group: 'Accounting' },
-    { key: 'C', label: 'Chart of Accounts', path: `${prefix}/chart-of-accounts`, group: 'Accounting' },
-    { key: 'T', label: 'Trial Balance', path: `${prefix}/trial-balance`, group: 'Reports' },
-    { key: 'P', label: 'Profit & Loss Account', path: `${prefix}/profit-and-loss`, group: 'Reports' },
-    { key: 'B', label: 'Balance Sheet', path: `${prefix}/balance-sheet`, group: 'Reports' },
-    { key: 'S', label: 'Sales Invoices', path: `${prefix}/sales-invoices`, group: 'Sales' },
-    { key: 'U', label: 'Purchase Bills', path: `${prefix}/purchase-invoices`, group: 'Purchase' },
-    { key: 'R', label: 'Receipts & Settlements', path: `${prefix}/receipts-settlement`, group: 'Cash/Bank' },
-    { key: 'Q', label: 'Quotations & Orders', path: `${prefix}/quotations-orders`, group: 'Sales' },
-    { key: 'M', label: 'Party Master', path: `${prefix}/party-master`, group: 'Masters' },
-    { key: 'N', label: 'Goods Receipt (GRN)', path: `${prefix}/grn`, group: 'Inventory' },
-    { key: 'J', label: 'Stock & Mfg Journal', path: `${prefix}/manufacturing-journal`, group: 'Inventory' },
-    { key: 'K', label: 'Raw Material Master', path: `${prefix}/raw-materials`, group: 'Inventory' },
-    { key: 'O', label: 'Product Master', path: `${prefix}/products`, group: 'Inventory' },
-    { key: 'E', label: 'Staff / Employees', path: `${prefix}/employees`, group: 'HR' },
-    { key: 'I', label: 'Excel Import / Export Hub', path: `${prefix}/data-import-export`, group: 'Data' }
-  ];
-  if (role === 'company_admin') {
-    items.push({ key: 'A', label: 'Branches Master', path: '/branch', group: 'Organization' });
-  }
-  return items;
-};
+const HOTKEY_ROUTES = (role) => getAuthorizedCommands(role);
 
 const isVisible = (el) => {
   if (!el || el.disabled) return false;
@@ -128,7 +80,7 @@ const isTextEntryElement = (el) => {
 export const TallyKeyboardProvider = ({ children }) => {
   const navigate = useNavigate();
   const location = useLocation();
-  const { user, isAuthenticated, isSuperAdmin, isCompanyAdmin, isBranchAdmin } = useAuth();
+  const { isAuthenticated, isSuperAdmin, isCompanyAdmin, isBranchAdmin } = useAuth();
 
   const roleKey = isSuperAdmin
     ? 'super_admin'
@@ -140,7 +92,7 @@ export const TallyKeyboardProvider = ({ children }) => {
 
   const prefix = roleKey === 'branch_admin' ? '/branch' : '';
 
-  const routes = useMemo(() => HOTKEY_ROUTES(prefix, roleKey), [prefix, roleKey]);
+  const routes = useMemo(() => HOTKEY_ROUTES(roleKey), [roleKey]);
 
   // Go-To Command Palette state (Alt+G / G)
   const [goToOpen, setGoToOpen] = useState(false);
@@ -313,6 +265,12 @@ export const TallyKeyboardProvider = ({ children }) => {
 
     const onKeyDown = (e) => {
       const activeEl = document.activeElement;
+      const openCustomOverlay = document.querySelector('[data-tectum-open-overlay="true"]');
+
+      // If a custom Tectum picker / Gateway dropdown is open, let it handle Arrow/Enter/Escape/typing
+      if (openCustomOverlay && ['ArrowDown', 'ArrowUp', 'Enter', 'Escape'].includes(e.key)) {
+        return;
+      }
 
       // 1. Go-To Command Palette (Alt+G)
       if (e.altKey && e.key.toLowerCase() === 'g') {
@@ -568,7 +526,7 @@ export const TallyKeyboardProvider = ({ children }) => {
       }
 
       // 9. Alt + Hotkey (works anywhere) OR Single-Letter Tally Menu Shortcut (when not typing)
-      const isModifierSafe = !e.ctrlKey && !e.metaKey;
+      const isModifierSafe = !e.ctrlKey && !e.metaKey && !e.shiftKey;
       const inEditable = isTextEntryElement(activeEl);
       if (isModifierSafe && e.key.length === 1 && (e.altKey || !inEditable)) {
         const pressed = e.key.toUpperCase();
@@ -577,7 +535,7 @@ export const TallyKeyboardProvider = ({ children }) => {
           setGoToOpen(true);
           return;
         }
-        const routeMatch = routes.find((r) => r.key.length === 1 && r.key === pressed);
+        const routeMatch = routes.find((r) => r.key && r.key.length === 1 && r.key === pressed);
         if (routeMatch) {
           e.preventDefault();
           closeSelectOverlay();
@@ -817,8 +775,8 @@ export const TallyKeyboardProvider = ({ children }) => {
         </div>
       )}
 
-      {/* 3. Authentic Tally Bottom Keyboard Function Bar */}
-      {isAuthenticated && location.pathname !== '/login' && (
+      {/* 3. Authentic Tally Bottom Keyboard Function Bar (SuperAdmin & Employee workspaces) */}
+      {isAuthenticated && location.pathname !== '/login' && (roleKey === 'super_admin' || roleKey === 'employee') && (
         <div
           className="fixed bottom-0 right-0 z-40 h-[30px] bg-[#f0f7ff] border-t border-[#bae6fd] px-3 hidden lg:flex items-center justify-between gap-2 text-[10.5px] text-slate-700 overflow-x-auto"
           style={{ left: 'var(--crm-sidebar-w, 224px)' }}

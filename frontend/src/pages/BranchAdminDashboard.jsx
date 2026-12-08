@@ -1,8 +1,7 @@
-import React from 'react';
-import FinanceWorkspaceDashboard from '../components/dashboard/FinanceWorkspaceDashboard';
+import TectumGatewayWorkspace from '../components/dashboard/TectumGatewayWorkspace';
 
 const BranchAdminDashboard = () => (
-  <FinanceWorkspaceDashboard
+  <TectumGatewayWorkspace
     mode="branch"
     fySectionTitle="Financial Year Configuration"
   />

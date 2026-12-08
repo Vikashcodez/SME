@@ -1,7 +1,10 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { useSearchParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useFinancialYear } from '../../context/FinancialYearContext';
+import TectumBreadcrumb from '../../components/layout/TectumBreadcrumb';
+import TectumFooter from '../../components/layout/TectumFooter';
+import { formatINR, formatAmount, formatDisplayDate } from '../../utils/formatters';
 import {
   sales as salesApi,
   purchases as purchaseApi,
@@ -20,7 +23,6 @@ import {
 } from '../../services/api';
 import toast from 'react-hot-toast';
 import {
-  BookOpen,
   Truck,
   Receipt,
   CreditCard,
@@ -30,18 +32,13 @@ import {
   Plus,
   Trash2,
   RefreshCw,
-  CheckCircle2,
-  FileText,
   Calendar,
   Building2,
-  Wallet,
   Eye,
   X,
-  ArrowDownLeft,
-  ArrowUpRight,
-  Layers,
-  Cpu,
-  Keyboard
+  Search,
+  CornerDownLeft,
+  Package
 } from 'lucide-react';
 
 const VOUCHER_MODES = [
@@ -115,10 +112,214 @@ const NarrationField = ({ value, onChange, label = 'Narration', placeholder = 'B
   </div>
 );
 
+const SalesItemLookup = ({
+  row,
+  productsList,
+  servicesList,
+  isActiveRow,
+  onFocusRow,
+  onSelectItem,
+  inputRef,
+  onAfterSelectFocusQty
+}) => {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [highlightIdx, setHighlightIdx] = useState(0);
+  const wrapRef = useRef(null);
+  const listRef = useRef(null);
+
+  const selectedLabel = useMemo(() => {
+    if (row.item_type === 'SERVICE' && row.service_id) {
+      const srv = servicesList.find((s) => String(s.service_id) === String(row.service_id));
+      return srv ? `${srv.service_name}${srv.service_code ? ` (${srv.service_code})` : ''}` : '';
+    }
+    if (row.product_id) {
+      const prod = productsList.find((p) => String(p.product_id) === String(row.product_id));
+      return prod ? `${prod.product_name}${prod.product_code ? ` (${prod.product_code})` : ''}` : '';
+    }
+    return '';
+  }, [row.item_type, row.service_id, row.product_id, productsList, servicesList]);
+
+  const combinedOptions = useMemo(() => {
+    const prodOpts = productsList.map((p) => ({
+      key: `PROD-${p.product_id}`,
+      item_type: 'PRODUCT',
+      id: String(p.product_id),
+      name: p.product_name || 'Product',
+      code: p.product_code || p.code || '',
+      rate: parseFloat(p.selling_price || p.price || 0),
+      gst: parseFloat(p.gst_rate ?? 18),
+      hsn: p.hsn_code || '',
+      uom: p.unit_of_measure || 'PCS'
+    }));
+    const srvOpts = servicesList.map((s) => ({
+      key: `SRV-${s.service_id}`,
+      item_type: 'SERVICE',
+      id: String(s.service_id),
+      name: s.service_name || 'Service',
+      code: s.service_code || '',
+      rate: parseFloat(s.service_charge || s.selling_price || 0),
+      gst: parseFloat(s.gst_rate ?? 18),
+      hsn: s.sac_code || s.hsn_code || '',
+      uom: s.unit_of_measure || 'HRS'
+    }));
+    const all = [...prodOpts, ...srvOpts];
+    const q = query.trim().toLowerCase();
+    if (!q) return all.slice(0, 30);
+    return all
+      .filter(
+        (o) =>
+          o.name.toLowerCase().includes(q) ||
+          o.code.toLowerCase().includes(q) ||
+          o.item_type.toLowerCase().includes(q)
+      )
+      .slice(0, 30);
+  }, [productsList, servicesList, query]);
+
+  useEffect(() => {
+    const onMouseDown = (e) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    return () => document.removeEventListener('mousedown', onMouseDown);
+  }, []);
+
+  useEffect(() => {
+    if (!open || !listRef.current) return;
+    const active = listRef.current.querySelector('[data-item-active="true"]');
+    if (active) active.scrollIntoView({ block: 'nearest' });
+  }, [highlightIdx, open]);
+
+  const commitOption = (opt) => {
+    if (!opt) return;
+    onSelectItem(opt);
+    setQuery('');
+    setOpen(false);
+    setTimeout(() => onAfterSelectFocusQty?.(), 0);
+  };
+
+  return (
+    <div ref={wrapRef} className="relative">
+      <div
+        className={`flex items-center gap-2 rounded-lg border px-2.5 h-9 transition ${
+          open || isActiveRow
+            ? 'bg-white border-[#1d6ce0] ring-2 ring-[#1d6ce0]/15'
+            : 'bg-white border-transparent hover:border-[#cfddef]'
+        }`}
+      >
+        <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+        <input
+          ref={inputRef}
+          type="text"
+          data-no-tally-enter="true"
+          value={open ? query : selectedLabel || query}
+          placeholder="Search or add item..."
+          onFocus={() => {
+            onFocusRow?.();
+            setOpen(true);
+            setHighlightIdx(0);
+          }}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setOpen(true);
+            setHighlightIdx(0);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              e.stopPropagation();
+              setOpen(true);
+              setHighlightIdx((i) => Math.min(Math.max(0, combinedOptions.length - 1), i + 1));
+            } else if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              e.stopPropagation();
+              setOpen(true);
+              setHighlightIdx((i) => Math.max(0, i - 1));
+            } else if (e.key === 'Enter') {
+              e.preventDefault();
+              e.stopPropagation();
+              if (open && combinedOptions[highlightIdx]) {
+                commitOption(combinedOptions[highlightIdx]);
+              } else if (selectedLabel) {
+                setOpen(false);
+                onAfterSelectFocusQty?.();
+              } else {
+                setOpen(true);
+              }
+            } else if (e.key === 'Escape') {
+              if (open) {
+                e.preventDefault();
+                e.stopPropagation();
+                setOpen(false);
+                setQuery('');
+              }
+            } else if (e.key === 'Tab') {
+              setOpen(false);
+            }
+          }}
+          className="w-full bg-transparent text-[13px] font-medium text-[#0f2544] placeholder:text-slate-400 focus:outline-none"
+        />
+        {row.item_type === 'SERVICE' && row.service_id && (
+          <span className="px-1.5 py-0.5 rounded bg-[#eef6ff] text-[#0b5ed7] text-[10px] font-semibold shrink-0">
+            Service
+          </span>
+        )}
+      </div>
+
+      {open && (
+        <div
+          data-tectum-open-overlay="true"
+          ref={listRef}
+          className="absolute left-0 top-[calc(100%+4px)] w-full min-w-[290px] max-h-60 overflow-y-auto bg-white border border-[#bfd7f2] rounded-xl shadow-[0_10px_28px_rgba(15,37,68,0.12)] z-50 divide-y divide-slate-100"
+        >
+          {combinedOptions.length === 0 ? (
+            <div className="px-3 py-4 text-xs text-slate-400 text-center">
+              No matching products or services.
+            </div>
+          ) : (
+            combinedOptions.map((opt, idx) => {
+              const active = idx === highlightIdx;
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  data-item-active={active ? 'true' : 'false'}
+                  onMouseEnter={() => setHighlightIdx(idx)}
+                  onMouseDown={(ev) => {
+                    ev.preventDefault();
+                    commitOption(opt);
+                  }}
+                  className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 transition ${
+                    active ? 'bg-[#dfeeff] text-[#0b5ed7]' : 'bg-white text-[#0f2544] hover:bg-[#f4f9ff]'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <Package className={`w-4 h-4 mt-0.5 shrink-0 ${active ? 'text-[#0b5ed7]' : 'text-slate-400'}`} />
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-semibold truncate">{opt.name}</div>
+                      <div className="text-[11px] text-slate-500 font-mono truncate">
+                        {opt.code || opt.item_type} · {formatINR(opt.rate)} · GST {opt.gst}%
+                      </div>
+                    </div>
+                  </div>
+                  {active && <CornerDownLeft className="w-3.5 h-3.5 text-[#0b5ed7] shrink-0" />}
+                </button>
+              );
+            })
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
 const VoucherEntry = () => {
-  const { user } = useAuth();
+  const { user, isBranchAdmin } = useAuth();
   const { financialYears, activeFY, switchFinancialYear } = useFinancialYear();
   const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
   const companyId = user?.company_id;
 
   const urlMode = searchParams.get('mode');
@@ -126,8 +327,18 @@ const VoucherEntry = () => {
 
   // Active Tally Voucher Type
   const [activeMode, setActiveMode] = useState(urlMode || 'PURCHASE_INWARD');
-  const [selectedBranchId, setSelectedBranchId] = useState(user?.branch_id || '');
+  const [selectedBranchId, setSelectedBranchId] = useState(() => {
+    if (user?.branch_id) return String(user.branch_id);
+    if (companyId) return localStorage.getItem(`active_branch_id_${companyId}`) || '';
+    return '';
+  });
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const activeFormRef = useRef(null);
+  const salesItemInputRefs = useRef([]);
+  const salesQtyInputRefs = useRef([]);
+  const [activeSalesRowIdx, setActiveSalesRowIdx] = useState(0);
+  const [activePaymentRowIdx, setActivePaymentRowIdx] = useState(0);
 
   // Master Data Lists
   const [branchesList, setBranchesList] = useState([]);
@@ -324,6 +535,36 @@ const VoucherEntry = () => {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+  // Sync active branch changes broadcast from TectumWorkspaceHeader
+  useEffect(() => {
+    const onBranchChange = (ev) => {
+      if (ev.detail?.branchId && !user?.branch_id) {
+        setSelectedBranchId(String(ev.detail.branchId));
+      }
+    };
+    window.addEventListener('tectum:branch-change', onBranchChange);
+    return () => window.removeEventListener('tectum:branch-change', onBranchChange);
+  }, [user?.branch_id]);
+
+  // Ctrl+S / Esc shortcuts for VoucherEntry
+  useEffect(() => {
+    const onShortcut = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        if (activeFormRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (typeof activeFormRef.current.requestSubmit === 'function') {
+            activeFormRef.current.requestSubmit();
+          } else {
+            activeFormRef.current.querySelector('button[type="submit"]')?.click();
+          }
+        }
+      }
+    };
+    window.addEventListener('keydown', onShortcut, true);
+    return () => window.removeEventListener('keydown', onShortcut, true);
   }, []);
 
   // Load Master Data
@@ -560,6 +801,67 @@ const VoucherEntry = () => {
     return { dr: round2(dr), cr: round2(cr), balanced: dr > 0 && Math.abs(dr - cr) < 0.01 };
   }, [acctVoucherForm.lines]);
 
+  const activeBranchLabel = useMemo(() => {
+    const found = branchesList.find((b) => String(b.branch_id) === String(selectedBranchId));
+    return found?.branch_name || user?.branch_name || user?.company_name || 'Branch';
+  }, [branchesList, selectedBranchId, user?.branch_name, user?.company_name]);
+
+  const selectedSalesPartyName = useMemo(() => {
+    const c = customerParties.find((p) => String(p.customer_id) === String(salesForm.customer_id));
+    return c ? (c.party_name || c.trade_name) : '';
+  }, [customerParties, salesForm.customer_id]);
+
+  const selectedPaymentVendorName = useMemo(() => {
+    const s = supplierParties.find(
+      (p) => String(p.vendor_profile_id || p.existing_vendor_id || p.party_id) === String(paymentForm.vendor_id)
+    );
+    return s?.party_name || '';
+  }, [supplierParties, paymentForm.vendor_id]);
+
+  const selectedPaymentAccountLabel = useMemo(() => {
+    if (paymentForm.payment_mode === 'BANK') {
+      const b = bankAccounts.find((x) => String(x.bank_account_id) === String(paymentForm.bank_account_id));
+      return b ? `${b.bank_name}${b.account_number ? ` (${b.account_number})` : ''}` : 'Bank';
+    }
+    const c = cashLedgers.find((x) => String(x.ledger_id) === String(paymentForm.payment_ledger_id));
+    return c ? c.ledger_name : 'Cash in Hand';
+  }, [paymentForm.payment_mode, paymentForm.bank_account_id, paymentForm.payment_ledger_id, bankAccounts, cashLedgers]);
+
+  const paymentAmountNum = useMemo(() => round2(parseFloat(paymentForm.amount) || 0), [paymentForm.amount]);
+
+  const handleDiscardSales = useCallback(() => {
+    setSalesForm((prev) => ({
+      ...prev,
+      customer_id: '',
+      invoice_date: todayStr(),
+      due_date: plusDaysStr(30),
+      freight_charges: 0,
+      other_charges: 0,
+      narration: '',
+      collect_immediately: false,
+      instrument_reference_number: '',
+      items: [
+        { item_type: 'PRODUCT', product_id: '', service_id: '', quantity: 1, unit_rate: 0, unit_of_measure: 'PCS', discount_percentage: 0, tax_rate: 18, hsn_sac_code: '' }
+      ]
+    }));
+    setActiveSalesRowIdx(0);
+    toast.success('Draft cleared');
+  }, []);
+
+  const handleDiscardPayment = useCallback(() => {
+    setPaymentForm((prev) => ({
+      ...prev,
+      vendor_id: '',
+      amount: '',
+      instrument_reference_number: '',
+      payment_date: todayStr(),
+      narration: '',
+      selected_bill_id: ''
+    }));
+    setActivePaymentRowIdx(0);
+    toast.success('Draft cleared');
+  }, []);
+
   // -----------------------------------------------------------------------
   // Submit Handlers (Delegating directly to Existing Domain APIs)
   // -----------------------------------------------------------------------
@@ -649,15 +951,17 @@ const VoucherEntry = () => {
   // Submit F8: Sales Outward
   const handleSubmitSales = async (e) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     if (!salesForm.customer_id) {
-      toast.error('Please select a Customer');
+      toast.error('Please select a Party ledger (Customer)');
       return;
     }
     if (salesForm.items.some(it => !(it.item_type === 'SERVICE' ? it.service_id : it.product_id) || !(parseFloat(it.quantity) > 0))) {
-      toast.error('All items must have a Product/Service and valid quantity.');
+      toast.error('All rows must have a selected Item and a positive quantity.');
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const invRes = await salesApi.createInvoice({
@@ -714,6 +1018,7 @@ const VoucherEntry = () => {
     } catch (err) {
       toast.error(err.response?.data?.message || err.message || 'Failed to create sales voucher');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -763,12 +1068,22 @@ const VoucherEntry = () => {
   // Submit F5: Vendor Payment
   const handleSubmitPayment = async (e) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     const amt = parseFloat(paymentForm.amount);
     if (!paymentForm.vendor_id || !amt || amt <= 0) {
       toast.error('Please select a Supplier and enter a valid Payment Amount.');
       return;
     }
+    if (paymentForm.payment_mode === 'BANK' && !paymentForm.bank_account_id && bankAccounts.length > 0) {
+      toast.error('Please select a Bank Account.');
+      return;
+    }
+    if (paymentForm.payment_mode === 'CASH' && !paymentForm.payment_ledger_id && cashLedgers.length > 0) {
+      toast.error('Please select a Cash Ledger.');
+      return;
+    }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const settleList = paymentForm.selected_bill_id
@@ -794,6 +1109,7 @@ const VoucherEntry = () => {
     } catch (err) {
       toast.error(err.response?.data?.message || 'Failed to record payment');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -900,114 +1216,112 @@ const VoucherEntry = () => {
     }
   };
 
+  const currentModeMeta = VOUCHER_MODES.find((m) => m.id === activeMode) || VOUCHER_MODES[0];
+  const isRedesignedMode = activeMode === 'SALES_OUTWARD' || activeMode === 'PAYMENT';
+  const homePath = isBranchAdmin ? '/branch-dashboard' : '/company-dashboard';
+
   return (
-    <div className="p-3 sm:p-4 max-w-[1580px] mx-auto space-y-3">
-      {/* Header & Workspace Controls */}
-      <div className="bg-white rounded-xl border border-slate-200 p-4">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="p-2 bg-[#eff6ff] text-[#0065ff] rounded-lg border border-blue-100">
-              <BookOpen className="w-5 h-5" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <h1 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight">
-                  Tally Voucher Entry Gateway
-                </h1>
-                <span className="px-2 py-0.5 rounded-full bg-[#eff6ff] text-[#0065ff] border border-blue-200 text-[10.5px] font-bold">
-                  All-in-One Transactions
-                </span>
-              </div>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Record GRN Purchase Inward, Sales Outward, Receipts, Payments, Stock In/Out &amp; Journal Vouchers in one screen.
-              </p>
-            </div>
+    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 space-y-4">
+      {/* Breadcrumb + Title + Compact Mode Switcher */}
+      <div className="space-y-2">
+        <TectumBreadcrumb section="Transactions" />
+
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-center gap-3 flex-wrap">
+            <h1 className="text-[24px] sm:text-[26px] font-bold tracking-tight text-[#0f2544] leading-tight">
+              {activeMode === 'SALES_OUTWARD'
+                ? 'Sales voucher'
+                : activeMode === 'PAYMENT'
+                ? 'Payment voucher'
+                : currentModeMeta.label}
+            </h1>
+            <span className="px-2.5 py-0.5 rounded-md bg-[#dfeeff] text-[#3b669a] text-[12px] font-semibold">
+              {submitting ? 'Saving…' : 'Draft'}
+            </span>
           </div>
 
+          {/* Mode Switcher Strip + Location/FY/Refresh */}
           <div className="flex items-center gap-2 flex-wrap">
-            {financialYears.length > 0 && activeFY && (
-              <div className="flex items-center gap-1.5 bg-[#eff6ff] border border-blue-200 rounded-lg px-2.5 py-1.5 text-xs">
-                <Calendar className="w-3.5 h-3.5 text-[#0065ff]" />
-                <span className="text-[#0065ff] font-semibold">FY:</span>
+            <div className="inline-flex items-center flex-wrap gap-1 bg-white border border-[#d6e2f0] rounded-lg p-1">
+              {VOUCHER_MODES.map((m) => {
+                const active = activeMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setActiveMode(m.id)}
+                    className={`px-2.5 py-1 rounded-md text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition ${
+                      active
+                        ? 'bg-[#1d6ce0] text-white'
+                        : 'text-[#334e6f] hover:bg-[#f0f7ff]'
+                    }`}
+                  >
+                    <span
+                      className={`font-mono text-[10px] px-1 rounded ${
+                        active ? 'bg-white/20 text-white' : 'bg-[#eef5fc] text-[#0b5ed7]'
+                      }`}
+                    >
+                      {m.shortcut}
+                    </span>
+                    <span className="hidden sm:inline">{m.label.replace(' Inward', '').replace(' (Collect)', '').replace(' (Pay)', '')}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {!isRedesignedMode && financialYears.length > 0 && activeFY && (
+              <div className="flex items-center gap-1.5 bg-white border border-[#d6e2f0] rounded-lg px-2.5 h-9 text-xs">
+                <Calendar className="w-3.5 h-3.5 text-[#1d6ce0]" />
                 <select
                   value={String(activeFY.financial_year_id)}
                   onChange={(e) => switchFinancialYear(e.target.value, true)}
-                  className="bg-transparent font-bold text-slate-900 focus:outline-none cursor-pointer"
+                  className="bg-transparent font-semibold text-[#0f2544] focus:outline-none cursor-pointer"
                 >
-                  {financialYears.map(fy => (
+                  {financialYears.map((fy) => (
                     <option key={fy.financial_year_id} value={fy.financial_year_id}>{fy.year_label}</option>
                   ))}
                 </select>
               </div>
             )}
+
             {branchesList.length > 0 && (
-              <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs">
-                <Building2 className="w-3.5 h-3.5 text-slate-500" />
-                <span className="text-slate-400">Location:</span>
+              <div className="flex items-center gap-1.5 bg-white border border-[#d6e2f0] rounded-lg px-2.5 h-9 text-xs">
+                <Building2 className="w-3.5 h-3.5 text-slate-400" />
                 <select
                   value={selectedBranchId}
                   onChange={(e) => setSelectedBranchId(e.target.value)}
-                  className="bg-transparent font-semibold text-slate-700 focus:outline-none"
+                  disabled={Boolean(user?.branch_id)}
+                  className="bg-transparent font-medium text-[#0f2544] focus:outline-none disabled:opacity-80"
+                  aria-label="Voucher branch"
                 >
-                  {branchesList.map(b => (
+                  {branchesList.map((b) => (
                     <option key={b.branch_id} value={b.branch_id}>{b.branch_name}</option>
                   ))}
                 </select>
               </div>
             )}
+
             <button
+              type="button"
               onClick={refreshAll}
-              className="p-2 border border-slate-200 hover:bg-slate-50 rounded-lg text-slate-600 transition"
+              className="w-9 h-9 bg-white border border-[#d6e2f0] hover:bg-[#f0f7ff] rounded-lg text-[#334e6f] flex items-center justify-center transition"
               title="Refresh Masters & Register"
             >
-              <RefreshCw className={`w-4 h-4 ${loadingRegister ? 'animate-spin text-[#0065ff]' : ''}`} />
+              <RefreshCw className={`w-4 h-4 ${loadingRegister ? 'animate-spin text-[#1d6ce0]' : ''}`} />
             </button>
           </div>
-        </div>
-
-        {/* Tally Voucher Type Bar (Function Keys) */}
-        <div className="mt-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-          {VOUCHER_MODES.map((m) => {
-            const Icon = m.icon;
-            const active = activeMode === m.id;
-            return (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => setActiveMode(m.id)}
-                className={`p-2.5 rounded-xl border text-left transition relative overflow-hidden ${
-                  active
-                    ? 'bg-[#0065ff] border-[#0065ff] text-white shadow-sm'
-                    : 'bg-white border-slate-200 hover:bg-[#eff6ff]/60 hover:border-blue-300 text-slate-700'
-                }`}
-              >
-                <div className="flex items-center justify-between mb-1">
-                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
-                    active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'
-                  }`}>
-                    {m.shortcut}
-                  </span>
-                  <Icon className={`w-3.5 h-3.5 ${active ? 'text-white' : 'text-[#0065ff]'}`} />
-                </div>
-                <div className="text-xs font-bold leading-tight truncate">{m.label}</div>
-                <div className={`text-[10px] mt-0.5 truncate ${active ? 'text-blue-100' : 'text-slate-400'}`}>
-                  {m.sublabel}
-                </div>
-              </button>
-            );
-          })}
         </div>
       </div>
 
       {/* ================================================================= */}
       {/* ACTIVE VOUCHER WORKSPACE                                          */}
       {/* ================================================================= */}
-      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+      <div className={isRedesignedMode ? '' : 'bg-white rounded-xl border border-[#d6e2f0] overflow-hidden'}>
         {/* --------------------------------------------------------------- */}
         {/* F9: PURCHASE / GRN INWARD                                       */}
         {/* --------------------------------------------------------------- */}
         {activeMode === 'PURCHASE_INWARD' && (
-          <form onSubmit={handleSubmitPurchase} className="p-4 sm:p-5 space-y-3.5">
+          <form ref={activeFormRef} data-tally-primary="true" onSubmit={handleSubmitPurchase} className="p-4 sm:p-5 space-y-3.5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
               <div>
                 <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
@@ -1380,253 +1694,492 @@ const VoucherEntry = () => {
         )}
 
         {/* --------------------------------------------------------------- */}
-        {/* F8: SALES OUTWARD                                               */}
+        {/* F8: SALES OUTWARD (TectumSME Reference 2-Column Layout)         */}
         {/* --------------------------------------------------------------- */}
         {activeMode === 'SALES_OUTWARD' && (
-          <form onSubmit={handleSubmitSales} className="p-6 space-y-5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
-              <div>
-                <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                  <Receipt className="w-5 h-5 text-indigo-600" />
-                  Sales Outward / Tax Invoice Voucher (F8)
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Bill customer on credit or collect immediately. GST tax is strictly separated into Duties &amp; Taxes Liability, never added to Profit.
-                </p>
-              </div>
-              <label className="flex items-center gap-2 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-xl text-xs font-bold text-emerald-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={salesForm.collect_immediately}
-                  onChange={(e) => setSalesForm({ ...salesForm, collect_immediately: e.target.checked })}
-                  className="rounded accent-emerald-600"
-                />
-                Collect Payment Immediately (Cash / Bank Sale)
-              </label>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Customer *</label>
-                <select
-                  required
-                  value={salesForm.customer_id}
-                  onChange={(e) => setSalesForm({ ...salesForm, customer_id: e.target.value })}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
-                >
-                  <option value="">Select Customer...</option>
-                  {customerParties.map(c => (
-                    <option key={c.customer_id} value={c.customer_id}>{c.party_name || c.trade_name}</option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Invoice Date</label>
-                <input
-                  type="date"
-                  value={salesForm.invoice_date}
-                  onChange={(e) => setSalesForm({ ...salesForm, invoice_date: e.target.value })}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Due Date</label>
-                <input
-                  type="date"
-                  value={salesForm.due_date}
-                  onChange={(e) => setSalesForm({ ...salesForm, due_date: e.target.value })}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Freight / Other Charges (₹)</label>
-                <input
-                  type="number" min="0" step="0.01"
-                  value={salesForm.freight_charges}
-                  onChange={(e) => setSalesForm({ ...salesForm, freight_charges: e.target.value })}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono"
-                />
-              </div>
-            </div>
-
-            {salesForm.collect_immediately && (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-4 bg-emerald-50/50 border border-emerald-200 rounded-xl">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Deposit Mode</label>
+          <form
+            ref={activeFormRef}
+            data-tally-primary="true"
+            onSubmit={handleSubmitSales}
+            className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start"
+          >
+            {/* Main Editor Card */}
+            <div className="lg:col-span-8 bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] p-5 space-y-4">
+              {/* Row 1: Party Ledger & Date */}
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-4">
+                <div className="sm:col-span-7">
+                  <label className="block text-[12.5px] font-semibold text-[#0f2544] mb-1.5">
+                    Party ledger <span className="text-rose-500">*</span>
+                  </label>
                   <select
-                    value={salesForm.payment_mode}
-                    onChange={(e) => setSalesForm({ ...salesForm, payment_mode: e.target.value, instrument_type: e.target.value === 'CASH' ? 'CASH' : 'NEFT' })}
-                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs"
+                    required
+                    value={salesForm.customer_id}
+                    onChange={(e) => setSalesForm({ ...salesForm, customer_id: e.target.value })}
+                    className="w-full h-10 px-3 bg-white border border-[#cfddef] rounded-lg text-[13px] font-medium text-[#0f2544] focus:border-[#1d6ce0] focus:outline-none"
                   >
-                    <option value="BANK">Bank Account</option>
-                    <option value="CASH">Cash in Hand</option>
+                    <option value="">Select Customer...</option>
+                    {customerParties.map((c) => (
+                      <option key={c.customer_id} value={c.customer_id}>
+                        {c.party_name || c.trade_name}
+                      </option>
+                    ))}
                   </select>
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    {salesForm.payment_mode === 'BANK' ? 'Bank Account *' : 'Cash Ledger *'}
+
+                <div className="sm:col-span-5">
+                  <label className="block text-[12.5px] font-semibold text-[#0f2544] mb-1.5">
+                    Date <span className="text-rose-500">*</span>
                   </label>
-                  {salesForm.payment_mode === 'BANK' ? (
-                    <select
-                      value={salesForm.bank_account_id}
-                      onChange={(e) => setSalesForm({ ...salesForm, bank_account_id: e.target.value })}
-                      className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs"
-                    >
-                      {bankAccounts.map(b => <option key={b.bank_account_id} value={b.bank_account_id}>{b.bank_name} - {b.account_number}</option>)}
-                    </select>
-                  ) : (
-                    <select
-                      value={salesForm.payment_ledger_id}
-                      onChange={(e) => setSalesForm({ ...salesForm, payment_ledger_id: e.target.value })}
-                      className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs"
-                    >
-                      {cashLedgers.map(c => <option key={c.ledger_id} value={c.ledger_id}>{c.ledger_name}</option>)}
-                    </select>
-                  )}
+                  <div className="relative flex items-center">
+                    <Calendar className="w-4 h-4 text-slate-400 absolute left-3 pointer-events-none" />
+                    <input
+                      type="date"
+                      required
+                      value={salesForm.invoice_date}
+                      onChange={(e) => setSalesForm({ ...salesForm, invoice_date: e.target.value })}
+                      className="w-full h-10 pl-9 pr-3 bg-white border border-[#cfddef] rounded-lg text-[13px] font-medium text-[#0f2544] focus:border-[#1d6ce0] focus:outline-none"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Editable Item Grid */}
+              <div className="border border-[#dce7f4] rounded-xl overflow-visible">
+                <div className="overflow-x-auto overflow-y-visible">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-[#eaf2fc] border-b border-[#d6e4f5] text-[12px] font-semibold text-[#233b5b]">
+                        <th className="py-2.5 px-3 min-w-[230px]">Item</th>
+                        <th className="py-2.5 px-2.5 w-20 text-right">Qty</th>
+                        <th className="py-2.5 px-2.5 w-28 text-right">Rate</th>
+                        <th className="py-2.5 px-2 w-18 text-right">Disc %</th>
+                        <th className="py-2.5 px-2 w-18 text-right">GST %</th>
+                        <th className="py-2.5 px-3 w-28 text-right">Amount</th>
+                        <th className="py-2.5 px-2 w-10"></th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#edf3fa] text-[13px]">
+                      {salesForm.items.map((row, idx) => {
+                        const lineTaxable = round2(
+                          (parseFloat(row.quantity) || 0) *
+                            (parseFloat(row.unit_rate) || 0) *
+                            (1 - (parseFloat(row.discount_percentage) || 0) / 100)
+                        );
+                        const lineTax = round2(lineTaxable * ((parseFloat(row.tax_rate) || 0) / 100));
+                        const lineTotal = round2(lineTaxable + lineTax);
+                        const isActiveRow = idx === activeSalesRowIdx;
+
+                        return (
+                          <tr
+                            key={idx}
+                            onClick={() => setActiveSalesRowIdx(idx)}
+                            className={`transition ${isActiveRow ? 'bg-[#f8fbff]' : 'bg-white'}`}
+                          >
+                            <td className="p-2">
+                              <SalesItemLookup
+                                row={row}
+                                productsList={productsList}
+                                servicesList={servicesList}
+                                isActiveRow={isActiveRow}
+                                onFocusRow={() => setActiveSalesRowIdx(idx)}
+                                inputRef={(el) => {
+                                  salesItemInputRefs.current[idx] = el;
+                                }}
+                                onAfterSelectFocusQty={() => {
+                                  const qtyEl = salesQtyInputRefs.current[idx];
+                                  if (qtyEl) {
+                                    qtyEl.focus();
+                                    qtyEl.select?.();
+                                  }
+                                }}
+                                onSelectItem={(opt) => {
+                                  const next = [...salesForm.items];
+                                  next[idx] = {
+                                    ...next[idx],
+                                    item_type: opt.item_type,
+                                    product_id: opt.item_type === 'PRODUCT' ? opt.id : '',
+                                    service_id: opt.item_type === 'SERVICE' ? opt.id : '',
+                                    unit_rate: opt.rate,
+                                    tax_rate: opt.gst,
+                                    hsn_sac_code: opt.hsn,
+                                    unit_of_measure: opt.uom
+                                  };
+                                  setSalesForm({ ...salesForm, items: next });
+                                }}
+                              />
+                            </td>
+                            <td className="p-2">
+                              <input
+                                ref={(el) => {
+                                  salesQtyInputRefs.current[idx] = el;
+                                }}
+                                type="number"
+                                min="0.01"
+                                step="0.01"
+                                required
+                                value={row.quantity}
+                                onFocus={() => setActiveSalesRowIdx(idx)}
+                                onChange={(e) => {
+                                  const n = [...salesForm.items];
+                                  n[idx].quantity = e.target.value;
+                                  setSalesForm({ ...salesForm, items: n });
+                                }}
+                                className="w-full h-9 px-2 bg-white border border-[#dbe6f3] rounded-lg text-right tabular-nums text-[13px] font-medium text-[#0f2544] focus:border-[#1d6ce0] focus:outline-none"
+                              />
+                            </td>
+                            <td className="p-2">
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                value={row.unit_rate}
+                                onFocus={() => setActiveSalesRowIdx(idx)}
+                                onChange={(e) => {
+                                  const n = [...salesForm.items];
+                                  n[idx].unit_rate = e.target.value;
+                                  setSalesForm({ ...salesForm, items: n });
+                                }}
+                                className="w-full h-9 px-2 bg-white border border-[#dbe6f3] rounded-lg text-right tabular-nums text-[13px] font-medium text-[#0f2544] focus:border-[#1d6ce0] focus:outline-none"
+                              />
+                            </td>
+                            <td className="p-2">
+                              <input
+                                type="number"
+                                min="0"
+                                max="100"
+                                step="0.01"
+                                value={row.discount_percentage}
+                                onFocus={() => setActiveSalesRowIdx(idx)}
+                                onChange={(e) => {
+                                  const n = [...salesForm.items];
+                                  n[idx].discount_percentage = e.target.value;
+                                  setSalesForm({ ...salesForm, items: n });
+                                }}
+                                className="w-full h-9 px-2 bg-white border border-[#dbe6f3] rounded-lg text-right tabular-nums text-[12.5px] text-[#0f2544] focus:border-[#1d6ce0] focus:outline-none"
+                              />
+                            </td>
+                            <td className="p-2">
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                value={row.tax_rate}
+                                onFocus={() => setActiveSalesRowIdx(idx)}
+                                onChange={(e) => {
+                                  const n = [...salesForm.items];
+                                  n[idx].tax_rate = e.target.value;
+                                  setSalesForm({ ...salesForm, items: n });
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && idx === salesForm.items.length - 1) {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    const nextIdx = salesForm.items.length;
+                                    setSalesForm((prev) => ({
+                                      ...prev,
+                                      items: [
+                                        ...prev.items,
+                                        { item_type: 'PRODUCT', product_id: '', service_id: '', quantity: 1, unit_rate: 0, unit_of_measure: 'PCS', discount_percentage: 0, tax_rate: 18, hsn_sac_code: '' }
+                                      ]
+                                    }));
+                                    setActiveSalesRowIdx(nextIdx);
+                                    setTimeout(() => salesItemInputRefs.current[nextIdx]?.focus(), 20);
+                                  }
+                                }}
+                                className="w-full h-9 px-2 bg-white border border-[#dbe6f3] rounded-lg text-right tabular-nums text-[12.5px] text-[#0f2544] focus:border-[#1d6ce0] focus:outline-none"
+                              />
+                            </td>
+                            <td className="p-2 text-right font-semibold tabular-nums text-[#0f2544] whitespace-nowrap">
+                              {formatINR(lineTotal)}
+                            </td>
+                            <td className="p-2 text-center">
+                              {salesForm.items.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSalesForm({
+                                      ...salesForm,
+                                      items: salesForm.items.filter((_, i) => i !== idx)
+                                    })
+                                  }
+                                  className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition"
+                                  title="Remove item row"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="px-3 py-2 bg-[#f8fbff] border-t border-[#edf3fa] flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextIdx = salesForm.items.length;
+                      setSalesForm({
+                        ...salesForm,
+                        items: [
+                          ...salesForm.items,
+                          { item_type: 'PRODUCT', product_id: '', service_id: '', quantity: 1, unit_rate: 0, unit_of_measure: 'PCS', discount_percentage: 0, tax_rate: 18, hsn_sac_code: '' }
+                        ]
+                      });
+                      setActiveSalesRowIdx(nextIdx);
+                      setTimeout(() => salesItemInputRefs.current[nextIdx]?.focus(), 20);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white border border-[#d6e2f0] hover:border-[#1d6ce0] text-[12px] font-semibold text-[#0b5ed7] transition"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add item row
+                  </button>
+                  <span className="text-[11px] text-slate-500">
+                    GST is posted separately to Duties &amp; Taxes Liability
+                  </span>
+                </div>
+              </div>
+
+              {/* Additional Supported Sales Fields: Due Date, Freight, Other, Immediate Collection, Narration */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                <div>
+                  <label className="block text-[11.5px] font-semibold text-[#334e6f] mb-1">Due date</label>
+                  <input
+                    type="date"
+                    value={salesForm.due_date}
+                    onChange={(e) => setSalesForm({ ...salesForm, due_date: e.target.value })}
+                    className="w-full h-9 px-2.5 bg-[#f8fbff] border border-[#d6e2f0] rounded-lg text-xs text-[#0f2544] focus:bg-white focus:border-[#1d6ce0] focus:outline-none"
+                  />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Ref / UTR Number</label>
+                  <label className="block text-[11.5px] font-semibold text-[#334e6f] mb-1">Freight charges (₹)</label>
                   <input
-                    type="text"
-                    value={salesForm.instrument_reference_number}
-                    onChange={(e) => setSalesForm({ ...salesForm, instrument_reference_number: e.target.value })}
-                    placeholder="Optional"
-                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-mono"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={salesForm.freight_charges}
+                    onChange={(e) => setSalesForm({ ...salesForm, freight_charges: e.target.value })}
+                    className="w-full h-9 px-2.5 bg-[#f8fbff] border border-[#d6e2f0] rounded-lg text-xs text-right tabular-nums text-[#0f2544] focus:bg-white focus:border-[#1d6ce0] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11.5px] font-semibold text-[#334e6f] mb-1">Other charges (₹)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={salesForm.other_charges}
+                    onChange={(e) => setSalesForm({ ...salesForm, other_charges: e.target.value })}
+                    className="w-full h-9 px-2.5 bg-[#f8fbff] border border-[#d6e2f0] rounded-lg text-xs text-right tabular-nums text-[#0f2544] focus:bg-white focus:border-[#1d6ce0] focus:outline-none"
                   />
                 </div>
               </div>
-            )}
 
-            {/* Sales Line Items Table */}
-            <div className="border border-slate-200 rounded-xl overflow-x-auto">
-              <table className="w-full text-xs text-left">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                  <tr>
-                    <th className="p-2.5 w-28">Type</th>
-                    <th className="p-2.5">Product / Service *</th>
-                    <th className="p-2.5 w-20 text-right">Qty *</th>
-                    <th className="p-2.5 w-28 text-right">Rate (₹)</th>
-                    <th className="p-2.5 w-20 text-right">Disc %</th>
-                    <th className="p-2.5 w-24 text-right">GST %</th>
-                    <th className="p-2.5 w-28 text-right">Total</th>
-                    <th className="p-2.5 w-10"></th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {salesForm.items.map((row, idx) => {
-                    const lineTaxable = round2((parseFloat(row.quantity) || 0) * (parseFloat(row.unit_rate) || 0) * (1 - (parseFloat(row.discount_percentage) || 0) / 100));
-                    const lineTax = round2(lineTaxable * ((parseFloat(row.tax_rate) || 0) / 100));
-                    return (
-                      <tr key={idx}>
-                        <td className="p-2">
-                          <select
-                            value={row.item_type}
-                            onChange={(e) => {
-                              const next = [...salesForm.items];
-                              next[idx] = { ...next[idx], item_type: e.target.value, product_id: '', service_id: '', unit_rate: 0 };
-                              setSalesForm({ ...salesForm, items: next });
-                            }}
-                            className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-semibold"
-                          >
-                            <option value="PRODUCT">Product</option>
-                            <option value="SERVICE">Service</option>
-                          </select>
-                        </td>
-                        <td className="p-2">
-                          {row.item_type === 'SERVICE' ? (
-                            <select
-                              required
-                              value={row.service_id}
-                              onChange={(e) => {
-                                const srv = servicesList.find(s => String(s.service_id) === String(e.target.value));
-                                const next = [...salesForm.items];
-                                next[idx] = { ...next[idx], service_id: e.target.value, unit_rate: parseFloat(srv?.service_charge || srv?.selling_price || 0), tax_rate: parseFloat(srv?.gst_rate ?? 18) };
-                                setSalesForm({ ...salesForm, items: next });
-                              }}
-                              className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"
-                            >
-                              <option value="">Select Service...</option>
-                              {servicesList.map(s => <option key={s.service_id} value={s.service_id}>{s.service_name}</option>)}
-                            </select>
-                          ) : (
-                            <select
-                              required
-                              value={row.product_id}
-                              onChange={(e) => {
-                                const prod = productsList.find(p => String(p.product_id) === String(e.target.value));
-                                const next = [...salesForm.items];
-                                next[idx] = { ...next[idx], product_id: e.target.value, unit_rate: parseFloat(prod?.selling_price || 0), tax_rate: parseFloat(prod?.gst_rate ?? 18) };
-                                setSalesForm({ ...salesForm, items: next });
-                              }}
-                              className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"
-                            >
-                              <option value="">Select Product...</option>
-                              {productsList.map(p => <option key={p.product_id} value={p.product_id}>{p.product_name} ({p.product_code})</option>)}
-                            </select>
-                          )}
-                        </td>
-                        <td className="p-2">
-                          <input type="number" min="0.01" step="0.01" required value={row.quantity} onChange={(e) => { const n = [...salesForm.items]; n[idx].quantity = e.target.value; setSalesForm({ ...salesForm, items: n }); }} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono" />
-                        </td>
-                        <td className="p-2">
-                          <input type="number" min="0" step="0.01" value={row.unit_rate} onChange={(e) => { const n = [...salesForm.items]; n[idx].unit_rate = e.target.value; setSalesForm({ ...salesForm, items: n }); }} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono" />
-                        </td>
-                        <td className="p-2">
-                          <input type="number" min="0" max="100" step="0.01" value={row.discount_percentage} onChange={(e) => { const n = [...salesForm.items]; n[idx].discount_percentage = e.target.value; setSalesForm({ ...salesForm, items: n }); }} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono" />
-                        </td>
-                        <td className="p-2">
-                          <input type="number" min="0" step="0.01" value={row.tax_rate} onChange={(e) => { const n = [...salesForm.items]; n[idx].tax_rate = e.target.value; setSalesForm({ ...salesForm, items: n }); }} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-right font-mono" />
-                        </td>
-                        <td className="p-2 text-right font-bold font-mono text-slate-900">
-                          ₹{(lineTaxable + lineTax).toFixed(2)}
-                        </td>
-                        <td className="p-2 text-center">
-                          {salesForm.items.length > 1 && (
-                            <button type="button" onClick={() => setSalesForm({ ...salesForm, items: salesForm.items.filter((_, i) => i !== idx) })} className="p-1 text-rose-500 hover:bg-rose-50 rounded">
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
+                <div className="sm:col-span-7">
+                  <label className="block text-[11.5px] font-semibold text-[#334e6f] mb-1">Narration</label>
+                  <input
+                    type="text"
+                    value={salesForm.narration || ''}
+                    onChange={(e) => setSalesForm({ ...salesForm, narration: e.target.value })}
+                    placeholder="Being goods / services sold to customer..."
+                    className="w-full h-9 px-3 bg-[#f8fbff] border border-[#d6e2f0] rounded-lg text-xs text-[#0f2544] focus:bg-white focus:border-[#1d6ce0] focus:outline-none"
+                  />
+                </div>
+                <div className="sm:col-span-5 sm:pt-5">
+                  <label className="flex items-center gap-2 bg-[#f0f7ff] border border-[#bfd7f2] px-3 h-9 rounded-lg text-xs font-semibold text-[#0b5ed7] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={salesForm.collect_immediately}
+                      onChange={(e) => setSalesForm({ ...salesForm, collect_immediately: e.target.checked })}
+                      className="rounded accent-[#1d6ce0]"
+                    />
+                    <span className="truncate">Collect payment immediately</span>
+                  </label>
+                </div>
+              </div>
 
-            <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-              <button
-                type="button"
-                onClick={() => setSalesForm({
-                  ...salesForm,
-                  items: [...salesForm.items, { item_type: 'PRODUCT', product_id: '', service_id: '', quantity: 1, unit_rate: 0, unit_of_measure: 'PCS', discount_percentage: 0, tax_rate: 18, hsn_sac_code: '' }]
-                })}
-                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold inline-flex items-center gap-1"
-              >
-                <Plus className="w-3.5 h-3.5" /> Add Item Row
-              </button>
+              {salesForm.collect_immediately && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 bg-[#f0f7ff] border border-[#bfd7f2] rounded-xl">
+                  <div>
+                    <label className="block text-[11.5px] font-semibold text-[#334e6f] mb-1">Deposit Mode</label>
+                    <select
+                      value={salesForm.payment_mode}
+                      onChange={(e) =>
+                        setSalesForm({
+                          ...salesForm,
+                          payment_mode: e.target.value,
+                          instrument_type: e.target.value === 'CASH' ? 'CASH' : 'NEFT'
+                        })
+                      }
+                      className="w-full h-9 px-2.5 bg-white border border-[#cfddef] rounded-lg text-xs"
+                    >
+                      <option value="BANK">Bank Account</option>
+                      <option value="CASH">Cash in Hand</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-semibold text-[#334e6f] mb-1">
+                      {salesForm.payment_mode === 'BANK' ? 'Bank Account *' : 'Cash Ledger *'}
+                    </label>
+                    {salesForm.payment_mode === 'BANK' ? (
+                      <select
+                        value={salesForm.bank_account_id}
+                        onChange={(e) => setSalesForm({ ...salesForm, bank_account_id: e.target.value })}
+                        className="w-full h-9 px-2.5 bg-white border border-[#cfddef] rounded-lg text-xs"
+                      >
+                        {bankAccounts.map((b) => (
+                          <option key={b.bank_account_id} value={b.bank_account_id}>
+                            {b.bank_name} - {b.account_number}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <select
+                        value={salesForm.payment_ledger_id}
+                        onChange={(e) => setSalesForm({ ...salesForm, payment_ledger_id: e.target.value })}
+                        className="w-full h-9 px-2.5 bg-white border border-[#cfddef] rounded-lg text-xs"
+                      >
+                        {cashLedgers.map((c) => (
+                          <option key={c.ledger_id} value={c.ledger_id}>
+                            {c.ledger_name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-semibold text-[#334e6f] mb-1">Ref / UTR Number</label>
+                    <input
+                      type="text"
+                      value={salesForm.instrument_reference_number}
+                      onChange={(e) => setSalesForm({ ...salesForm, instrument_reference_number: e.target.value })}
+                      placeholder="Optional"
+                      className="w-full h-9 px-2.5 bg-white border border-[#cfddef] rounded-lg text-xs font-mono"
+                    />
+                  </div>
+                </div>
+              )}
 
-              <div className="flex flex-wrap items-center gap-4 bg-indigo-50/70 border border-indigo-100 px-4 py-2.5 rounded-xl text-xs">
-                <div><span className="text-slate-500">Ex-Tax Revenue (Profit):</span> <strong className="font-mono text-emerald-700">₹{(salesTotals.taxable + salesTotals.freight + salesTotals.other).toFixed(2)}</strong></div>
-                <div><span className="text-slate-500">Output GST (Tax Liability):</span> <strong className="font-mono text-amber-700">₹{salesTotals.totalTax.toFixed(2)}</strong></div>
-                <div><span className="text-slate-500">Invoice Total:</span> <strong className="font-mono text-indigo-700 text-sm">₹{salesTotals.net.toFixed(2)}</strong></div>
+              {/* Bottom Controls + Keyboard Hints */}
+              <div className="pt-3 border-t border-[#edf3fa] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3 text-[12px] text-slate-500">
+                  <span className="inline-flex items-center gap-1.5">
+                    <kbd className="px-1.5 py-0.5 rounded bg-[#f8fbff] border border-[#d6e2f0] text-[#0f2544] font-mono text-[11px] font-semibold">Tab</kbd>
+                    Next field
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <kbd className="px-1.5 py-0.5 rounded bg-[#f8fbff] border border-[#d6e2f0] text-[#0f2544] font-mono text-[11px] font-semibold">Enter</kbd>
+                    Pick item / Next
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <kbd className="px-1.5 py-0.5 rounded bg-[#f8fbff] border border-[#d6e2f0] text-[#0f2544] font-mono text-[11px] font-semibold">Esc</kbd>
+                    Close picker
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2.5 justify-end">
+                  <button
+                    type="button"
+                    onClick={handleDiscardSales}
+                    disabled={submitting}
+                    className="h-9 px-4 bg-white border border-[#cfddef] hover:bg-[#f4f9ff] text-[#0f2544] rounded-lg text-[13px] font-semibold transition disabled:opacity-50"
+                  >
+                    Discard
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="h-9 px-4 bg-[#1d6ce0] hover:bg-[#1458c2] text-white rounded-lg text-[13px] font-semibold inline-flex items-center gap-2 shadow-xs transition disabled:opacity-50"
+                  >
+                    <span>
+                      {submitting
+                        ? 'Saving voucher…'
+                        : salesForm.collect_immediately
+                        ? 'Save & collect'
+                        : 'Save voucher'}
+                    </span>
+                    <kbd className="px-1.5 py-0.5 rounded bg-white/20 text-white font-mono text-[11px] font-semibold">
+                      Ctrl S
+                    </kbd>
+                  </button>
+                </div>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
-              <NarrationField
-                value={salesForm.narration}
-                onChange={(val) => setSalesForm({ ...salesForm, narration: val })}
-                placeholder="Being goods / services sold to customer..."
-              />
-              <div className="flex justify-end">
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50"
-                >
-                  {submitting ? 'Posting Sales Voucher...' : (salesForm.collect_immediately ? 'Post Sales & Collect Immediately' : 'Post Sales Outward Invoice')}
-                </button>
+            {/* Right Column: Voucher Summary */}
+            <div className="lg:col-span-4 bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] p-5 space-y-4">
+              <h2 className="text-[16px] font-bold text-[#0f2544]">Voucher summary</h2>
+
+              <div className="space-y-2.5 text-[13px] pb-3.5 border-b border-[#edf3fa]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#5e7491]">Voucher type</span>
+                  <span className="font-medium text-[#0f2544]">Sales voucher</span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#5e7491]">Branch</span>
+                  <span className="font-medium text-[#0f2544] truncate max-w-[180px]">{activeBranchLabel}</span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#5e7491]">Party ledger</span>
+                  <span className="font-medium text-[#0f2544] truncate max-w-[180px]">
+                    {selectedSalesPartyName || '—'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#5e7491]">Date</span>
+                  <span className="font-medium text-[#0f2544] tabular-nums">
+                    {formatDisplayDate(salesForm.invoice_date)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-2 text-[13px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#5e7491]">Subtotal (Ex-tax)</span>
+                  <span className="font-medium text-[#0f2544] tabular-nums">
+                    {formatINR(salesTotals.taxable)}
+                  </span>
+                </div>
+                {(salesTotals.freight > 0 || salesTotals.other > 0) && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#5e7491]">Freight &amp; other</span>
+                    <span className="font-medium text-[#0f2544] tabular-nums">
+                      {formatINR(round2(salesTotals.freight + salesTotals.other))}
+                    </span>
+                  </div>
+                )}
+                {salesTotals.isIntra ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#5e7491]">CGST</span>
+                      <span className="font-medium text-[#0f2544] tabular-nums">{formatINR(salesTotals.cgst)}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#5e7491]">SGST</span>
+                      <span className="font-medium text-[#0f2544] tabular-nums">{formatINR(salesTotals.sgst)}</span>
+                    </div>
+                  </>
+                ) : (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#5e7491]">IGST</span>
+                    <span className="font-medium text-[#0f2544] tabular-nums">{formatINR(salesTotals.igst)}</span>
+                  </div>
+                )}
+                {Math.abs(salesTotals.roundOff) >= 0.005 && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#5e7491]">Round off</span>
+                    <span className="font-medium text-[#0f2544] tabular-nums">{formatINR(salesTotals.roundOff)}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-[#dfeeff] rounded-lg px-3.5 py-2.5 flex items-center justify-between">
+                <span className="text-[14px] font-bold text-[#0f2544]">Total</span>
+                <span className="text-[16px] font-bold text-[#0f2544] tabular-nums">
+                  {formatINR(salesTotals.net)}
+                </span>
               </div>
             </div>
           </form>
@@ -1636,7 +2189,7 @@ const VoucherEntry = () => {
         {/* F6: RECEIPT (MONEY COLLECTION)                                  */}
         {/* --------------------------------------------------------------- */}
         {activeMode === 'RECEIPT' && (
-          <form onSubmit={handleSubmitReceipt} className="p-6 space-y-5">
+          <form ref={activeFormRef} data-tally-primary="true" onSubmit={handleSubmitReceipt} className="p-6 space-y-5">
             <div className="border-b border-slate-100 pb-4">
               <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
                 <DollarSign className="w-5 h-5 text-emerald-600" />
@@ -1789,140 +2342,417 @@ const VoucherEntry = () => {
         )}
 
         {/* --------------------------------------------------------------- */}
-        {/* F5: PAYMENT (VENDOR OUTWARD SETTLEMENT)                         */}
+        {/* F5: PAYMENT (TectumSME Reference 2-Column Layout)               */}
         {/* --------------------------------------------------------------- */}
         {activeMode === 'PAYMENT' && (
-          <form onSubmit={handleSubmitPayment} className="p-6 space-y-5">
-            <div className="border-b border-slate-100 pb-4">
-              <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                <CreditCard className="w-5 h-5 text-amber-600" />
-                Payment Voucher — Supplier Settlement (F5)
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Pay suppliers against Purchase Bills or on account via Bank or Cash.
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-              <div className="space-y-4">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Supplier *</label>
-                  <select
-                    required
-                    value={paymentForm.vendor_id}
-                    onChange={(e) => setPaymentForm({ ...paymentForm, vendor_id: e.target.value, selected_bill_id: '' })}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
-                  >
-                    <option value="">Select Supplier...</option>
-                    {supplierParties.map(s => (
-                      <option key={s.party_id} value={s.vendor_profile_id || s.existing_vendor_id || s.party_id}>{s.party_name}</option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Amount (₹) *</label>
-                  <input type="number" min="0.01" step="0.01" required value={paymentForm.amount} onChange={(e) => setPaymentForm({ ...paymentForm, amount: e.target.value })} placeholder="0.00" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold font-mono" />
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <button type="button" onClick={() => setPaymentForm({ ...paymentForm, payment_mode: 'BANK', instrument_type: 'NEFT' })} className={`py-2 rounded-xl text-xs font-semibold border ${paymentForm.payment_mode === 'BANK' ? 'bg-indigo-50 border-indigo-300 text-indigo-700' : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
-                    Bank Account
-                  </button>
-                  <button type="button" onClick={() => setPaymentForm({ ...paymentForm, payment_mode: 'CASH', instrument_type: 'CASH' })} className={`py-2 rounded-xl text-xs font-semibold border ${paymentForm.payment_mode === 'CASH' ? 'bg-emerald-50 border-emerald-300 text-emerald-700' : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
-                    Cash in Hand
-                  </button>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Pay From Account *</label>
-                  {paymentForm.payment_mode === 'BANK' ? (
-                    <select value={paymentForm.bank_account_id} onChange={(e) => setPaymentForm({ ...paymentForm, bank_account_id: e.target.value })} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs">
-                      {bankAccounts.map(b => <option key={b.bank_account_id} value={b.bank_account_id}>{b.bank_name} (Bal: ₹{parseFloat(b.current_balance || 0).toFixed(2)})</option>)}
+          <div className="space-y-4">
+            <form
+              ref={activeFormRef}
+              data-tally-primary="true"
+              onSubmit={handleSubmitPayment}
+              className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start"
+            >
+              {/* Left Main Editor Card */}
+              <div className="lg:col-span-8 bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] p-5 space-y-4">
+                {/* Payment Account & Date */}
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-4">
+                  <div className="sm:col-span-7">
+                    <label className="block text-[12.5px] font-semibold text-[#0f2544] mb-1.5">
+                      Payment account <span className="text-rose-500">*</span>
+                    </label>
+                    <select
+                      value={
+                        paymentForm.payment_mode === 'BANK'
+                          ? `BANK:${paymentForm.bank_account_id}`
+                          : `CASH:${paymentForm.payment_ledger_id}`
+                      }
+                      onChange={(e) => {
+                        const [modePart, idPart] = String(e.target.value).split(':');
+                        if (modePart === 'CASH') {
+                          setPaymentForm({
+                            ...paymentForm,
+                            payment_mode: 'CASH',
+                            instrument_type: 'CASH',
+                            payment_ledger_id: idPart || ''
+                          });
+                        } else {
+                          setPaymentForm({
+                            ...paymentForm,
+                            payment_mode: 'BANK',
+                            instrument_type: paymentForm.instrument_type === 'CASH' ? 'NEFT' : paymentForm.instrument_type,
+                            bank_account_id: idPart || ''
+                          });
+                        }
+                      }}
+                      className="w-full h-10 px-3 bg-white border border-[#cfddef] rounded-lg text-[13px] font-medium text-[#0f2544] focus:border-[#1d6ce0] focus:outline-none"
+                    >
+                      {bankAccounts.length > 0 ? (
+                        <optgroup label="Bank Accounts">
+                          {bankAccounts.map((b) => (
+                            <option key={`bank-${b.bank_account_id}`} value={`BANK:${b.bank_account_id}`}>
+                              {b.bank_name}{b.account_number ? ` · ${b.account_number}` : ''} (Bal: {formatINR(b.current_balance || 0)})
+                            </option>
+                          ))}
+                        </optgroup>
+                      ) : (
+                        <option value="BANK:">Bank Account</option>
+                      )}
+                      {cashLedgers.length > 0 ? (
+                        <optgroup label="Cash in Hand">
+                          {cashLedgers.map((c) => (
+                            <option key={`cash-${c.ledger_id}`} value={`CASH:${c.ledger_id}`}>
+                              {c.ledger_name} (Bal: {formatINR(c.current_balance || 0)})
+                            </option>
+                          ))}
+                        </optgroup>
+                      ) : (
+                        <option value="CASH:">Cash in Hand</option>
+                      )}
                     </select>
-                  ) : (
-                    <select value={paymentForm.payment_ledger_id} onChange={(e) => setPaymentForm({ ...paymentForm, payment_ledger_id: e.target.value })} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs">
-                      {cashLedgers.map(c => <option key={c.ledger_id} value={c.ledger_id}>{c.ledger_name} (Bal: ₹{parseFloat(c.current_balance || 0).toFixed(2)})</option>)}
-                    </select>
-                  )}
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Date</label>
-                    <input type="date" value={paymentForm.payment_date} onChange={(e) => setPaymentForm({ ...paymentForm, payment_date: e.target.value })} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs" />
                   </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">UTR / Ref</label>
-                    <input type="text" value={paymentForm.instrument_reference_number} onChange={(e) => setPaymentForm({ ...paymentForm, instrument_reference_number: e.target.value })} placeholder="Ref #" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono" />
-                  </div>
-                </div>
-                <NarrationField
-                  value={paymentForm.narration}
-                  onChange={(val) => setPaymentForm({ ...paymentForm, narration: val })}
-                  placeholder="Being payment made against supplier bill..."
-                />
-              </div>
 
-              <div className="lg:col-span-2 space-y-4">
-                <div className="border border-slate-200 rounded-xl overflow-hidden">
-                  <div className="bg-slate-50 px-4 py-2.5 border-b border-slate-200 text-xs font-bold text-slate-700">
-                    Outstanding Supplier Bills (Auto FIFO if none selected)
-                  </div>
-                  {unpaidPurchaseBills.length === 0 ? (
-                    <div className="p-8 text-center text-xs text-slate-400">
-                      {paymentForm.vendor_id ? 'No pending unpaid bills for this supplier.' : 'Select a supplier to view unpaid bills.'}
+                  <div className="sm:col-span-5">
+                    <label className="block text-[12.5px] font-semibold text-[#0f2544] mb-1.5">
+                      Date <span className="text-rose-500">*</span>
+                    </label>
+                    <div className="relative flex items-center">
+                      <Calendar className="w-4 h-4 text-slate-400 absolute left-3 pointer-events-none" />
+                      <input
+                        type="date"
+                        required
+                        value={paymentForm.payment_date}
+                        onChange={(e) => setPaymentForm({ ...paymentForm, payment_date: e.target.value })}
+                        className="w-full h-10 pl-9 pr-3 bg-white border border-[#cfddef] rounded-lg text-[13px] font-medium text-[#0f2544] focus:border-[#1d6ce0] focus:outline-none"
+                      />
                     </div>
-                  ) : (
-                    <table className="w-full text-xs text-left">
-                      <thead className="bg-slate-50/70 text-slate-500 border-b border-slate-200">
-                        <tr>
-                          <th className="p-2.5 w-8">Select</th>
-                          <th className="p-2.5">Bill #</th>
-                          <th className="p-2.5 text-right">Bill Total</th>
-                          <th className="p-2.5 text-right">Due</th>
+                  </div>
+                </div>
+
+                {/* Particulars Debit / Credit Table */}
+                <div className="border border-[#dce7f4] rounded-xl overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="bg-[#eaf2fc] border-b border-[#d6e4f5] text-[12px] font-semibold text-[#233b5b]">
+                          <th className="py-2.5 px-3.5">Particulars</th>
+                          <th className="py-2.5 px-3.5 w-36 text-right">Debit ₹</th>
+                          <th className="py-2.5 px-3.5 w-36 text-right">Credit ₹</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {unpaidPurchaseBills.map(b => {
-                          const isSel = String(paymentForm.selected_bill_id) === String(b.purchase_invoice_id);
-                          return (
-                            <tr key={b.purchase_invoice_id} className={isSel ? 'bg-amber-50/50' : ''}>
-                              <td className="p-2.5">
-                                <input
-                                  type="radio"
-                                  name="tally-pay-bill"
-                                  checked={isSel}
-                                  onChange={() => setPaymentForm({
-                                    ...paymentForm,
-                                    selected_bill_id: String(b.purchase_invoice_id),
-                                    amount: paymentForm.amount || String(parseFloat(b.outstanding_amount || 0))
-                                  })}
-                                  className="accent-amber-600"
-                                />
-                              </td>
-                              <td className="p-2.5 font-mono font-bold text-slate-800">{b.supplier_invoice_number}</td>
-                              <td className="p-2.5 text-right font-mono">₹{parseFloat(b.net_total_amount || 0).toFixed(2)}</td>
-                              <td className="p-2.5 text-right font-mono font-bold text-rose-600">₹{parseFloat(b.outstanding_amount || 0).toFixed(2)}</td>
-                            </tr>
-                          );
-                        })}
+                      <tbody className="divide-y divide-[#edf3fa] text-[13px]">
+                        {/* Row 1: Supplier Debit Ledger */}
+                        <tr
+                          onClick={() => setActivePaymentRowIdx(0)}
+                          className={activePaymentRowIdx === 0 ? 'tectum-row-selected' : 'bg-white'}
+                        >
+                          <td className="p-2.5 pl-3.5">
+                            <select
+                              required
+                              value={paymentForm.vendor_id}
+                              onFocus={() => setActivePaymentRowIdx(0)}
+                              onChange={(e) =>
+                                setPaymentForm({
+                                  ...paymentForm,
+                                  vendor_id: e.target.value,
+                                  selected_bill_id: ''
+                                })
+                              }
+                              className="w-full h-9 px-2.5 bg-white/90 border border-[#cfddef] rounded-lg text-[13px] font-medium text-[#0f2544] focus:border-[#1d6ce0] focus:outline-none"
+                            >
+                              <option value="">Select Supplier / Party ledger...</option>
+                              {supplierParties.map((s) => (
+                                <option
+                                  key={s.party_id}
+                                  value={s.vendor_profile_id || s.existing_vendor_id || s.party_id}
+                                >
+                                  {s.party_name}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                          <td className="p-2.5">
+                            <input
+                              type="number"
+                              min="0.01"
+                              step="0.01"
+                              required
+                              value={paymentForm.amount}
+                              onFocus={() => setActivePaymentRowIdx(0)}
+                              onChange={(e) => setPaymentForm({ ...paymentForm, amount: e.target.value })}
+                              placeholder="0.00"
+                              className="w-full h-9 px-2.5 bg-white border border-[#cfddef] rounded-lg text-right tabular-nums text-[13px] font-semibold text-[#0f2544] focus:border-[#1d6ce0] focus:outline-none"
+                            />
+                          </td>
+                          <td className="p-2.5 pr-3.5 text-right text-slate-400 tabular-nums">—</td>
+                        </tr>
+
+                        {/* Row 2: Derived Balancing Bank / Cash Credit Entry */}
+                        <tr
+                          onClick={() => setActivePaymentRowIdx(1)}
+                          className={activePaymentRowIdx === 1 ? 'tectum-row-selected' : 'bg-white'}
+                        >
+                          <td className="py-3 px-3.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-[#0f2544]">{selectedPaymentAccountLabel}</span>
+                              <span className="px-2 py-0.5 rounded bg-[#f0f7ff] border border-[#bfd7f2] text-[#0b5ed7] text-[10.5px] font-semibold shrink-0">
+                                Auto-derived
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-3 px-3.5 text-right text-slate-400 tabular-nums">—</td>
+                          <td className="py-3 px-3.5 text-right font-medium text-[#0f2544] tabular-nums">
+                            {formatAmount(paymentAmountNum, { dashIfZero: true })}
+                          </td>
+                        </tr>
                       </tbody>
+                      <tfoot>
+                        <tr className="bg-[#f4f8fd] border-t border-[#d6e4f5] font-bold text-[#0f2544] text-[13px]">
+                          <td className="py-2.5 px-3.5">Total</td>
+                          <td className="py-2.5 px-3.5 text-right tabular-nums">
+                            {formatAmount(paymentAmountNum)}
+                          </td>
+                          <td className="py-2.5 px-3.5 text-right tabular-nums">
+                            {formatAmount(paymentAmountNum)}
+                          </td>
+                        </tr>
+                      </tfoot>
                     </table>
-                  )}
+                  </div>
                 </div>
 
-                <div className="flex justify-end">
-                  <button type="submit" disabled={submitting} className="px-6 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50">
-                    {submitting ? 'Posting Payment...' : 'Post Payment Voucher'}
-                  </button>
+                {/* Instrument Type & UTR Reference + Optional Pending Bill Allocation */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11.5px] font-semibold text-[#334e6f] mb-1">
+                      Instrument / Mode
+                    </label>
+                    <select
+                      value={paymentForm.instrument_type}
+                      onChange={(e) => setPaymentForm({ ...paymentForm, instrument_type: e.target.value })}
+                      className="w-full h-9 px-2.5 bg-[#f8fbff] border border-[#d6e2f0] rounded-lg text-xs font-medium text-[#0f2544]"
+                    >
+                      {paymentForm.payment_mode === 'CASH' ? (
+                        <option value="CASH">CASH</option>
+                      ) : (
+                        <>
+                          <option value="NEFT">NEFT</option>
+                          <option value="RTGS">RTGS</option>
+                          <option value="IMPS">IMPS</option>
+                          <option value="UPI">UPI</option>
+                          <option value="CHEQUE">CHEQUE</option>
+                        </>
+                      )}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-semibold text-[#334e6f] mb-1">
+                      UTR / Reference #
+                    </label>
+                    <input
+                      type="text"
+                      value={paymentForm.instrument_reference_number}
+                      onChange={(e) =>
+                        setPaymentForm({ ...paymentForm, instrument_reference_number: e.target.value })
+                      }
+                      placeholder="UTR / Cheque / Ref #"
+                      className="w-full h-9 px-2.5 bg-[#f8fbff] border border-[#d6e2f0] rounded-lg text-xs font-mono text-[#0f2544] focus:bg-white focus:border-[#1d6ce0] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {unpaidPurchaseBills.length > 0 && (
+                  <div className="border border-[#dce7f4] rounded-xl overflow-hidden">
+                    <div className="bg-[#f4f8fd] px-3.5 py-2 border-b border-[#dce7f4] flex items-center justify-between text-xs font-semibold text-[#233b5b]">
+                      <span>Settle Outstanding Supplier Bills (Auto FIFO if none selected)</span>
+                      {paymentForm.selected_bill_id && (
+                        <button
+                          type="button"
+                          onClick={() => setPaymentForm({ ...paymentForm, selected_bill_id: '' })}
+                          className="text-[11px] text-[#0b5ed7] hover:underline"
+                        >
+                          Clear bill pick
+                        </button>
+                      )}
+                    </div>
+                    <div className="max-h-40 overflow-y-auto">
+                      <table className="w-full text-xs text-left">
+                        <thead className="bg-[#f8fbff] text-slate-500 border-b border-[#edf3fa]">
+                          <tr>
+                            <th className="py-2 px-3 w-8">Pick</th>
+                            <th className="py-2 px-3">Bill #</th>
+                            <th className="py-2 px-3 text-right">Bill Total</th>
+                            <th className="py-2 px-3 text-right">Due</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#edf3fa]">
+                          {unpaidPurchaseBills.map((b) => {
+                            const isSel = String(paymentForm.selected_bill_id) === String(b.purchase_invoice_id);
+                            return (
+                              <tr key={b.purchase_invoice_id} className={isSel ? 'bg-[#e8f2ff]' : 'bg-white'}>
+                                <td className="py-2 px-3">
+                                  <input
+                                    type="radio"
+                                    name="tally-pay-bill"
+                                    checked={isSel}
+                                    onChange={() =>
+                                      setPaymentForm({
+                                        ...paymentForm,
+                                        selected_bill_id: String(b.purchase_invoice_id),
+                                        amount: paymentForm.amount || String(parseFloat(b.outstanding_amount || 0))
+                                      })
+                                    }
+                                    className="accent-[#1d6ce0]"
+                                  />
+                                </td>
+                                <td className="py-2 px-3 font-mono font-semibold text-[#0f2544]">
+                                  {b.supplier_invoice_number}
+                                </td>
+                                <td className="py-2 px-3 text-right tabular-nums">
+                                  {formatINR(b.net_total_amount || 0)}
+                                </td>
+                                <td className="py-2 px-3 text-right tabular-nums font-semibold text-rose-600">
+                                  {formatINR(b.outstanding_amount || 0)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {/* Narration */}
+                <div>
+                  <label className="block text-[12.5px] font-semibold text-[#0f2544] mb-1.5">Narration</label>
+                  <textarea
+                    rows={2}
+                    value={paymentForm.narration}
+                    onChange={(e) => setPaymentForm({ ...paymentForm, narration: e.target.value })}
+                    placeholder="Being payment made against supplier bill..."
+                    className="w-full px-3 py-2 bg-white border border-[#cfddef] rounded-lg text-[13px] text-[#0f2544] focus:border-[#1d6ce0] focus:outline-none resize-none"
+                  />
+                </div>
+
+                {/* Bottom Controls + Keyboard Hints */}
+                <div className="pt-3 border-t border-[#edf3fa] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-3 text-[12px] text-slate-500">
+                    <span className="inline-flex items-center gap-1.5">
+                      <kbd className="px-1.5 py-0.5 rounded bg-[#f8fbff] border border-[#d6e2f0] text-[#0f2544] font-mono text-[11px] font-semibold">Tab</kbd>
+                      Next field
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <kbd className="px-1.5 py-0.5 rounded bg-[#f8fbff] border border-[#d6e2f0] text-[#0f2544] font-mono text-[11px] font-semibold">Enter</kbd>
+                      Next / Pick
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <kbd className="px-1.5 py-0.5 rounded bg-[#f8fbff] border border-[#d6e2f0] text-[#0f2544] font-mono text-[11px] font-semibold">Esc</kbd>
+                      Clear / Back
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2.5 justify-end">
+                    <button
+                      type="button"
+                      onClick={handleDiscardPayment}
+                      disabled={submitting}
+                      className="h-9 px-4 bg-white border border-[#cfddef] hover:bg-[#f4f9ff] text-[#0f2544] rounded-lg text-[13px] font-semibold transition disabled:opacity-50"
+                    >
+                      Discard
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="h-9 px-4 bg-[#1d6ce0] hover:bg-[#1458c2] text-white rounded-lg text-[13px] font-semibold inline-flex items-center gap-2 shadow-xs transition disabled:opacity-50"
+                    >
+                      <span>{submitting ? 'Saving voucher…' : 'Save voucher'}</span>
+                      <kbd className="px-1.5 py-0.5 rounded bg-white/20 text-white font-mono text-[11px] font-semibold">
+                        Ctrl S
+                      </kbd>
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
-          </form>
+
+              {/* Right Column: Voucher Summary */}
+              <div className="lg:col-span-4 bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] p-5 space-y-4">
+                <h2 className="text-[16px] font-bold text-[#0f2544]">Voucher summary</h2>
+
+                <div className="space-y-2.5 text-[13px] pb-3.5 border-b border-[#edf3fa]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#5e7491]">
+                      {paymentForm.payment_mode === 'CASH' ? 'Cash payment' : 'Bank payment'}
+                    </span>
+                    <span className="font-semibold text-[#0f2544] tabular-nums">
+                      {formatINR(paymentAmountNum)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#5e7491]">Payment account</span>
+                    <span className="font-medium text-[#0f2544] truncate max-w-[180px]">
+                      {selectedPaymentAccountLabel}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#5e7491]">Supplier ledger</span>
+                    <span className="font-medium text-[#0f2544] truncate max-w-[180px]">
+                      {selectedPaymentVendorName || '—'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#5e7491]">Date</span>
+                    <span className="font-medium text-[#0f2544] tabular-nums">
+                      {formatDisplayDate(paymentForm.payment_date)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#5e7491]">Debit total</span>
+                    <span className="font-medium text-[#0f2544] tabular-nums">
+                      {formatINR(paymentAmountNum)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#5e7491]">Credit total</span>
+                    <span className="font-medium text-[#0f2544] tabular-nums">
+                      {formatINR(paymentAmountNum)}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="bg-[#dfeeff] rounded-lg px-3.5 py-2.5 flex items-center justify-between">
+                  <span className="text-[14px] font-bold text-[#0f2544]">Difference</span>
+                  <span className="text-[16px] font-bold text-[#0f2544] tabular-nums">
+                    {formatINR(0)}
+                  </span>
+                </div>
+              </div>
+            </form>
+
+            <TectumFooter
+              hints={[
+                { keys: ['Ctrl+S'], label: 'Save voucher' },
+                { keys: ['F8'], label: 'Sales' },
+                { keys: ['F9'], label: 'Purchase' },
+                { keys: ['Esc'], label: 'Back to Gateway' }
+              ]}
+              rightContent={
+                <button
+                  type="button"
+                  onClick={() => navigate(homePath)}
+                  className="text-xs font-semibold text-[#0b5ed7] hover:underline"
+                >
+                  Back to Gateway
+                </button>
+              }
+            />
+          </div>
         )}
 
         {/* --------------------------------------------------------------- */}
         {/* Alt+F7: STOCK INWARD / OUTWARD & MANUFACTURING JOURNAL         */}
         {/* --------------------------------------------------------------- */}
         {activeMode === 'STOCK_MOVEMENT' && (
-          <form onSubmit={handleSubmitStock} className="p-6 space-y-5">
+          <form ref={activeFormRef} data-tally-primary="true" onSubmit={handleSubmitStock} className="p-6 space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
               <div>
                 <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
@@ -2060,7 +2890,7 @@ const VoucherEntry = () => {
         {/* F7 / F4: ACCOUNTING DOUBLE-ENTRY JOURNAL / CONTRA               */}
         {/* --------------------------------------------------------------- */}
         {activeMode === 'ACCOUNTING_VOUCHER' && (
-          <form onSubmit={handleSubmitAccountingVoucher} className="p-6 space-y-5">
+          <form ref={activeFormRef} data-tally-primary="true" onSubmit={handleSubmitAccountingVoucher} className="p-6 space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
               <div>
                 <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">

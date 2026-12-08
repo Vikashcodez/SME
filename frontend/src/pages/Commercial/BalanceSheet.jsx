@@ -1,25 +1,29 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useFinancialYear } from '../../context/FinancialYearContext';
 import { accounting as accountingApi } from '../../services/api';
+import TectumBreadcrumb from '../../components/layout/TectumBreadcrumb';
+import TectumFooter from '../../components/layout/TectumFooter';
+import { formatINR, formatAmount, formatDisplayDate, downloadCsv } from '../../utils/formatters';
 import toast from 'react-hot-toast';
 import {
-  Scale,
   Calendar,
   CalendarRange,
   RefreshCw,
   Printer,
-  CheckCircle2,
+  Download,
   AlertTriangle,
-  Building,
-  Layers,
-  ArrowRight
+  ChevronDown,
+  ChevronRight
 } from 'lucide-react';
 
 const BalanceSheet = () => {
-  const { user } = useAuth();
+  const { user, isBranchAdmin } = useAuth();
   const { financialYears, activeFY, switchFinancialYear, getDefaultRangeForFY } = useFinancialYear();
+  const navigate = useNavigate();
   const companyId = user?.company_id;
+  const homePath = isBranchAdmin ? '/branch-dashboard' : '/company-dashboard';
 
   const [asOnDate, setAsOnDate] = useState(() => getDefaultRangeForFY().asOnDate);
   useEffect(() => {
@@ -27,10 +31,15 @@ const BalanceSheet = () => {
       setAsOnDate(getDefaultRangeForFY(activeFY).asOnDate);
     }
   }, [activeFY?.financial_year_id]);
+
   const [loading, setLoading] = useState(false);
   const [reportData, setReportData] = useState(null);
+  const [expandedKeys, setExpandedKeys] = useState({});
+  const [selectedRowKey, setSelectedRowKey] = useState('capital_and_reserves');
 
-  const fetchBalanceSheet = async () => {
+  const dateInputRef = useRef(null);
+
+  const fetchBalanceSheet = useCallback(async () => {
     if (!companyId) return;
     try {
       setLoading(true);
@@ -38,357 +47,406 @@ const BalanceSheet = () => {
         company_id: companyId,
         as_on_date: asOnDate
       });
-      setReportData(res.data.data);
+      setReportData(res.data?.data || null);
     } catch (err) {
       console.error(err);
       toast.error('Failed to load Balance Sheet');
     } finally {
       setLoading(false);
     }
-  };
+  }, [companyId, asOnDate]);
 
   useEffect(() => {
     fetchBalanceSheet();
-  }, [companyId, asOnDate]);
+  }, [fetchBalanceSheet]);
 
   const liabilities = reportData?.liabilities;
   const assets = reportData?.assets;
   const summary = reportData?.summary;
 
+  const toggleExpand = useCallback((key) => {
+    setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+
+  const equityLiabilityRows = useMemo(() => {
+    if (!liabilities) return [];
+    const currentLiabSubLedgers = [
+      ...(liabilities.current_liabilities?.sundry_creditors?.ledgers || []),
+      ...(liabilities.current_liabilities?.duties_and_taxes?.ledgers || []),
+      ...(liabilities.current_liabilities?.other_liabilities?.ledgers || [])
+    ];
+    const rows = [
+      {
+        key: 'capital_and_reserves',
+        label: 'Capital & reserves',
+        amount: parseFloat(liabilities.capital_and_reserves?.total || 0),
+        ledgers: liabilities.capital_and_reserves?.ledgers || []
+      },
+      {
+        key: 'profit_and_loss',
+        label: parseFloat(liabilities.profit_and_loss?.total || 0) >= 0 ? 'Current year profit' : 'Current year loss',
+        amount: parseFloat(liabilities.profit_and_loss?.total || 0),
+        ledgers: []
+      },
+      {
+        key: 'loans_and_borrowings',
+        label: 'Loans & borrowings',
+        amount: parseFloat(liabilities.loans_and_borrowings?.total || 0),
+        ledgers: liabilities.loans_and_borrowings?.ledgers || [],
+        hideIfZero: true
+      },
+      {
+        key: 'sundry_creditors',
+        label: 'Trade payables (Sundry creditors)',
+        amount: parseFloat(liabilities.current_liabilities?.sundry_creditors?.total || 0),
+        ledgers: liabilities.current_liabilities?.sundry_creditors?.ledgers || []
+      },
+      {
+        key: 'duties_and_taxes',
+        label: 'Duties & taxes',
+        amount: parseFloat(liabilities.current_liabilities?.duties_and_taxes?.total || 0),
+        ledgers: liabilities.current_liabilities?.duties_and_taxes?.ledgers || [],
+        hideIfZero: true
+      },
+      {
+        key: 'other_liabilities',
+        label: 'Other current liabilities',
+        amount: parseFloat(liabilities.current_liabilities?.other_liabilities?.total || 0),
+        ledgers: liabilities.current_liabilities?.other_liabilities?.ledgers || [],
+        hideIfZero: currentLiabSubLedgers.length === 0
+      }
+    ];
+    return rows.filter((r) => !r.hideIfZero || Math.abs(r.amount) >= 0.005 || r.ledgers.length > 0);
+  }, [liabilities]);
+
+  const assetRows = useMemo(() => {
+    if (!assets) return [];
+    const bankAndCashAmount =
+      (parseFloat(assets.current_assets?.bank_accounts?.total || 0) || 0) +
+      (parseFloat(assets.current_assets?.cash_in_hand?.total || 0) || 0);
+    const bankAndCashLedgers = [
+      ...(assets.current_assets?.bank_accounts?.ledgers || []),
+      ...(assets.current_assets?.cash_in_hand?.ledgers || [])
+    ];
+
+    const stockLedgers = [
+      {
+        ledger_id: 'rm-stock',
+        ledger_name: 'Raw material inventory',
+        amount: assets.current_assets?.stock_in_hand?.raw_material_valuation || 0
+      },
+      {
+        ledger_id: 'fg-stock',
+        ledger_name: 'Finished goods inventory',
+        amount: assets.current_assets?.stock_in_hand?.finished_goods_valuation || 0
+      }
+    ].filter((s) => parseFloat(s.amount || 0) !== 0);
+
+    const rows = [
+      {
+        key: 'fixed_assets',
+        label: 'Fixed assets & equipment',
+        amount: parseFloat(assets.fixed_assets?.total || 0),
+        ledgers: assets.fixed_assets?.ledgers || []
+      },
+      {
+        key: 'investments',
+        label: 'Investments',
+        amount: parseFloat(assets.investments?.total || 0),
+        ledgers: assets.investments?.ledgers || [],
+        hideIfZero: true
+      },
+      {
+        key: 'stock_in_hand',
+        label: 'Inventory (Stock-in-hand)',
+        amount: parseFloat(assets.current_assets?.stock_in_hand?.total || 0),
+        ledgers: stockLedgers
+      },
+      {
+        key: 'sundry_debtors',
+        label: 'Trade receivables (Sundry debtors)',
+        amount: parseFloat(assets.current_assets?.sundry_debtors?.total || 0),
+        ledgers: assets.current_assets?.sundry_debtors?.ledgers || []
+      },
+      {
+        key: 'bank_and_cash',
+        label: 'Bank and cash',
+        amount: bankAndCashAmount,
+        ledgers: bankAndCashLedgers
+      },
+      {
+        key: 'other_assets',
+        label: 'Other current assets',
+        amount: parseFloat(assets.current_assets?.other_assets?.total || 0),
+        ledgers: assets.current_assets?.other_assets?.ledgers || [],
+        hideIfZero: true
+      }
+    ];
+    return rows.filter((r) => !r.hideIfZero || Math.abs(r.amount) >= 0.005 || r.ledgers.length > 0);
+  }, [assets]);
+
+  const allRowKeys = useMemo(
+    () => [...equityLiabilityRows.map((r) => r.key), ...assetRows.map((r) => r.key)],
+    [equityLiabilityRows, assetRows]
+  );
+
+  const handleExport = useCallback(() => {
+    const headers = ['Side', 'Account Group / Ledger', 'Amount (INR)'];
+    const rows = [
+      ...equityLiabilityRows.flatMap((r) => [
+        ['Equity and Liabilities', r.label, r.amount.toFixed(2)],
+        ...r.ledgers.map((l) => ['Equity and Liabilities', `  ${l.ledger_name}`, parseFloat(l.amount || 0).toFixed(2)])
+      ]),
+      ['Equity and Liabilities', 'Total Equity and Liabilities', parseFloat(liabilities?.total || 0).toFixed(2)],
+      ...assetRows.flatMap((r) => [
+        ['Assets', r.label, r.amount.toFixed(2)],
+        ...r.ledgers.map((l) => ['Assets', `  ${l.ledger_name}`, parseFloat(l.amount || 0).toFixed(2)])
+      ]),
+      ['Assets', 'Total Assets', parseFloat(assets?.total || 0).toFixed(2)]
+    ];
+    downloadCsv(`balance-sheet-${asOnDate}.csv`, headers, rows);
+    toast.success('Balance Sheet exported');
+  }, [equityLiabilityRows, assetRows, liabilities?.total, assets?.total, asOnDate]);
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (document.querySelector('[data-tectum-open-overlay="true"]')) return;
+      const activeEl = document.activeElement;
+      const inInput = activeEl && ['INPUT', 'SELECT', 'TEXTAREA'].includes(activeEl.tagName);
+
+      if (e.key === 'ArrowDown' && !inInput && allRowKeys.length > 0) {
+        e.preventDefault();
+        const idx = allRowKeys.indexOf(selectedRowKey);
+        setSelectedRowKey(allRowKeys[(idx + 1) % allRowKeys.length]);
+      } else if (e.key === 'ArrowUp' && !inInput && allRowKeys.length > 0) {
+        e.preventDefault();
+        const idx = allRowKeys.indexOf(selectedRowKey);
+        setSelectedRowKey(allRowKeys[(idx - 1 + allRowKeys.length) % allRowKeys.length]);
+      } else if (e.key === 'Enter' && !inInput && selectedRowKey) {
+        e.preventDefault();
+        toggleExpand(selectedRowKey);
+      } else if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toUpperCase() === 'E' && !inInput) {
+        e.preventDefault();
+        handleExport();
+      } else if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toUpperCase() === 'D' && !inInput) {
+        e.preventDefault();
+        dateInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [allRowKeys, selectedRowKey, toggleExpand, handleExport]);
+
+  const renderPanelRows = (rows) => {
+    if (loading && !reportData) {
+      return (
+        <div className="py-12 text-center text-sm text-slate-400">
+          Calculating Balance Sheet…
+        </div>
+      );
+    }
+    if (rows.length === 0) {
+      return (
+        <div className="py-12 text-center text-sm text-slate-400">
+          No account balances recorded as at {formatDisplayDate(asOnDate)}.
+        </div>
+      );
+    }
+    return (
+      <div className="divide-y divide-[#edf3fa]">
+        {rows.map((r) => {
+          const isSelected = selectedRowKey === r.key;
+          const isExpanded = Boolean(expandedKeys[r.key]);
+          const hasLedgers = r.ledgers && r.ledgers.length > 0;
+          return (
+            <div key={r.key}>
+              <div
+                onClick={() => {
+                  setSelectedRowKey(r.key);
+                  if (hasLedgers) toggleExpand(r.key);
+                }}
+                className={`px-4 py-3 flex items-center justify-between gap-3 text-[13.5px] cursor-pointer transition ${
+                  isSelected
+                    ? 'tectum-row-selected font-semibold text-[#0f2544]'
+                    : 'bg-white text-[#0f2544] hover:bg-[#f6faff]'
+                }`}
+              >
+                <span className="flex items-center gap-1.5 min-w-0">
+                  {hasLedgers ? (
+                    isExpanded ? (
+                      <ChevronDown className="w-3.5 h-3.5 text-[#0b5ed7] shrink-0" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    )
+                  ) : (
+                    <span className="w-3.5 shrink-0" />
+                  )}
+                  <span className="truncate">{r.label}</span>
+                </span>
+                <span className="tabular-nums font-medium shrink-0">
+                  {formatAmount(r.amount)}
+                </span>
+              </div>
+
+              {hasLedgers && isExpanded && (
+                <div className="bg-[#f8fbff] border-t border-[#edf3fa] divide-y divide-[#eef4fb]">
+                  {r.ledgers.map((l) => (
+                    <div
+                      key={l.ledger_id || l.ledger_name}
+                      className="pl-10 pr-4 py-2 flex items-center justify-between gap-2 text-[12.5px] text-[#475d79]"
+                    >
+                      <span className="truncate">{l.ledger_name}</span>
+                      <span className="tabular-nums shrink-0">{formatAmount(l.amount)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
   return (
-    <div className="p-3 sm:p-4 max-w-[1580px] mx-auto space-y-3">
-      {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-white px-4 py-3 rounded-xl border border-slate-200">
-        <div className="flex items-center gap-3">
-          <div className="p-2 bg-[#eff6ff] text-[#0065ff] rounded-lg border border-blue-100">
-            <Scale className="w-5 h-5" />
+    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 space-y-4">
+      <div className="space-y-2">
+        <TectumBreadcrumb section="Reports" />
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3 flex-wrap">
+            <h1 className="text-[24px] sm:text-[26px] font-bold tracking-tight text-[#0f2544] leading-tight">
+              Balance Sheet
+            </h1>
+            {reportData && summary && !summary.is_balanced && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Difference: {formatINR(summary.difference)}
+              </span>
+            )}
           </div>
-          <div>
-            <h1 className="text-base sm:text-lg font-bold text-slate-900">Balance Sheet</h1>
-            <p className="text-xs text-slate-500">
-              Financial Position as on {new Date(asOnDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })}
-            </p>
-          </div>
+
+          <button
+            type="button"
+            onClick={fetchBalanceSheet}
+            className="self-start sm:self-auto inline-flex items-center gap-1.5 h-8 px-2.5 bg-white border border-[#d6e2f0] hover:bg-[#f4f9ff] rounded-lg text-xs font-medium text-[#334e6f] transition"
+            title="Refresh Balance Sheet"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-[#1d6ce0]' : ''}`} />
+            <span>Refresh</span>
+          </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        {/* As At Date + FY + Export */}
+        <div className="flex flex-wrap items-center gap-2.5 pt-1">
           {financialYears.length > 0 && activeFY && (
-            <div className="flex items-center gap-1.5 bg-indigo-50 border border-indigo-200 px-3 py-2 rounded-xl text-xs">
-              <CalendarRange className="w-3.5 h-3.5 text-indigo-600" />
+            <div className="inline-flex items-center gap-1.5 h-9 px-3 bg-white border border-[#cfddef] rounded-lg text-[13px]">
+              <CalendarRange className="w-4 h-4 text-[#1d6ce0] shrink-0" />
               <select
                 value={String(activeFY.financial_year_id)}
                 onChange={(e) => switchFinancialYear(e.target.value, true)}
-                className="bg-transparent font-bold text-indigo-900 focus:outline-none cursor-pointer"
+                className="bg-transparent font-medium text-[#0f2544] focus:outline-none cursor-pointer"
+                aria-label="Financial Year"
               >
                 {financialYears.map((fy) => (
-                  <option key={fy.financial_year_id} value={fy.financial_year_id}>{fy.year_label}</option>
+                  <option key={fy.financial_year_id} value={fy.financial_year_id}>
+                    {fy.year_label}
+                  </option>
                 ))}
               </select>
             </div>
           )}
-          <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 px-3 py-2 rounded-xl text-sm">
-            <Calendar className="w-4 h-4 text-slate-400" />
-            <span className="text-xs text-slate-400">As on:</span>
+
+          <div className="inline-flex items-center gap-2 h-9 px-3 bg-white border border-[#cfddef] rounded-lg text-[13px]">
+            <Calendar className="w-4 h-4 text-slate-400 shrink-0" />
+            <span className="text-slate-500 text-xs font-medium">As at</span>
             <input
+              ref={dateInputRef}
               type="date"
               value={asOnDate}
               onChange={(e) => setAsOnDate(e.target.value)}
-              className="bg-transparent border-none text-slate-700 font-medium focus:outline-none"
+              aria-label="As at date"
+              className="bg-transparent font-medium text-[#0f2544] focus:outline-none tabular-nums"
             />
           </div>
 
           <button
-            onClick={fetchBalanceSheet}
-            className="p-2.5 border border-slate-200 hover:bg-slate-50 rounded-xl text-slate-600"
-            title="Refresh"
+            type="button"
+            onClick={handleExport}
+            className="inline-flex items-center gap-1.5 h-9 px-3.5 bg-white border border-[#8db7ed] hover:bg-[#f0f7ff] text-[#0b5ed7] rounded-lg text-[13px] font-semibold transition"
           >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-indigo-600' : ''}`} />
+            <Download className="w-4 h-4" />
+            <span>Export</span>
           </button>
 
           <button
+            type="button"
             onClick={() => window.print()}
-            className="p-2.5 border border-slate-200 hover:bg-slate-50 rounded-xl text-slate-600"
-            title="Print Statement"
+            className="inline-flex items-center justify-center w-9 h-9 bg-white border border-[#cfddef] hover:bg-[#f4f9ff] text-[#334e6f] rounded-lg transition"
+            title="Print Balance Sheet"
           >
             <Printer className="w-4 h-4" />
           </button>
         </div>
       </div>
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm">
-          <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Total Liabilities & Equity</p>
-          <p className="text-2xl font-bold text-slate-900 mt-1">
-            ₹{parseFloat(liabilities?.total || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-          </p>
-          <span className="text-xs text-slate-400 mt-1 block">Sources of Funds</span>
-        </div>
+      {/* Two Adjacent Statement Panels with Baseline-Aligned Totals */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
+        {/* Left Panel: Equity and Liabilities */}
+        <div className="bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] p-4 sm:p-5 flex flex-col">
+          <div className="border border-[#dce7f4] rounded-xl overflow-hidden flex-1 flex flex-col justify-between">
+            <div>
+              <div className="bg-[#eaf2fc] border-b border-[#d6e4f5] px-4 py-2.5 flex items-center justify-between text-[13px] font-semibold text-[#0f2544]">
+                <span>Equity and liabilities</span>
+                <span>Amount ₹</span>
+              </div>
+              {renderPanelRows(equityLiabilityRows)}
+            </div>
 
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm">
-          <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Total Assets</p>
-          <p className="text-2xl font-bold text-slate-900 mt-1">
-            ₹{parseFloat(assets?.total || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-          </p>
-          <span className="text-xs text-slate-400 mt-1 block">Application of Funds</span>
-        </div>
-
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm">
-          <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Working Capital</p>
-          <p className="text-2xl font-bold text-emerald-600 mt-1">
-            ₹{parseFloat(summary?.working_capital || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-          </p>
-          <span className="text-xs text-slate-400 mt-1 block">Current Assets - Current Liab</span>
-        </div>
-
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm">
-          <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Audit Balancing Status</p>
-          <div className="flex items-center gap-2 mt-1">
-            {summary?.is_balanced ? (
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                <CheckCircle2 className="w-3.5 h-3.5" /> Perfectly Balanced
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-700 border border-amber-200">
-                <AlertTriangle className="w-3.5 h-3.5" /> Diff: ₹{summary?.difference}
-              </span>
-            )}
+            <div className="mt-auto bg-[#dfeeff] border-t border-[#cde0f5] px-4 py-3 flex items-center justify-between text-[14.5px] font-bold text-[#0f2544]">
+              <span>Total</span>
+              <span className="tabular-nums">{formatAmount(liabilities?.total || 0)}</span>
+            </div>
           </div>
-          <span className="text-xs text-slate-400 mt-1 block">Assets = Liabilities Equation</span>
+        </div>
+
+        {/* Right Panel: Assets */}
+        <div className="bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] p-4 sm:p-5 flex flex-col">
+          <div className="border border-[#dce7f4] rounded-xl overflow-hidden flex-1 flex flex-col justify-between">
+            <div>
+              <div className="bg-[#eaf2fc] border-b border-[#d6e4f5] px-4 py-2.5 flex items-center justify-between text-[13px] font-semibold text-[#0f2544]">
+                <span>Assets</span>
+                <span>Amount ₹</span>
+              </div>
+              {renderPanelRows(assetRows)}
+            </div>
+
+            <div className="mt-auto bg-[#dfeeff] border-t border-[#cde0f5] px-4 py-3 flex items-center justify-between text-[14.5px] font-bold text-[#0f2544]">
+              <span>Total</span>
+              <span className="tabular-nums">{formatAmount(assets?.total || 0)}</span>
+            </div>
+          </div>
         </div>
       </div>
 
-      {/* T-Shape Balance Sheet */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Left Column: Liabilities & Capital */}
-        <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden flex flex-col justify-between">
-          <div>
-            <div className="bg-slate-50/80 px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Liabilities & Equity</span>
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Amount (₹)</span>
-            </div>
-
-            <div className="p-6 space-y-6">
-              {/* 1. Capital & Reserves */}
-              <div>
-                <div className="flex justify-between items-center py-2 border-b border-slate-200 font-bold text-slate-900 text-sm">
-                  <span>Capital Account & Equity</span>
-                  <span className="font-mono">₹{parseFloat(liabilities?.capital_and_reserves?.total || 0).toFixed(2)}</span>
-                </div>
-                {liabilities?.capital_and_reserves?.ledgers?.map(l => (
-                  <div key={l.ledger_id} className="flex justify-between text-xs text-slate-500 pl-4 py-1">
-                    <span>• {l.ledger_name}</span>
-                    <span className="font-mono">₹{parseFloat(l.amount).toFixed(2)}</span>
-                  </div>
-                ))}
-              </div>
-
-              {/* 2. Profit & Loss (Current Year Net Profit) */}
-              <div className="p-3 bg-indigo-50/60 border border-indigo-100 rounded-xl">
-                <div className="flex justify-between items-center text-sm font-bold text-indigo-950">
-                  <span>Profit & Loss A/c (Current Period Surplus)</span>
-                  <span className="font-mono">₹{parseFloat(liabilities?.profit_and_loss?.total || 0).toFixed(2)}</span>
-                </div>
-                <span className="text-xs text-indigo-600 mt-0.5 block">Net Profit brought from P&L Statement</span>
-              </div>
-
-              {/* 3. Loans & Borrowings */}
-              <div>
-                <div className="flex justify-between items-center py-2 border-b border-slate-200 font-bold text-slate-900 text-sm">
-                  <span>Loans & Borrowings</span>
-                  <span className="font-mono">₹{parseFloat(liabilities?.loans_and_borrowings?.total || 0).toFixed(2)}</span>
-                </div>
-                {liabilities?.loans_and_borrowings?.ledgers?.length === 0 ? (
-                  <p className="text-xs text-slate-400 italic pl-4 py-1">No term loans or borrowings.</p>
-                ) : (
-                  liabilities?.loans_and_borrowings?.ledgers?.map(l => (
-                    <div key={l.ledger_id} className="flex justify-between text-xs text-slate-500 pl-4 py-1">
-                      <span>• {l.ledger_name}</span>
-                      <span className="font-mono">₹{parseFloat(l.amount).toFixed(2)}</span>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              {/* 4. Current Liabilities */}
-              <div>
-                <div className="flex justify-between items-center py-2 border-b border-slate-200 font-bold text-slate-900 text-sm">
-                  <span>Current Liabilities</span>
-                  <span className="font-mono">₹{parseFloat(liabilities?.current_liabilities?.total || 0).toFixed(2)}</span>
-                </div>
-
-                {/* Sundry Creditors */}
-                <div className="py-2 border-b border-slate-100 pl-3">
-                  <div className="flex justify-between text-sm font-semibold text-slate-700">
-                    <span>Sundry Creditors (Suppliers / Vendors)</span>
-                    <span className="font-mono">₹{parseFloat(liabilities?.current_liabilities?.sundry_creditors?.total || 0).toFixed(2)}</span>
-                  </div>
-                  {liabilities?.current_liabilities?.sundry_creditors?.ledgers?.map(l => (
-                    <div key={l.ledger_id} className="flex justify-between text-xs text-slate-500 pl-3 py-0.5">
-                      <span>• {l.ledger_name}</span>
-                      <span className="font-mono">₹{parseFloat(l.amount).toFixed(2)}</span>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Duties & Taxes */}
-                <div className="py-2 pl-3">
-                  <div className="flex justify-between text-sm font-semibold text-slate-700">
-                    <span>Duties & Taxes (Net GST / TDS Liability)</span>
-                    <span className="font-mono">₹{parseFloat(liabilities?.current_liabilities?.duties_and_taxes?.total || 0).toFixed(2)}</span>
-                  </div>
-                  {liabilities?.current_liabilities?.duties_and_taxes?.ledgers?.map(l => (
-                    <div key={l.ledger_id} className="flex justify-between text-xs text-slate-500 pl-3 py-0.5">
-                      <span>• {l.ledger_name}</span>
-                      <span className="font-mono">₹{parseFloat(l.amount).toFixed(2)}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="bg-slate-50 px-6 py-4 border-t border-slate-200 flex justify-between items-center font-bold text-slate-900">
-            <span className="text-xs uppercase tracking-wider">Total Liabilities & Equity</span>
-            <span className="font-mono text-lg text-indigo-700">₹{parseFloat(liabilities?.total || 0).toFixed(2)}</span>
-          </div>
-        </div>
-
-        {/* Right Column: Assets */}
-        <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden flex flex-col justify-between">
-          <div>
-            <div className="bg-slate-50/80 px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Assets</span>
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Amount (₹)</span>
-            </div>
-
-            <div className="p-6 space-y-6">
-              {/* 1. Fixed Assets */}
-              <div>
-                <div className="flex justify-between items-center py-2 border-b border-slate-200 font-bold text-slate-900 text-sm">
-                  <span>Fixed Assets (Plant, Machinery & Equipment)</span>
-                  <span className="font-mono">₹{parseFloat(assets?.fixed_assets?.total || 0).toFixed(2)}</span>
-                </div>
-                {assets?.fixed_assets?.ledgers?.length === 0 ? (
-                  <p className="text-xs text-slate-400 italic pl-4 py-1">No fixed assets capitalized.</p>
-                ) : (
-                  assets?.fixed_assets?.ledgers?.map(l => (
-                    <div key={l.ledger_id} className="flex justify-between text-xs text-slate-500 pl-4 py-1">
-                      <span>• {l.ledger_name}</span>
-                      <span className="font-mono">₹{parseFloat(l.amount).toFixed(2)}</span>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              {/* 2. Investments */}
-              <div>
-                <div className="flex justify-between items-center py-2 border-b border-slate-200 font-bold text-slate-900 text-sm">
-                  <span>Investments</span>
-                  <span className="font-mono">₹{parseFloat(assets?.investments?.total || 0).toFixed(2)}</span>
-                </div>
-                {assets?.investments?.ledgers?.length === 0 ? (
-                  <p className="text-xs text-slate-400 italic pl-4 py-1">No external investments.</p>
-                ) : (
-                  assets?.investments?.ledgers?.map(l => (
-                    <div key={l.ledger_id} className="flex justify-between text-xs text-slate-500 pl-4 py-1">
-                      <span>• {l.ledger_name}</span>
-                      <span className="font-mono">₹{parseFloat(l.amount).toFixed(2)}</span>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              {/* 3. Current Assets */}
-              <div>
-                <div className="flex justify-between items-center py-2 border-b border-slate-200 font-bold text-slate-900 text-sm">
-                  <span>Current Assets</span>
-                  <span className="font-mono">₹{parseFloat(assets?.current_assets?.total || 0).toFixed(2)}</span>
-                </div>
-
-                {/* Stock in Hand */}
-                <div className="py-2 border-b border-slate-100 pl-3">
-                  <div className="flex justify-between text-sm font-semibold text-slate-700">
-                    <span>Stock-in-Hand (Physical Inventory Valuation)</span>
-                    <span className="font-mono">₹{parseFloat(assets?.current_assets?.stock_in_hand?.total || 0).toFixed(2)}</span>
-                  </div>
-                  <div className="flex justify-between text-xs text-slate-500 pl-3 py-0.5">
-                    <span>• Raw Material Inventory Valuation</span>
-                    <span className="font-mono">₹{parseFloat(assets?.current_assets?.stock_in_hand?.raw_material_valuation || 0).toFixed(2)}</span>
-                  </div>
-                  <div className="flex justify-between text-xs text-slate-500 pl-3 py-0.5">
-                    <span>• Finished Goods Inventory Valuation</span>
-                    <span className="font-mono">₹{parseFloat(assets?.current_assets?.stock_in_hand?.finished_goods_valuation || 0).toFixed(2)}</span>
-                  </div>
-                </div>
-
-                {/* Sundry Debtors */}
-                <div className="py-2 border-b border-slate-100 pl-3">
-                  <div className="flex justify-between text-sm font-semibold text-slate-700">
-                    <span>Sundry Debtors (Customer Receivables)</span>
-                    <span className="font-mono">₹{parseFloat(assets?.current_assets?.sundry_debtors?.total || 0).toFixed(2)}</span>
-                  </div>
-                  {assets?.current_assets?.sundry_debtors?.ledgers?.map(l => (
-                    <div key={l.ledger_id} className="flex justify-between text-xs text-slate-500 pl-3 py-0.5">
-                      <span>• {l.ledger_name}</span>
-                      <span className="font-mono">₹{parseFloat(l.amount).toFixed(2)}</span>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Cash in Hand */}
-                <div className="py-2 border-b border-slate-100 pl-3">
-                  <div className="flex justify-between text-sm font-semibold text-slate-700">
-                    <span>Cash-in-Hand</span>
-                    <span className="font-mono">₹{parseFloat(assets?.current_assets?.cash_in_hand?.total || 0).toFixed(2)}</span>
-                  </div>
-                  {assets?.current_assets?.cash_in_hand?.ledgers?.map(l => (
-                    <div key={l.ledger_id} className="flex justify-between text-xs text-slate-500 pl-3 py-0.5">
-                      <span>• {l.ledger_name}</span>
-                      <span className="font-mono">₹{parseFloat(l.amount).toFixed(2)}</span>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Bank Accounts */}
-                <div className="py-2 pl-3">
-                  <div className="flex justify-between text-sm font-semibold text-slate-700">
-                    <span>Bank Accounts</span>
-                    <span className="font-mono">₹{parseFloat(assets?.current_assets?.bank_accounts?.total || 0).toFixed(2)}</span>
-                  </div>
-                  {assets?.current_assets?.bank_accounts?.ledgers?.map(l => (
-                    <div key={l.ledger_id} className="flex justify-between text-xs text-slate-500 pl-3 py-0.5">
-                      <span>• {l.ledger_name}</span>
-                      <span className="font-mono">₹{parseFloat(l.amount).toFixed(2)}</span>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Other Current Assets / Input Tax */}
-                {parseFloat(assets?.current_assets?.other_assets?.total || 0) > 0 && (
-                  <div className="py-2 pl-3 border-t border-slate-100">
-                    <div className="flex justify-between text-sm font-semibold text-slate-700">
-                      <span>Other Current Assets / Input Tax</span>
-                      <span className="font-mono">₹{parseFloat(assets?.current_assets?.other_assets?.total || 0).toFixed(2)}</span>
-                    </div>
-                    {assets?.current_assets?.other_assets?.ledgers?.map(l => (
-                      <div key={l.ledger_id} className="flex justify-between text-xs text-slate-500 pl-3 py-0.5">
-                        <span>• {l.ledger_name}</span>
-                        <span className="font-mono">₹{parseFloat(l.amount).toFixed(2)}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-
-          <div className="bg-slate-50 px-6 py-4 border-t border-slate-200 flex justify-between items-center font-bold text-slate-900">
-            <span className="text-xs uppercase tracking-wider">Total Assets</span>
-            <span className="font-mono text-lg text-emerald-700">₹{parseFloat(assets?.total || 0).toFixed(2)}</span>
-          </div>
-        </div>
-      </div>
+      <TectumFooter
+        hints={[
+          { keys: ['↑', '↓'], label: 'Select row' },
+          { keys: ['Enter'], label: 'Expand details' },
+          { keys: ['Shift+E'], label: 'Export' },
+          { keys: ['Shift+D'], label: 'Change date' },
+          { keys: ['Esc'], label: 'Back to Reports' }
+        ]}
+        rightContent={
+          <button
+            type="button"
+            onClick={() => navigate(homePath)}
+            className="text-xs font-semibold text-[#0b5ed7] hover:underline"
+          >
+            Gateway
+          </button>
+        }
+      />
     </div>
   );
 };
