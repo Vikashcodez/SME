@@ -32,7 +32,7 @@ import {
   ArrowLeft,
   ChevronRight
 } from 'lucide-react';
-import { buildGatewaySections } from '../../config/gatewayMenu';
+import { buildGatewaySections, getQuickAccessItems } from '../../config/gatewayMenu';
 
 const ICON_MAP = {
   Database,
@@ -115,6 +115,10 @@ const TectumGatewayMenu = ({
   const listContainerRef = useRef(null);
 
   const rawSections = useMemo(() => buildGatewaySections(commands), [commands]);
+  const dropdownQuickItems = useMemo(
+    () => (variant === 'dropdown' ? getQuickAccessItems(commands).slice(0, 6) : []),
+    [variant, commands]
+  );
 
   // O(1) lookup for parent menus by id and digit shortcut (1..6)
   const { parentById, parentByDigit } = useMemo(() => {
@@ -586,6 +590,29 @@ const TectumGatewayMenu = ({
           ))
         )}
       </div>
+
+      {variant === 'dropdown' && dropdownQuickItems.length > 0 && (
+        <div className="px-3 py-2 bg-[#f7fbff] border-t border-[#e3edf8]">
+          <div className="text-[10px] font-bold uppercase tracking-[0.07em] text-[#556b87] mb-1.5">
+            Quick Access
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {dropdownQuickItems.map((item) => (
+              <button
+                key={`dd-qa-${item.id}`}
+                type="button"
+                onClick={() => navigateToItem(item)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white hover:bg-[#dfeeff] border border-[#d6e4f5] hover:border-[#1d6ce0] text-[11px] font-medium text-[#0f2544] hover:text-[#0b5ed7] transition"
+              >
+                <kbd className="px-1 py-0.2 rounded bg-[#f4f9ff] border border-[#d0e0f3] text-[10px] font-mono font-semibold text-[#1d6ce0]">
+                  {item.key}
+                </kbd>
+                <span>{item.quickLabel || item.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

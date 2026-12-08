@@ -8,7 +8,7 @@ export const GATEWAY_GROUPS = ['Masters', 'Transactions', 'Reports'];
 export const getAuthorizedCommands = (roleKey) => {
   if (roleKey === 'super_admin') {
     return [
-      { id: 'sa-gw', key: '', label: 'Gateway Workspace', path: '/dashboard', group: 'Gateway', gatewayGroup: null, primary: false, icon: 'LayoutDashboard' },
+      { id: 'sa-gw', key: 'Alt+H', label: 'Gateway Workspace', path: '/dashboard', group: 'Gateway', gatewayGroup: null, primary: false, icon: 'LayoutDashboard' },
       { id: 'sa-comp', key: 'C', label: 'Companies Directory', path: '/companies', group: 'Masters', gatewayGroup: 'Masters', primary: true, icon: 'Building2', keywords: 'companies tenants organizations' },
       { id: 'sa-dash', key: 'H', label: 'Platform Overview', path: '/dashboard?view=overview', group: 'Reports', gatewayGroup: 'Reports', primary: true, icon: 'LayoutDashboard', keywords: 'dashboard analytics kpi overview' },
       { id: 'sa-imp', key: 'I', label: 'Data Import / Export', path: '/super-admin/data-import-export', group: 'Reports', gatewayGroup: 'Reports', primary: true, icon: 'FileSpreadsheet', keywords: 'excel bulk import export' }
@@ -17,7 +17,7 @@ export const getAuthorizedCommands = (roleKey) => {
 
   if (roleKey === 'employee') {
     return [
-      { id: 'emp-gw', key: '', label: 'Gateway Workspace', path: '/employee-dashboard', group: 'Gateway', gatewayGroup: null, primary: false, icon: 'LayoutDashboard' },
+      { id: 'emp-gw', key: 'Alt+H', label: 'Gateway Workspace', path: '/employee-dashboard', group: 'Gateway', gatewayGroup: null, primary: false, icon: 'LayoutDashboard' },
       { id: 'emp-dash', key: 'H', label: 'My Workspace', path: '/employee-dashboard?view=overview', group: 'Transactions', gatewayGroup: 'Transactions', primary: true, icon: 'LayoutDashboard', keywords: 'attendance tasks clock in leave desk' },
       { id: 'emp-comp', key: 'P', label: 'Payroll & Form-16', path: '/employee/compliance', group: 'Reports', gatewayGroup: 'Reports', primary: true, icon: 'ShieldCheck', keywords: 'salary tds compliance form 16' }
     ];
@@ -31,7 +31,7 @@ export const getAuthorizedCommands = (roleKey) => {
     // Gateway & Overview
     {
       id: 'gateway-home',
-      key: 'H',
+      key: 'Alt+H',
       label: 'Gateway Workspace',
       path: gatewayHomePath,
       group: 'Gateway',
@@ -88,7 +88,7 @@ export const getAuthorizedCommands = (roleKey) => {
     },
     {
       id: 'tax-master',
-      key: '',
+      key: 'X',
       label: 'GST & Tax Master',
       path: `${prefix}/tax-master`,
       group: 'Masters',
@@ -121,7 +121,7 @@ export const getAuthorizedCommands = (roleKey) => {
     },
     {
       id: 'service-master',
-      key: '',
+      key: 'Alt+S',
       label: 'Service Master',
       path: `${prefix}/services`,
       group: 'Masters',
@@ -132,7 +132,7 @@ export const getAuthorizedCommands = (roleKey) => {
     },
     {
       id: 'production-masters',
-      key: '',
+      key: 'Alt+B',
       label: 'BOM & Production Masters',
       path: `${prefix}/production-masters`,
       group: 'Masters',
@@ -154,7 +154,7 @@ export const getAuthorizedCommands = (roleKey) => {
     },
     {
       id: 'departments',
-      key: '',
+      key: 'Alt+D',
       label: 'Departments',
       path: `${prefix}/departments`,
       group: 'Masters',
@@ -165,7 +165,7 @@ export const getAuthorizedCommands = (roleKey) => {
     },
     {
       id: 'roles',
-      key: '',
+      key: 'Alt+R',
       label: 'Roles Master',
       path: `${prefix}/roles`,
       group: 'Masters',
@@ -341,7 +341,7 @@ export const getAuthorizedCommands = (roleKey) => {
     },
     {
       id: 'production-orders',
-      key: '',
+      key: 'Alt+O',
       label: 'Production Orders',
       path: `${prefix}/production-orders`,
       group: 'Transactions',
@@ -354,7 +354,7 @@ export const getAuthorizedCommands = (roleKey) => {
       ? [
           {
             id: 'production-runs',
-            key: '',
+            key: 'Alt+P',
             label: 'Production Runs',
             path: '/branch/production',
             group: 'Transactions',
@@ -367,7 +367,7 @@ export const getAuthorizedCommands = (roleKey) => {
       : [
           {
             id: 'production-inventory',
-            key: '',
+            key: 'Alt+P',
             label: 'Production Inventory',
             path: '/production',
             group: 'Transactions',
@@ -379,7 +379,7 @@ export const getAuthorizedCommands = (roleKey) => {
         ]),
     {
       id: 'quality-checks',
-      key: '',
+      key: 'Alt+Q',
       label: 'Quality Check (QC)',
       path: `${prefix}/quality-checks`,
       group: 'Transactions',
@@ -390,7 +390,7 @@ export const getAuthorizedCommands = (roleKey) => {
     },
     {
       id: 'rework-management',
-      key: '',
+      key: 'W',
       label: 'Rework & Scrap',
       path: `${prefix}/rework-management`,
       group: 'Transactions',
@@ -447,7 +447,7 @@ export const getAuthorizedCommands = (roleKey) => {
     },
     {
       id: 'finance-overview',
-      key: '',
+      key: 'H',
       label: 'Finance Overview Dashboard',
       path: `${gatewayHomePath}?view=overview`,
       group: 'Reports',
@@ -458,7 +458,7 @@ export const getAuthorizedCommands = (roleKey) => {
     },
     {
       id: 'raw-material-inventory',
-      key: '',
+      key: 'Alt+K',
       label: 'Raw Materials Stock',
       path: `${prefix}/raw-material-inventory`,
       group: 'Reports',
@@ -469,7 +469,7 @@ export const getAuthorizedCommands = (roleKey) => {
     },
     {
       id: 'product-inventory',
-      key: '',
+      key: 'Alt+I',
       label: 'Finished Goods Stock',
       path: `${prefix}/product-inventory`,
       group: 'Reports',
@@ -480,7 +480,7 @@ export const getAuthorizedCommands = (roleKey) => {
     },
     {
       id: 'assets-inventory',
-      key: '',
+      key: 'F',
       label: 'Fixed Assets',
       path: `${prefix}/assets-inventory`,
       group: 'Reports',
@@ -491,14 +491,14 @@ export const getAuthorizedCommands = (roleKey) => {
     },
     {
       id: 'compliance',
-      key: '',
-      label: 'Statutory & GST/TDS',
+      key: 'Z',
+      label: 'Payroll & Statutory (GST/TDS)',
       path: `${prefix}/compliance`,
       group: 'Reports',
       gatewayGroup: 'Reports',
       primary: false,
       icon: 'ShieldCheck',
-      keywords: 'gst tds payroll compliance'
+      keywords: 'gst tds payroll compliance statutory'
     },
     {
       id: 'data-import-export',
@@ -742,4 +742,39 @@ export const buildGatewaySections = (commands = []) => {
       ].filter((p) => p.children.length > 0)
     }
   ].filter((s) => s.entries.length > 0);
+};
+
+/**
+ * Returns the main Quick Access shortcut items shown below the Gateway menu
+ * so users can view keys at a glance and press or click them directly.
+ */
+export const getQuickAccessItems = (commands = []) => {
+  const byId = new Map(commands.map((c) => [c.id, c]));
+
+  if (byId.has('sa-comp')) {
+    return ['sa-comp', 'sa-dash', 'sa-imp'].map((id) => byId.get(id)).filter(Boolean);
+  }
+  if (byId.has('emp-dash')) {
+    return ['emp-dash', 'emp-comp'].map((id) => byId.get(id)).filter(Boolean);
+  }
+
+  const quickSpecs = [
+    { id: 'all-voucher-entry', label: 'Voucher Entry' },
+    { id: 'sales-voucher', label: 'Sales Voucher' },
+    { id: 'payment-voucher', label: 'Payment' },
+    { id: 'balance-sheet', label: 'Balance Sheet' },
+    { id: 'profit-and-loss', label: 'Profit & Loss A/c' },
+    { id: 'trial-balance', label: 'Trial Balance' },
+    { id: 'day-book', label: 'Day Book' },
+    { id: 'ledger-management', label: 'Ledger' },
+    { id: 'product-master', label: 'Item Master' },
+    { id: 'compliance', label: 'Payroll & Statutory' }
+  ];
+
+  return quickSpecs
+    .map(({ id, label }) => {
+      const cmd = byId.get(id);
+      return cmd ? { ...cmd, quickLabel: label } : null;
+    })
+    .filter(Boolean);
 };

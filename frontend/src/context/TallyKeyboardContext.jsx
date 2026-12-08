@@ -533,7 +533,8 @@ export const TallyKeyboardProvider = ({ children }) => {
           setGoToOpen(true);
           return;
         }
-        const routeMatch = routes.find((r) => r.key && r.key.length === 1 && r.key === pressed);
+        const token = e.altKey ? `ALT+${pressed}` : pressed;
+        const routeMatch = routes.find((r) => r.key && r.key.toUpperCase() === token);
         if (routeMatch) {
           e.preventDefault();
           closeSelectOverlay();
