@@ -419,7 +419,7 @@ export const createPurchaseInvoice = async (req, res) => {
                         received_quantity, available_quantity, reserved_quantity,
                         unit_cost, status, created_at, updated_at
                     ) VALUES ($1, $2, $3, $3, $4, $5, $5, 0, $6, 'AVAILABLE', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                `, [companyId, branchId, item.raw_material_id, batchNo, item.billed_quantity, item.unit_rate]);
+                `, [companyId, cleanBranchId, item.raw_material_id, batchNo, item.billed_quantity, item.unit_rate]);
 
                 // Movement log
                 await client.query(`
@@ -428,7 +428,7 @@ export const createPurchaseInvoice = async (req, res) => {
                         quantity, unit_cost, total_cost, reference_no, batch_no, notes
                     ) VALUES ($1, $2, $3, 'Purchase Inward', 'Raw Material', $4, $5, $6, $7, $8, $9)
                 `, [
-                    companyId, branchId, item.raw_material_id, item.billed_quantity,
+                    companyId, cleanBranchId, item.raw_material_id, item.billed_quantity,
                     item.unit_rate, item.taxable_amount, supplier_invoice_number, batchNo,
                     cleanNarration || `Inward from Vendor Bill ${supplier_invoice_number}`
                 ]);
@@ -454,7 +454,7 @@ export const createPurchaseInvoice = async (req, res) => {
                 TRUE, $11, $11, CURRENT_TIMESTAMP
             ) RETURNING voucher_id, voucher_number
         `, [
-            companyId, branchId, purchaseFyContext.financial_year_id, voucherTypeId, vNum, supplier_invoice_date,
+            companyId, cleanBranchId, purchaseFyContext.financial_year_id, voucherTypeId, vNum, supplier_invoice_date,
             voucherNarration,
             supplier_invoice_number, supplier_invoice_date, invoice.purchase_invoice_id, createdBy
         ]);
