@@ -265,13 +265,13 @@ export const getAuthorizedCommands = (roleKey) => {
     {
       id: 'all-voucher-entry',
       key: 'V',
-      label: 'All Vouchers Entry',
+      label: 'Voucher Entry (All)',
       path: `${prefix}/voucher-entry`,
       group: 'Transactions',
       gatewayGroup: 'Transactions',
       primary: false,
       icon: 'BookOpen',
-      keywords: 'tally voucher entry'
+      keywords: 'tally voucher entry combined ledger sales purchase receipt payment journal contra stock'
     },
     {
       id: 'sales-invoices',
@@ -607,17 +607,16 @@ export const buildGatewaySections = (commands = []) => {
   // Company Admin & Branch Admin: All top-level items are Parent Menus with unique shortcuts
   const masterDataChildren = [
     override('ledger-management', 'Ledger & Banking'),
-    override('chart-of-accounts', 'Chart of Accounts'),
     override('product-master', 'Item Master (Products)'),
     override('raw-material-master', 'Raw Material Master'),
     override('party-master', 'Party Master'),
     override('service-master', 'Service Master'),
     override('tax-master', 'GST & Tax Master'),
-    override('production-masters', 'BOM & Production Masters'),
-    override('financial-year', 'Financial Year')
+    override('production-masters', 'BOM & Production Masters')
   ].filter(Boolean);
 
   const accountingChildren = pick([
+    'chart-of-accounts',
     'sales-voucher',
     'purchase-voucher',
     'receipt-voucher',
@@ -629,15 +628,17 @@ export const buildGatewaySections = (commands = []) => {
   ]);
 
   const salesPurchaseChildren = pick([
-    'sales-invoices',
-    'quotations-orders',
-    'purchase-invoices',
-    'receipts-settlement'
+    // Standalone individual entry pages hidden from menu bar (handled in unified Voucher Entry):
+    // 'sales-invoices',
+    'quotations-orders'
+    // 'purchase-invoices',
+    // 'receipts-settlement'
   ]);
 
   const inventoryMfgChildren = pick([
-    'grn',
-    'manufacturing-journal',
+    // Standalone individual GRN & Stock/Mfg Journal hidden from menu bar (handled in Voucher Entry F9 / Alt+F7):
+    // 'grn',
+    // 'manufacturing-journal',
     'raw-material-inventory',
     'product-inventory',
     'production-orders',
@@ -657,6 +658,7 @@ export const buildGatewaySections = (commands = []) => {
   ]);
 
   const orgComplianceChildren = pick([
+    'financial-year',
     'branches-master',
     'employees',
     'departments',
@@ -676,7 +678,7 @@ export const buildGatewaySections = (commands = []) => {
           digit: '1',
           key: 'Alt+1',
           icon: 'Database',
-          keywords: 'master ledger item product raw material party coa tax fy',
+          keywords: 'master ledger item product raw material party tax bom',
           children: masterDataChildren
         },
         {
@@ -686,7 +688,7 @@ export const buildGatewaySections = (commands = []) => {
           digit: '2',
           key: 'Alt+2',
           icon: 'BookOpen',
-          keywords: 'vouchers sales purchase receipt payment journal contra',
+          keywords: 'chart of accounts coa vouchers sales purchase receipt payment journal contra',
           children: accountingChildren
         }
       ].filter((p) => p.children.length > 0)
@@ -736,7 +738,7 @@ export const buildGatewaySections = (commands = []) => {
           digit: '6',
           key: 'Alt+6',
           icon: 'Building2',
-          keywords: 'branches employees departments roles compliance gst tds excel',
+          keywords: 'financial year fy config branches employees departments roles compliance gst tds excel',
           children: orgComplianceChildren
         }
       ].filter((p) => p.children.length > 0)
