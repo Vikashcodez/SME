@@ -140,7 +140,18 @@ export const resolveAccountGroupId = async (client, companyId, identifier) => {
     const res = await client.query(`
         SELECT group_id FROM account_groups
         WHERE (company_id = $1 OR company_id IS NULL)
-          AND (group_id::TEXT = $2 OR group_code = $2 OR group_name ILIKE $2)
+          AND COALESCE(is_active, TRUE) = TRUE
+          AND (
+              group_id::TEXT = $2
+              OR UPPER(group_code) = UPPER($2)
+              OR UPPER(COALESCE(system_group_code, '')) = UPPER($2)
+              OR group_name ILIKE $2
+              OR COALESCE(alias, '') ILIKE $2
+          )
+        ORDER BY (company_id = $1) DESC NULLS LAST,
+                 (UPPER(group_code) = UPPER($2)) DESC,
+                 (UPPER(COALESCE(system_group_code, '')) = UPPER($2)) DESC,
+                 group_id ASC
         LIMIT 1
     `, [companyId, key]);
 

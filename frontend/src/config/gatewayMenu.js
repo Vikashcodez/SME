@@ -51,7 +51,51 @@ export const getAuthorizedCommands = (roleKey) => {
       gatewayGroup: 'Masters',
       primary: true,
       icon: 'Network',
-      keywords: 'create alter account groups ledgers coa'
+      keywords: 'create alter display account groups group master group summary multi group ledgers coa'
+    },
+    {
+      id: 'create-group',
+      key: 'Alt+G',
+      label: 'Accounting Group',
+      path: `${prefix}/chart-of-accounts?action=create-group`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: true,
+      icon: 'FolderTree',
+      keywords: 'create group primary subgroup ledger group tally'
+    },
+    {
+      id: 'account-groups',
+      key: 'G',
+      label: 'Accounting Groups (List / Alter)',
+      path: `${prefix}/chart-of-accounts?tab=summary`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: true,
+      icon: 'FolderTree',
+      keywords: 'view list display alter group summary predefined subgroups hierarchy'
+    },
+    {
+      id: 'multi-group',
+      key: 'Alt+M',
+      label: 'Multi-Group Creation',
+      path: `${prefix}/chart-of-accounts?action=multi-group`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: false,
+      icon: 'Layers',
+      keywords: 'bulk multi group create alter subgroups'
+    },
+    {
+      id: 'create-ledger',
+      key: 'Alt+L',
+      label: 'Create Ledger',
+      path: `${prefix}/ledger-management?action=create`,
+      group: 'Masters',
+      gatewayGroup: 'Masters',
+      primary: true,
+      icon: 'PlusCircle',
+      keywords: 'create new ledger account bank cash party expense income'
     },
     {
       id: 'ledger-management',
@@ -62,7 +106,7 @@ export const getAuthorizedCommands = (roleKey) => {
       gatewayGroup: 'Masters',
       primary: true,
       icon: 'Wallet',
-      keywords: 'alter create ledger bank cash opening balance'
+      keywords: 'alter list display ledger bank cash opening balance'
     },
     {
       id: 'party-master',
@@ -604,9 +648,22 @@ export const buildGatewaySections = (commands = []) => {
     ];
   }
 
-  // Company Admin & Branch Admin: All top-level items are Parent Menus with unique shortcuts
+  // Company Admin & Branch Admin: Tally-style top-level Parent Menus with unique shortcuts
+  const createChildren = [
+    override('create-group', 'Accounting Group (Ledger Group)'),
+    override('create-ledger', 'Ledger Account'),
+    override('multi-group', 'Multi-Group (Bulk)'),
+    override('party-master', 'Party Master'),
+    override('product-master', 'Item Master (Products)'),
+    override('raw-material-master', 'Raw Material Master'),
+    override('service-master', 'Service Master'),
+    override('tax-master', 'GST & Tax Master'),
+    override('production-masters', 'BOM & Production Masters')
+  ].filter(Boolean);
+
   const masterDataChildren = [
-    override('ledger-management', 'Ledger & Banking'),
+    override('account-groups', 'Accounting Groups (List / Alter)'),
+    override('ledger-management', 'Ledgers & Banking (List / Alter)'),
     override('product-master', 'Item Master (Products)'),
     override('raw-material-master', 'Raw Material Master'),
     override('party-master', 'Party Master'),
@@ -673,20 +730,30 @@ export const buildGatewaySections = (commands = []) => {
       entries: [
         {
           type: 'parent',
-          id: 'parent-master-data',
-          label: 'Master Data',
+          id: 'parent-create',
+          label: 'Create',
           digit: '1',
           key: 'Alt+1',
+          icon: 'PlusCircle',
+          keywords: 'create new accounting group ledger group primary subgroup party item tax bom',
+          children: createChildren
+        },
+        {
+          type: 'parent',
+          id: 'parent-master-data',
+          label: 'Master Data',
+          digit: '2',
+          key: 'Alt+2',
           icon: 'Database',
-          keywords: 'master ledger item product raw material party tax bom',
+          keywords: 'master groups accounting groups ledger item product raw material party tax bom',
           children: masterDataChildren
         },
         {
           type: 'parent',
           id: 'parent-accounting',
           label: 'Accounting',
-          digit: '2',
-          key: 'Alt+2',
+          digit: '3',
+          key: 'Alt+3',
           icon: 'BookOpen',
           keywords: 'chart of accounts coa vouchers sales purchase receipt payment journal contra',
           children: accountingChildren
@@ -700,8 +767,8 @@ export const buildGatewaySections = (commands = []) => {
           type: 'parent',
           id: 'parent-sales-purchase',
           label: 'Sales & Purchase',
-          digit: '3',
-          key: 'Alt+3',
+          digit: '4',
+          key: 'Alt+4',
           icon: 'ShoppingCart',
           keywords: 'invoices quotations orders purchase bills settlements',
           children: salesPurchaseChildren
@@ -710,8 +777,8 @@ export const buildGatewaySections = (commands = []) => {
           type: 'parent',
           id: 'parent-inventory-mfg',
           label: 'Inventory & Mfg',
-          digit: '4',
-          key: 'Alt+4',
+          digit: '5',
+          key: 'Alt+5',
           icon: 'Boxes',
           keywords: 'grn stock production manufacturing qc rework fixed assets',
           children: inventoryMfgChildren
@@ -725,8 +792,8 @@ export const buildGatewaySections = (commands = []) => {
           type: 'parent',
           id: 'parent-reports',
           label: 'Reports',
-          digit: '5',
-          key: 'Alt+5',
+          digit: '6',
+          key: 'Alt+6',
           icon: 'BarChart3',
           keywords: 'trial balance profit loss balance sheet day book overview',
           children: reportChildren
@@ -735,8 +802,8 @@ export const buildGatewaySections = (commands = []) => {
           type: 'parent',
           id: 'parent-org-compliance',
           label: 'Organization & Compliance',
-          digit: '6',
-          key: 'Alt+6',
+          digit: '7',
+          key: 'Alt+7',
           icon: 'Building2',
           keywords: 'financial year fy config branches employees departments roles compliance gst tds excel',
           children: orgComplianceChildren
@@ -761,6 +828,10 @@ export const getQuickAccessItems = (commands = []) => {
   }
 
   const quickSpecs = [
+    { id: 'create-group', label: 'Create Group' },
+    { id: 'create-ledger', label: 'Create Ledger' },
+    { id: 'account-groups', label: 'Groups List' },
+    { id: 'ledger-management', label: 'Ledgers' },
     { id: 'all-voucher-entry', label: 'Voucher Entry' },
     { id: 'sales-voucher', label: 'Sales Voucher' },
     { id: 'payment-voucher', label: 'Payment' },
@@ -768,9 +839,6 @@ export const getQuickAccessItems = (commands = []) => {
     { id: 'profit-and-loss', label: 'Profit & Loss A/c' },
     { id: 'trial-balance', label: 'Trial Balance' },
     { id: 'day-book', label: 'Day Book' },
-    { id: 'ledger-management', label: 'Ledger' },
-    { id: 'product-master', label: 'Item Master' },
-    { id: 'compliance', label: 'Payroll & Statutory' },
     { id: 'financial-year', label: 'Financial Year Config (F2)' }
   ];
 

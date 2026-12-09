@@ -2,20 +2,38 @@ import express from 'express';
 import {
     getChartOfAccounts,
     getAccountGroups,
+    getAccountGroupHierarchy,
+    getAccountGroupSummary,
+    getAccountGroupById,
+    getAccountGroupClassification,
+    getAccountGroupLedgers,
     createAccountGroup,
+    previewAccountGroupAlterImpact,
+    updateAccountGroup,
+    deleteAccountGroup,
+    bulkCreateAccountGroups,
+    bulkUpdateAccountGroups,
     getLedgers,
     getLedgerById,
     createLedger,
+    previewLedgerAlterImpact,
+    getLedgerMigrationAssessment,
+    getCentralizedLedgerBalances,
+    getCentralizedGroupBalances,
+    reconcileLedgerBalances,
     bulkImportLedgers,
     updateLedger,
     deleteLedger,
     getBankAccounts,
     createBankAccount,
     getLedgerStatement,
+    getEligibleVoucherLedgers,
     createVoucher,
     getVouchers,
     getVoucherById,
     updateVoucher,
+    postVoucherDraft,
+    cancelVoucher,
     deleteVoucher,
     getTrialBalance,
     getDayBook,
@@ -40,13 +58,26 @@ router.use(authenticate);
 // Chart of Accounts & Groups
 router.get('/chart-of-accounts', getChartOfAccounts);
 router.get('/groups', getAccountGroups);
+router.get('/groups/hierarchy', getAccountGroupHierarchy);
+router.get('/groups/summary', getAccountGroupSummary);
+router.post('/groups/bulk', bulkCreateAccountGroups);
+router.put('/groups/bulk', bulkUpdateAccountGroups);
 router.post('/groups', createAccountGroup);
+router.get('/groups/:group_id', getAccountGroupById);
+router.get('/groups/:group_id/summary', getAccountGroupSummary);
+router.get('/groups/:group_id/classification', getAccountGroupClassification);
+router.get('/groups/:group_id/ledgers', getAccountGroupLedgers);
+router.post('/groups/:group_id/alter-preview', previewAccountGroupAlterImpact);
+router.put('/groups/:group_id', updateAccountGroup);
+router.delete('/groups/:group_id', deleteAccountGroup);
 
 // Ledgers
 router.get('/ledgers', getLedgers);
+router.get('/ledgers/migration-assessment', getLedgerMigrationAssessment);
 router.post('/ledgers/bulk-import', bulkImportLedgers);
 router.post('/ledgers', createLedger);
 router.get('/ledgers/:ledger_id', getLedgerById);
+router.post('/ledgers/:ledger_id/alter-preview', previewLedgerAlterImpact);
 router.put('/ledgers/:ledger_id', updateLedger);
 router.delete('/ledgers/:ledger_id', deleteLedger);
 router.get('/ledgers/:ledger_id/statement', getLedgerStatement);
@@ -54,10 +85,13 @@ router.get('/bank-accounts', getBankAccounts);
 router.post('/bank-accounts', createBankAccount);
 
 // Double-Entry Vouchers
+router.get('/vouchers/eligible-ledgers', getEligibleVoucherLedgers);
 router.get('/vouchers', getVouchers);
 router.post('/vouchers', createVoucher);
 router.get('/vouchers/:id', getVoucherById);
 router.put('/vouchers/:id', updateVoucher);
+router.post('/vouchers/:id/post', postVoucherDraft);
+router.post('/vouchers/:id/cancel', cancelVoucher);
 router.delete('/vouchers/:id', deleteVoucher);
 router.post('/vouchers/:id/reverse', reverseVoucher);
 
@@ -69,6 +103,11 @@ router.patch('/financial-years/:financial_year_id/set-current', setCurrentFinanc
 router.post('/financial-years/:financial_year_id/set-current', setCurrentFinancialYear);
 router.post('/financial-years/:financial_year_id/close', toggleFinancialYearClose);
 router.post('/periods/:period_id/lock', setPeriodLock);
+
+// Centralized Accounting Balance Engine Endpoints
+router.get('/balances/ledgers', getCentralizedLedgerBalances);
+router.get('/balances/groups', getCentralizedGroupBalances);
+router.post('/balances/reconcile', reconcileLedgerBalances);
 
 // Reports
 router.get('/reports/trial-balance', getTrialBalance);

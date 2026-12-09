@@ -1,12 +1,18 @@
+import { applyLedgerDeltaCentral } from './AccountingBalanceService.js';
+
 const STANDARD_ACCOUNT_GROUPS = {
-    'GRP-DIR-EXP': { name: 'Direct Expenses', nature: 'EXPENSE', affects_gp: true },
-    'GRP-INDIR-EXP': { name: 'Indirect Expenses', nature: 'EXPENSE', affects_gp: false },
-    'GRP-STOCK': { name: 'Stock-in-Hand', nature: 'ASSET', affects_gp: false },
-    'GRP-CL': { name: 'Current Liabilities', nature: 'LIABILITY', affects_gp: false },
-    'GRP-CA': { name: 'Current Assets', nature: 'ASSET', affects_gp: false },
-    'GRP-SALES': { name: 'Sales Accounts', nature: 'INCOME', affects_gp: true },
-    'GRP-PURCHASE': { name: 'Purchase Accounts', nature: 'EXPENSE', affects_gp: true },
-    'GRP-TAXES': { name: 'Duties & Taxes (GST/TDS)', nature: 'LIABILITY', affects_gp: false }
+    'GRP-DIR-EXP': { name: 'Direct Expenses', systemCode: 'DIRECT_EXPENSES', nature: 'EXPENSE', affects_gp: true },
+    'GRP-INDIR-EXP': { name: 'Indirect Expenses', systemCode: 'INDIRECT_EXPENSES', nature: 'EXPENSE', affects_gp: false },
+    'GRP-STOCK': { name: 'Stock-in-hand', systemCode: 'STOCK_IN_HAND', nature: 'ASSET', affects_gp: false },
+    'GRP-CL': { name: 'Current Liabilities', systemCode: 'CURRENT_LIABILITIES', nature: 'LIABILITY', affects_gp: false },
+    'GRP-CA': { name: 'Current Assets', systemCode: 'CURRENT_ASSETS', nature: 'ASSET', affects_gp: false },
+    'GRP-SALES': { name: 'Sales Accounts', systemCode: 'SALES_ACCOUNTS', nature: 'INCOME', affects_gp: true },
+    'GRP-PURCHASE': { name: 'Purchase Accounts', systemCode: 'PURCHASE_ACCOUNTS', nature: 'EXPENSE', affects_gp: true },
+    'GRP-TAXES': { name: 'Duties & Taxes', systemCode: 'DUTIES_TAXES', nature: 'LIABILITY', affects_gp: false },
+    'GRP-BANK': { name: 'Bank Accounts', systemCode: 'BANK_ACCOUNTS', nature: 'ASSET', affects_gp: false },
+    'GRP-CASH': { name: 'Cash-in-hand', systemCode: 'CASH_IN_HAND', nature: 'ASSET', affects_gp: false },
+    'GRP-CREDITORS': { name: 'Sundry Creditors', systemCode: 'SUNDRY_CREDITORS', nature: 'LIABILITY', affects_gp: false },
+    'GRP-DEBTORS': { name: 'Sundry Debtors', systemCode: 'SUNDRY_DEBTORS', nature: 'ASSET', affects_gp: false }
 };
 
 const resolveLedger = async (client, companyId, code, name, groupCode, normalSide = 'DR') => {
@@ -16,26 +22,36 @@ const resolveLedger = async (client, companyId, code, name, groupCode, normalSid
     );
     if (existing.rows.length > 0) return existing.rows[0].ledger_id;
 
+    const mapped = STANDARD_ACCOUNT_GROUPS[groupCode];
+    const sysCode = mapped?.systemCode || groupCode;
+
     let group = await client.query(
         `SELECT group_id FROM account_groups 
-         WHERE (company_id = $1 OR company_id IS NULL) 
-           AND (group_code = $2 OR group_name ILIKE $3)
-         ORDER BY (company_id = $1) DESC NULLS LAST
+         WHERE (company_id = $1 OR company_id IS NULL)
+           AND COALESCE(is_active, TRUE) = TRUE
+           AND (
+               UPPER(COALESCE(system_group_code, '')) = UPPER($2)
+               OR UPPER(group_code) = UPPER($3)
+               OR UPPER(COALESCE(system_group_code, '')) = UPPER($3)
+               OR group_name ILIKE $4
+           )
+         ORDER BY (company_id = $1) DESC NULLS LAST,
+                  (UPPER(COALESCE(system_group_code, '')) = UPPER($2)) DESC
          LIMIT 1`,
-        [companyId, groupCode, `%${groupCode}%`]
+        [companyId, sysCode, groupCode, `%${mapped?.name || groupCode}%`]
     );
 
     let groupId = group.rows[0]?.group_id;
 
     if (!groupId) {
         // Auto-provision standard group if missing
-        const std = STANDARD_ACCOUNT_GROUPS[groupCode] || { name: groupCode, nature: 'EXPENSE', affects_gp: false };
+        const std = mapped || { name: groupCode, systemCode: sysCode, nature: 'EXPENSE', affects_gp: false };
         const newGroup = await client.query(`
-            INSERT INTO account_groups (company_id, group_name, group_code, nature, affects_gross_profit, is_system_group)
-            VALUES ($1, $2, $3, $4, $5, TRUE)
+            INSERT INTO account_groups (company_id, group_name, group_code, system_group_code, nature, affects_gross_profit, is_system_group, is_system_protected, is_active)
+            VALUES ($1, $2, $3, $4, $5, $6, TRUE, TRUE, TRUE)
             ON CONFLICT (company_id, group_code) DO UPDATE SET group_name = EXCLUDED.group_name
             RETURNING group_id
-        `, [companyId, std.name, groupCode, std.nature, std.affects_gp]);
+        `, [companyId, std.name, sysCode, sysCode, std.nature, std.affects_gp]);
         groupId = newGroup.rows[0].group_id;
     }
 
@@ -51,34 +67,7 @@ const resolveLedger = async (client, companyId, code, name, groupCode, normalSid
 };
 
 export const applyLedgerBalance = async (client, companyId, ledgerId, debit, credit) => {
-    const result = await client.query(`
-        SELECT l.opening_balance, l.opening_balance_type,
-               l.current_balance, l.current_balance_type, ag.nature, ag.group_code,
-               NULL::VARCHAR AS account_type
-        FROM ledgers l
-        JOIN account_groups ag ON ag.group_id = l.group_id
-        WHERE l.ledger_id = $1 AND l.company_id = $2
-        FOR UPDATE
-    `, [ledgerId, companyId]);
-    if (result.rows.length === 0) throw new Error(`Ledger ${ledgerId} is not part of this company.`);
-
-    const ledger = result.rows[0];
-    const debitNature = ['ASSET', 'EXPENSE'].includes(ledger.nature);
-    const isNormalBankCash =
-        ['GRP-BANK', 'BANK_ACCOUNTS', 'GRP-CASH', 'CASH_IN_HAND'].includes(ledger.group_code) &&
-        !['OVERDRAFT', 'CASH_CREDIT'].includes(ledger.account_type);
-    const signed = isNormalBankCash
-        ? Math.abs(Number(ledger.current_balance)) + debit - credit
-        : debitNature
-        ? (ledger.current_balance_type === 'DR' ? Number(ledger.current_balance) : -Number(ledger.current_balance)) + debit - credit
-        : (ledger.current_balance_type === 'CR' ? Number(ledger.current_balance) : -Number(ledger.current_balance)) + credit - debit;
-    const balance = Math.abs(signed);
-    const type = signed >= 0 ? (debitNature ? 'DR' : 'CR') : (debitNature ? 'CR' : 'DR');
-
-    await client.query(
-        `UPDATE ledgers SET current_balance = $1, current_balance_type = $2, updated_at = CURRENT_TIMESTAMP WHERE ledger_id = $3`,
-        [balance, type, ledgerId]
-    );
+    return applyLedgerDeltaCentral(client, companyId, ledgerId, debit, credit);
 };
 
 export const ensureAccountingPeriodsForYear = async (client, financialYearId, startDateStr, endDateStr) => {
@@ -225,6 +214,14 @@ export const postAccountingVoucher = async (client, {
 
     for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index];
+        const lCheck = await client.query(
+            `SELECT ledger_name, is_reserved_system_account FROM ledgers WHERE ledger_id = $1 AND company_id = $2`,
+            [line.ledgerId, companyId]
+        );
+        if (lCheck.rows.length === 0) throw new Error(`Ledger ${line.ledgerId} does not belong to this company.`);
+        if (lCheck.rows[0].is_reserved_system_account && sourceModule !== 'YEAR_END_CLOSING') {
+            throw new Error(`Routine voucher posting is prohibited on reserved system ledger "${lCheck.rows[0].ledger_name}".`);
+        }
         await client.query(`
             INSERT INTO voucher_lines (voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration)
             VALUES ($1, $2, $3, $4, $5, $6)

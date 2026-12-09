@@ -1,3 +1,6 @@
+import { ensurePredefinedTallyGroups } from '../services/AccountGroupService.js';
+import { ensurePredefinedSystemLedgers } from '../services/LedgerService.js';
+
 /**
  * PRODUCTION-GRADE ACCOUNTING, BILLING & COMMERCIAL SUBSYSTEM SCHEMA
  * Provisions all 37 relational tables, triggers, constraints, indexes, 
@@ -31,8 +34,153 @@ export const initAccountingSchema = async (dbPool) => {
                 CONSTRAINT uq_company_group_code UNIQUE (company_id, group_code),
                 CONSTRAINT uq_company_group_name UNIQUE (company_id, group_name)
             );
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS alias VARCHAR(150);
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS system_group_code VARCHAR(50);
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS is_equity_classification BOOLEAN NOT NULL DEFAULT FALSE;
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS report_type VARCHAR(20) NOT NULL DEFAULT 'BALANCE_SHEET';
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS normal_balance VARCHAR(2) NOT NULL DEFAULT 'DR';
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS net_balance_reporting BOOLEAN NOT NULL DEFAULT FALSE;
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS used_for_calculation BOOLEAN NOT NULL DEFAULT FALSE;
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS purchase_allocation_method VARCHAR(30) NOT NULL DEFAULT 'NONE';
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS is_system_protected BOOLEAN NOT NULL DEFAULT FALSE;
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS created_by BIGINT REFERENCES employees(employee_id) ON DELETE SET NULL;
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS updated_by BIGINT REFERENCES employees(employee_id) ON DELETE SET NULL;
+
+            UPDATE account_groups
+            SET report_type = CASE WHEN nature IN ('INCOME', 'EXPENSE') THEN 'PROFIT_AND_LOSS' ELSE 'BALANCE_SHEET' END,
+                normal_balance = CASE WHEN nature IN ('ASSET', 'EXPENSE') THEN 'DR' ELSE 'CR' END,
+                is_equity_classification = (nature = 'EQUITY' OR group_code IN ('GRP-EQUITY', 'CAPITAL_ACCOUNT', 'RESERVES_SURPLUS'))
+            WHERE report_type IS DISTINCT FROM CASE WHEN nature IN ('INCOME', 'EXPENSE') THEN 'PROFIT_AND_LOSS' ELSE 'BALANCE_SHEET' END
+               OR normal_balance IS DISTINCT FROM CASE WHEN nature IN ('ASSET', 'EXPENSE') THEN 'DR' ELSE 'CR' END
+               OR (nature = 'EQUITY' AND is_equity_classification = FALSE);
+
+            DO $block$
+            BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_account_groups_no_self_parent') THEN
+                    ALTER TABLE account_groups
+                    ADD CONSTRAINT ck_account_groups_no_self_parent CHECK (parent_group_id IS NULL OR parent_group_id <> group_id);
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_account_groups_report_type') THEN
+                    ALTER TABLE account_groups
+                    ADD CONSTRAINT ck_account_groups_report_type CHECK (report_type IN ('BALANCE_SHEET', 'PROFIT_AND_LOSS'));
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_account_groups_normal_balance') THEN
+                    ALTER TABLE account_groups
+                    ADD CONSTRAINT ck_account_groups_normal_balance CHECK (normal_balance IN ('DR', 'CR'));
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_account_groups_purchase_alloc') THEN
+                    ALTER TABLE account_groups
+                    ADD CONSTRAINT ck_account_groups_purchase_alloc CHECK (purchase_allocation_method IN ('NONE', 'BY_QUANTITY', 'BY_VALUE'));
+                END IF;
+            END $block$;
+
             CREATE INDEX IF NOT EXISTS idx_account_groups_parent ON account_groups(parent_group_id);
             CREATE INDEX IF NOT EXISTS idx_account_groups_nature ON account_groups(company_id, nature);
+            CREATE INDEX IF NOT EXISTS idx_account_groups_company_parent_active ON account_groups(company_id, parent_group_id, is_active);
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_account_groups_company_lower_name ON account_groups(company_id, LOWER(TRIM(group_name)));
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_account_groups_company_system_code ON account_groups(company_id, system_group_code) WHERE system_group_code IS NOT NULL;
+
+            CREATE OR REPLACE FUNCTION validate_account_group_hierarchy()
+            RETURNS TRIGGER AS $body$
+            DECLARE
+                parent_row RECORD;
+                has_cycle BOOLEAN := FALSE;
+            BEGIN
+                IF TG_OP = 'DELETE' THEN
+                    IF current_setting('app.allow_system_group_migration', true) IS DISTINCT FROM 'on' THEN
+                        IF COALESCE(OLD.is_system_group, FALSE) = TRUE OR COALESCE(OLD.is_system_protected, FALSE) = TRUE THEN
+                            RAISE EXCEPTION 'Predefined accounting group "%" cannot be deleted.', OLD.group_name;
+                        END IF;
+                    END IF;
+                    RETURN OLD;
+                END IF;
+
+                NEW.group_name := BTRIM(NEW.group_name);
+                NEW.group_code := UPPER(BTRIM(NEW.group_code));
+                IF NEW.system_group_code IS NOT NULL THEN
+                    NEW.system_group_code := UPPER(BTRIM(NEW.system_group_code));
+                END IF;
+
+                IF TG_OP = 'UPDATE' AND current_setting('app.allow_system_group_migration', true) IS DISTINCT FROM 'on' THEN
+                    IF COALESCE(OLD.is_system_group, FALSE) = TRUE OR COALESCE(OLD.is_system_protected, FALSE) = TRUE THEN
+                        IF NEW.system_group_code IS DISTINCT FROM OLD.system_group_code
+                           OR NEW.group_code IS DISTINCT FROM OLD.group_code
+                           OR NEW.nature IS DISTINCT FROM OLD.nature
+                           OR NEW.parent_group_id IS DISTINCT FROM OLD.parent_group_id
+                           OR NEW.affects_gross_profit IS DISTINCT FROM OLD.affects_gross_profit
+                           OR NEW.is_active IS DISTINCT FROM OLD.is_active THEN
+                            RAISE EXCEPTION 'Predefined accounting group "%" system identifier, nature, and parent relationship cannot be altered.', OLD.group_name;
+                        END IF;
+                    END IF;
+                END IF;
+
+                IF NEW.parent_group_id IS NOT NULL THEN
+                    IF NEW.group_id IS NOT NULL AND NEW.parent_group_id = NEW.group_id THEN
+                        RAISE EXCEPTION 'Account group cannot be its own parent.';
+                    END IF;
+
+                    SELECT group_id, company_id, nature, is_equity_classification, report_type, normal_balance, affects_gross_profit, is_active
+                    INTO parent_row
+                    FROM account_groups
+                    WHERE group_id = NEW.parent_group_id;
+
+                    IF NOT FOUND THEN
+                        RAISE EXCEPTION 'Parent accounting group % does not exist.', NEW.parent_group_id;
+                    END IF;
+
+                    IF COALESCE(parent_row.is_active, TRUE) = FALSE THEN
+                        RAISE EXCEPTION 'Cannot link under inactive parent accounting group %.', NEW.parent_group_id;
+                    END IF;
+
+                    IF parent_row.company_id IS NOT NULL AND NEW.company_id IS DISTINCT FROM parent_row.company_id THEN
+                        RAISE EXCEPTION 'Parent and child accounting groups must belong to the same company.';
+                    END IF;
+
+                    IF NEW.group_id IS NOT NULL THEN
+                        WITH RECURSIVE ancestor_walk AS (
+                            SELECT group_id, parent_group_id
+                            FROM account_groups
+                            WHERE group_id = NEW.parent_group_id
+                            UNION ALL
+                            SELECT ag.group_id, ag.parent_group_id
+                            FROM account_groups ag
+                            INNER JOIN ancestor_walk aw ON ag.group_id = aw.parent_group_id
+                        )
+                        SELECT EXISTS(SELECT 1 FROM ancestor_walk WHERE group_id = NEW.group_id) INTO has_cycle;
+
+                        IF has_cycle THEN
+                            RAISE EXCEPTION 'Circular accounting group hierarchy detected for group %.', NEW.group_id;
+                        END IF;
+                    END IF;
+
+                    -- Enforce nature & classification inheritance for custom subgroups
+                    IF COALESCE(NEW.is_system_group, FALSE) = FALSE THEN
+                        NEW.nature := CASE WHEN parent_row.nature = 'EQUITY' THEN 'LIABILITY' ELSE parent_row.nature END;
+                        NEW.is_equity_classification := COALESCE(parent_row.is_equity_classification, FALSE) OR parent_row.nature = 'EQUITY';
+                        NEW.report_type := CASE WHEN NEW.nature IN ('INCOME', 'EXPENSE') THEN 'PROFIT_AND_LOSS' ELSE 'BALANCE_SHEET' END;
+                        NEW.normal_balance := CASE WHEN NEW.nature IN ('ASSET', 'EXPENSE') THEN 'DR' ELSE 'CR' END;
+                        NEW.affects_gross_profit := CASE WHEN NEW.nature IN ('INCOME', 'EXPENSE') THEN COALESCE(parent_row.affects_gross_profit, FALSE) ELSE FALSE END;
+                    END IF;
+                ELSE
+                    IF NEW.nature = 'EQUITY' THEN
+                        NEW.is_equity_classification := TRUE;
+                    END IF;
+                    NEW.report_type := CASE WHEN NEW.nature IN ('INCOME', 'EXPENSE') THEN 'PROFIT_AND_LOSS' ELSE 'BALANCE_SHEET' END;
+                    NEW.normal_balance := CASE WHEN NEW.nature IN ('ASSET', 'EXPENSE') THEN 'DR' ELSE 'CR' END;
+                    IF NEW.nature NOT IN ('INCOME', 'EXPENSE') THEN
+                        NEW.affects_gross_profit := FALSE;
+                    END IF;
+                END IF;
+
+                RETURN NEW;
+            END;
+            $body$ LANGUAGE plpgsql;
+
+            DROP TRIGGER IF EXISTS trg_validate_account_group_hierarchy ON account_groups;
+            CREATE TRIGGER trg_validate_account_group_hierarchy
+            BEFORE INSERT OR UPDATE OR DELETE ON account_groups
+            FOR EACH ROW EXECUTE FUNCTION validate_account_group_hierarchy();
         `);
 
         // =========================================================================
@@ -42,7 +190,7 @@ export const initAccountingSchema = async (dbPool) => {
             CREATE TABLE IF NOT EXISTS ledgers (
                 ledger_id BIGSERIAL PRIMARY KEY,
                 company_id BIGINT REFERENCES companies(company_id) ON DELETE CASCADE,
-                group_id BIGINT NOT NULL REFERENCES account_groups(group_id) ON DELETE RESTRICT,
+                group_id BIGINT REFERENCES account_groups(group_id) ON DELETE RESTRICT,
                 ledger_name VARCHAR(200) NOT NULL,
                 ledger_code VARCHAR(50) NOT NULL,
                 currency_code VARCHAR(3) NOT NULL DEFAULT 'INR',
@@ -62,11 +210,76 @@ export const initAccountingSchema = async (dbPool) => {
                 CONSTRAINT uq_company_ledger_code UNIQUE (company_id, ledger_code),
                 CONSTRAINT uq_company_ledger_name UNIQUE (company_id, ledger_name)
             );
+            ALTER TABLE ledgers ALTER COLUMN group_id DROP NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_ledgers_group ON ledgers(group_id);
             CREATE INDEX IF NOT EXISTS idx_ledgers_company_active ON ledgers(company_id, is_active);
             ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS opening_balance_date DATE DEFAULT CURRENT_DATE;
             ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS notes TEXT;
             ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS is_system_defined BOOLEAN DEFAULT FALSE;
+            ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS alias VARCHAR(150);
+            ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS system_role VARCHAR(30);
+            ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS is_reserved_system_account BOOLEAN NOT NULL DEFAULT FALSE;
+            ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS mailing_details JSONB;
+            ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS banking_details JSONB;
+            ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS tax_details JSONB;
+            ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS created_by BIGINT REFERENCES employees(employee_id);
+            ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS updated_by BIGINT REFERENCES employees(employee_id);
+
+            ALTER TABLE ledgers DROP CONSTRAINT IF EXISTS ck_ledgers_ordinary_requires_group;
+            ALTER TABLE ledgers ADD CONSTRAINT ck_ledgers_ordinary_requires_group CHECK (
+                COALESCE(is_reserved_system_account, FALSE) = TRUE OR group_id IS NOT NULL
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_ledgers_company_reserved_pnl
+                ON ledgers(company_id) WHERE system_role = 'PROFIT_AND_LOSS';
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_ledgers_company_system_cash
+                ON ledgers(company_id) WHERE system_role = 'CASH';
+            CREATE INDEX IF NOT EXISTS idx_ledgers_system_role
+                ON ledgers(company_id, system_role) WHERE system_role IS NOT NULL;
+
+            CREATE OR REPLACE FUNCTION validate_ledger_group_constraints()
+            RETURNS TRIGGER AS $body$
+            DECLARE
+                grp_company_id BIGINT;
+                grp_active BOOLEAN;
+            BEGIN
+                IF COALESCE(NEW.is_reserved_system_account, FALSE) = TRUE THEN
+                    IF NEW.system_role = 'PROFIT_AND_LOSS' AND NEW.group_id IS NOT NULL THEN
+                        RAISE EXCEPTION 'Reserved system ledger Profit & Loss A/c must remain directly under Primary (group_id must be NULL).';
+                    END IF;
+                ELSE
+                    IF NEW.group_id IS NULL THEN
+                        RAISE EXCEPTION 'Ordinary ledger "%" must belong to an accounting group.', NEW.ledger_name;
+                    END IF;
+                    SELECT company_id, COALESCE(is_active, TRUE)
+                    INTO grp_company_id, grp_active
+                    FROM account_groups
+                    WHERE group_id = NEW.group_id;
+
+                    IF NOT FOUND THEN
+                        RAISE EXCEPTION 'Accounting group % does not exist.', NEW.group_id;
+                    END IF;
+                    IF grp_company_id IS NOT NULL AND NEW.company_id IS NOT NULL AND grp_company_id <> NEW.company_id THEN
+                        RAISE EXCEPTION 'Cross-company group assignment is prohibited for ledger "%".', NEW.ledger_name;
+                    END IF;
+                    IF TG_OP = 'INSERT' AND NOT grp_active THEN
+                        RAISE EXCEPTION 'Cannot create ledger "%" under inactive accounting group %.', NEW.ledger_name, NEW.group_id;
+                    END IF;
+                END IF;
+
+                IF TG_OP = 'UPDATE' AND COALESCE(OLD.is_reserved_system_account, FALSE) = TRUE THEN
+                    IF COALESCE(NEW.is_reserved_system_account, FALSE) = FALSE OR NEW.system_role IS DISTINCT FROM OLD.system_role THEN
+                        RAISE EXCEPTION 'Reserved system account status of "%" cannot be removed.', OLD.ledger_name;
+                    END IF;
+                END IF;
+                RETURN NEW;
+            END;
+            $body$ LANGUAGE plpgsql;
+
+            DROP TRIGGER IF EXISTS trg_validate_ledger_group_constraints ON ledgers;
+            CREATE TRIGGER trg_validate_ledger_group_constraints
+            BEFORE INSERT OR UPDATE ON ledgers
+            FOR EACH ROW EXECUTE FUNCTION validate_ledger_group_constraints();
         `);
 
         // =========================================================================
@@ -236,7 +449,34 @@ export const initAccountingSchema = async (dbPool) => {
                 posted_at TIMESTAMP WITH TIME ZONE,
                 CONSTRAINT uq_branch_voucher_number UNIQUE (branch_id, voucher_type_id, voucher_number)
             );
+            ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(120);
+            ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;
+            ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS is_cancelled BOOLEAN NOT NULL DEFAULT FALSE;
+            ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP WITH TIME ZONE;
+            ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS cancelled_by BIGINT REFERENCES employees(employee_id);
+            ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS cancellation_reason TEXT;
+            ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS original_voucher_id BIGINT REFERENCES vouchers(voucher_id);
+            DO $vch_src_ck$
+            BEGIN
+                IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'vouchers_source_module_check') THEN
+                    ALTER TABLE vouchers DROP CONSTRAINT vouchers_source_module_check;
+                END IF;
+                ALTER TABLE vouchers ADD CONSTRAINT vouchers_source_module_check
+                CHECK (source_module IN (
+                    'MANUAL', 'SALES_INVOICE', 'PURCHASE_INVOICE', 'RECEIPT', 'PAYMENT',
+                    'CREDIT_NOTE', 'DEBIT_NOTE', 'INVENTORY_CLEARING', 'PAYROLL',
+                    'FIXED_ASSETS', 'MANUFACTURING', 'YEAR_END_CLOSING'
+                ));
+            END $vch_src_ck$;
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_vouchers_company_idempotency
+                ON vouchers(company_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_vouchers_date ON vouchers(branch_id, voucher_date);
+            CREATE INDEX IF NOT EXISTS idx_vouchers_company_posted_date
+                ON vouchers(company_id, is_posted, voucher_date)
+                WHERE COALESCE(is_cancelled, FALSE) = FALSE;
+            CREATE INDEX IF NOT EXISTS idx_vouchers_company_branch_date
+                ON vouchers(company_id, branch_id, voucher_date)
+                WHERE is_posted = TRUE AND COALESCE(is_cancelled, FALSE) = FALSE;
             CREATE INDEX IF NOT EXISTS idx_vouchers_source ON vouchers(source_module, source_document_id);
 
             CREATE TABLE IF NOT EXISTS voucher_lines (
@@ -283,6 +523,33 @@ export const initAccountingSchema = async (dbPool) => {
             AFTER INSERT OR UPDATE OR DELETE ON voucher_lines
             DEFERRABLE INITIALLY DEFERRED
             FOR EACH ROW EXECUTE FUNCTION validate_posted_voucher_balance();
+
+            CREATE OR REPLACE FUNCTION block_reserved_ledger_routine_posting()
+            RETURNS TRIGGER AS $body$
+            DECLARE
+                v_is_reserved BOOLEAN;
+                v_ledger_name VARCHAR(200);
+                v_source_module VARCHAR(30);
+            BEGIN
+                SELECT COALESCE(l.is_reserved_system_account, FALSE), l.ledger_name
+                INTO v_is_reserved, v_ledger_name
+                FROM ledgers l
+                WHERE l.ledger_id = NEW.ledger_id;
+
+                IF COALESCE(v_is_reserved, FALSE) = TRUE THEN
+                    SELECT source_module INTO v_source_module FROM vouchers WHERE voucher_id = NEW.voucher_id;
+                    IF COALESCE(v_source_module, 'MANUAL') <> 'YEAR_END_CLOSING' THEN
+                        RAISE EXCEPTION 'Routine voucher posting is prohibited on reserved system ledger "%".', v_ledger_name;
+                    END IF;
+                END IF;
+                RETURN NEW;
+            END;
+            $body$ LANGUAGE plpgsql;
+
+            DROP TRIGGER IF EXISTS trg_block_reserved_ledger_routine_posting ON voucher_lines;
+            CREATE TRIGGER trg_block_reserved_ledger_routine_posting
+            BEFORE INSERT OR UPDATE OF ledger_id ON voucher_lines
+            FOR EACH ROW EXECUTE FUNCTION block_reserved_ledger_routine_posting();
 
             CREATE TABLE IF NOT EXISTS bill_allocations (
                 allocation_id BIGSERIAL PRIMARY KEY,
@@ -757,6 +1024,8 @@ export const initAccountingSchema = async (dbPool) => {
                 allocated_amount NUMERIC(16, 4) NOT NULL CHECK (allocated_amount > 0.0000),
                 CONSTRAINT uq_voucher_line_cc UNIQUE (voucher_line_id, cost_centre_id)
             );
+            CREATE INDEX IF NOT EXISTS idx_vl_cc_alloc_cost_centre
+                ON voucher_line_cost_allocations(cost_centre_id, voucher_line_id);
 
             CREATE TABLE IF NOT EXISTS budgets (
                 budget_id BIGSERIAL PRIMARY KEY,
@@ -826,13 +1095,22 @@ export const initAccountingSchema = async (dbPool) => {
                 company_id BIGINT REFERENCES companies(company_id) ON DELETE CASCADE,
                 entity_name VARCHAR(100) NOT NULL,
                 entity_id BIGINT NOT NULL,
-                action_type VARCHAR(20) NOT NULL CHECK (action_type IN ('INSERT', 'POST', 'CANCEL', 'REVERSE', 'LOCK', 'UNLOCK')),
+                action_type VARCHAR(20) NOT NULL CHECK (action_type IN ('INSERT', 'POST', 'CANCEL', 'REVERSE', 'LOCK', 'UNLOCK', 'UPDATE', 'ALTER', 'DELETE', 'MIGRATE')),
                 pre_state JSONB,
                 post_state JSONB,
                 performed_by BIGINT REFERENCES employees(employee_id),
                 client_ip_address VARCHAR(45),
                 timestamp TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            DO $audit_ck$
+            BEGIN
+                IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'accounting_audit_logs_action_type_check') THEN
+                    ALTER TABLE accounting_audit_logs DROP CONSTRAINT accounting_audit_logs_action_type_check;
+                END IF;
+                ALTER TABLE accounting_audit_logs
+                ADD CONSTRAINT accounting_audit_logs_action_type_check
+                CHECK (action_type IN ('INSERT', 'POST', 'CANCEL', 'REVERSE', 'LOCK', 'UNLOCK', 'UPDATE', 'ALTER', 'DELETE', 'MIGRATE'));
+            END $audit_ck$;
             CREATE INDEX IF NOT EXISTS idx_audit_entity ON accounting_audit_logs(entity_name, entity_id);
 
             CREATE TABLE IF NOT EXISTS party_master (
@@ -1012,9 +1290,11 @@ export const initAccountingSchema = async (dbPool) => {
 /**
  * Seeds standard system account groups & voucher types for each company
  */
-export const seedStandardAccountingMasters = async (client) => {
-    // 1. Fetch all companies
-    const companiesRes = await client.query('SELECT company_id FROM companies');
+export const seedStandardAccountingMasters = async (client, targetCompanyId = null) => {
+    // 1. Fetch target company or all companies
+    const companiesRes = targetCompanyId
+        ? await client.query('SELECT company_id FROM companies WHERE company_id = $1', [targetCompanyId])
+        : await client.query('SELECT company_id FROM companies');
     const companies = companiesRes.rows;
 
     for (const comp of companies) {
@@ -1036,111 +1316,41 @@ export const seedStandardAccountingMasters = async (client) => {
             `, [cId, tax.name, tax.total, tax.cgst, tax.sgst, tax.igst]);
         }
 
-        // Check if standard groups already exist for this company
-        const existingGroupsRes = await client.query('SELECT COUNT(*) FROM account_groups WHERE company_id = $1', [cId]);
-        if (parseInt(existingGroupsRes.rows[0].count, 10) === 0) {
-            console.log(`🌱 Seeding standard Chart of Accounts for company ID: ${cId}`);
+        // Idempotently ensure all 28 predefined Tally accounting groups (15 Primary + 13 Subgroups) exist
+        const tallyGroupInit = await ensurePredefinedTallyGroups(client, cId);
+        const groupsByCode = tallyGroupInit.groups_by_code;
 
-            // Primary Root Groups
-            const rootGroups = [
-                { name: 'Assets', code: 'GRP-ASSET', nature: 'ASSET', gp: false },
-                { name: 'Liabilities', code: 'GRP-LIAB', nature: 'LIABILITY', gp: false },
-                { name: 'Equity & Capital', code: 'GRP-EQUITY', nature: 'EQUITY', gp: false },
-                { name: 'Income / Revenue', code: 'GRP-INCOME', nature: 'INCOME', gp: true },
-                { name: 'Expenses', code: 'GRP-EXPENSE', nature: 'EXPENSE', gp: true }
-            ];
-
-            const createdRoots = {};
-            for (const g of rootGroups) {
-                const res = await client.query(`
-                    INSERT INTO account_groups (company_id, parent_group_id, group_name, group_code, nature, affects_gross_profit, is_system_group)
-                    VALUES ($1, NULL, $2, $3, $4, $5, TRUE)
-                    RETURNING group_id, group_code
-                `, [cId, g.name, g.code, g.nature, g.gp]);
-                createdRoots[g.code] = res.rows[0].group_id;
-            }
-
-            // Standard Sub-Groups
-            const subGroups = [
-                // Assets Subgroups
-                { parent: 'GRP-ASSET', name: 'Current Assets', code: 'GRP-CA', nature: 'ASSET', gp: false },
-                { parent: 'GRP-ASSET', name: 'Fixed Assets', code: 'GRP-FA', nature: 'ASSET', gp: false },
-                { parent: 'GRP-ASSET', name: 'Investments', code: 'GRP-INV', nature: 'ASSET', gp: false },
-                // Liabilities Subgroups
-                { parent: 'GRP-LIAB', name: 'Current Liabilities', code: 'GRP-CL', nature: 'LIABILITY', gp: false },
-                { parent: 'GRP-LIAB', name: 'Loans & Borrowings', code: 'GRP-LOAN', nature: 'LIABILITY', gp: false },
-                // Income Subgroups
-                { parent: 'GRP-INCOME', name: 'Direct Incomes', code: 'GRP-DIR-INC', nature: 'INCOME', gp: true },
-                { parent: 'GRP-INCOME', name: 'Indirect Incomes', code: 'GRP-INDIR-INC', nature: 'INCOME', gp: false },
-                // Expense Subgroups
-                { parent: 'GRP-EXPENSE', name: 'Direct Expenses', code: 'GRP-DIR-EXP', nature: 'EXPENSE', gp: true },
-                { parent: 'GRP-EXPENSE', name: 'Indirect Expenses', code: 'GRP-INDIR-EXP', nature: 'EXPENSE', gp: false }
-            ];
-
-            const createdSubs = {};
-            for (const sg of subGroups) {
-                const res = await client.query(`
-                    INSERT INTO account_groups (company_id, parent_group_id, group_name, group_code, nature, affects_gross_profit, is_system_group)
-                    VALUES ($1, $2, $3, $4, $5, $6, TRUE)
-                    RETURNING group_id, group_code
-                `, [cId, createdRoots[sg.parent], sg.name, sg.code, sg.nature, sg.gp]);
-                createdSubs[sg.code] = res.rows[0].group_id;
-            }
-
-            // Level-3 Essential Control Groups
-            const controlGroups = [
-                { parent: 'GRP-CA', name: 'Sundry Debtors (Customers)', code: 'GRP-DEBTORS', nature: 'ASSET', gp: false },
-                { parent: 'GRP-CA', name: 'Cash-in-Hand', code: 'GRP-CASH', nature: 'ASSET', gp: false },
-                { parent: 'GRP-CA', name: 'Bank Accounts', code: 'GRP-BANK', nature: 'ASSET', gp: false },
-                { parent: 'GRP-CA', name: 'Stock-in-Hand', code: 'GRP-STOCK', nature: 'ASSET', gp: false },
-                { parent: 'GRP-CL', name: 'Sundry Creditors (Suppliers)', code: 'GRP-CREDITORS', nature: 'LIABILITY', gp: false },
-                { parent: 'GRP-CL', name: 'Duties & Taxes (GST/TDS)', code: 'GRP-TAXES', nature: 'LIABILITY', gp: false },
-                { parent: 'GRP-DIR-INC', name: 'Sales Accounts', code: 'GRP-SALES', nature: 'INCOME', gp: true },
-                { parent: 'GRP-DIR-EXP', name: 'Purchase Accounts', code: 'GRP-PURCHASE', nature: 'EXPENSE', gp: true }
-            ];
-
-            for (const cg of controlGroups) {
-                const parentId = createdSubs[cg.parent];
-                await client.query(`
-                    INSERT INTO account_groups (company_id, parent_group_id, group_name, group_code, nature, affects_gross_profit, is_system_group)
-                    VALUES ($1, $2, $3, $4, $5, $6, TRUE)
-                `, [cId, parentId, cg.name, cg.code, cg.nature, cg.gp]);
-            }
-
-            // Seed Essential Default Ledgers (Cash, Default Sales, Default Purchase, GST ledgers, Round Off)
-            const salesGroupRes = await client.query("SELECT group_id FROM account_groups WHERE company_id = $1 AND group_code = 'GRP-SALES'", [cId]);
-            const purchGroupRes = await client.query("SELECT group_id FROM account_groups WHERE company_id = $1 AND group_code = 'GRP-PURCHASE'", [cId]);
-            const taxGroupRes = await client.query("SELECT group_id FROM account_groups WHERE company_id = $1 AND group_code = 'GRP-TAXES'", [cId]);
-            const cashGroupRes = await client.query("SELECT group_id FROM account_groups WHERE company_id = $1 AND group_code = 'GRP-CASH'", [cId]);
-            const bankGroupRes = await client.query("SELECT group_id FROM account_groups WHERE company_id = $1 AND group_code = 'GRP-BANK'", [cId]);
-            const indirExpGroupRes = await client.query("SELECT group_id FROM account_groups WHERE company_id = $1 AND group_code = 'GRP-INDIR-EXP'", [cId]);
-
+        // Seed essential default system ledgers ONLY when initializing a company with zero existing ledgers
+        const existingLedgersRes = await client.query('SELECT COUNT(*)::INT AS cnt FROM ledgers WHERE company_id = $1', [cId]);
+        if (existingLedgersRes.rows[0].cnt === 0) {
             const defaultLedgers = [
-                { name: 'General Sales Account', code: 'LED-SALES-GEN', groupId: salesGroupRes.rows[0]?.group_id, taxType: 'NONE' },
-                { name: 'General Purchase Account', code: 'LED-PURCH-GEN', groupId: purchGroupRes.rows[0]?.group_id, taxType: 'NONE' },
-                { name: 'Cash Account', code: 'LED-CASH-MAIN', groupId: cashGroupRes.rows[0]?.group_id, taxType: 'NONE' },
-                { name: 'Main Bank Account', code: 'LED-BANK-MAIN', groupId: bankGroupRes.rows[0]?.group_id, taxType: 'NONE' },
-                { name: 'General Expense Account', code: 'LED-EXP-GEN', groupId: indirExpGroupRes.rows[0]?.group_id, taxType: 'NONE' },
-                { name: 'Output CGST', code: 'LED-TAX-OUT-CGST', groupId: taxGroupRes.rows[0]?.group_id, taxType: 'CGST' },
-                { name: 'Output SGST', code: 'LED-TAX-OUT-SGST', groupId: taxGroupRes.rows[0]?.group_id, taxType: 'SGST' },
-                { name: 'Output IGST', code: 'LED-TAX-OUT-IGST', groupId: taxGroupRes.rows[0]?.group_id, taxType: 'IGST' },
-                { name: 'Input CGST', code: 'LED-TAX-IN-CGST', groupId: taxGroupRes.rows[0]?.group_id, taxType: 'CGST' },
-                { name: 'Input SGST', code: 'LED-TAX-IN-SGST', groupId: taxGroupRes.rows[0]?.group_id, taxType: 'SGST' },
-                { name: 'Input IGST', code: 'LED-TAX-IN-IGST', groupId: taxGroupRes.rows[0]?.group_id, taxType: 'IGST' },
-                { name: 'Round Off Account', code: 'LED-ROUND-OFF', groupId: indirExpGroupRes.rows[0]?.group_id, taxType: 'NONE' }
+                { name: 'General Sales Account', code: 'LED-SALES-GEN', groupId: groupsByCode.SALES_ACCOUNTS, taxType: 'NONE', sys: true },
+                { name: 'General Purchase Account', code: 'LED-PURCH-GEN', groupId: groupsByCode.PURCHASE_ACCOUNTS, taxType: 'NONE', sys: true },
+                { name: 'Cash Account', code: 'LED-CASH-MAIN', groupId: groupsByCode.CASH_IN_HAND, taxType: 'NONE', sys: true },
+                { name: 'Main Bank Account', code: 'LED-BANK-MAIN', groupId: groupsByCode.BANK_ACCOUNTS, taxType: 'NONE', sys: true },
+                { name: 'General Expense Account', code: 'LED-EXP-GEN', groupId: groupsByCode.INDIRECT_EXPENSES, taxType: 'NONE', sys: true },
+                { name: 'Output CGST', code: 'LED-TAX-OUT-CGST', groupId: groupsByCode.DUTIES_TAXES, taxType: 'CGST', sys: true },
+                { name: 'Output SGST', code: 'LED-TAX-OUT-SGST', groupId: groupsByCode.DUTIES_TAXES, taxType: 'SGST', sys: true },
+                { name: 'Output IGST', code: 'LED-TAX-OUT-IGST', groupId: groupsByCode.DUTIES_TAXES, taxType: 'IGST', sys: true },
+                { name: 'Input CGST', code: 'LED-TAX-IN-CGST', groupId: groupsByCode.DUTIES_TAXES, taxType: 'CGST', sys: true },
+                { name: 'Input SGST', code: 'LED-TAX-IN-SGST', groupId: groupsByCode.DUTIES_TAXES, taxType: 'SGST', sys: true },
+                { name: 'Input IGST', code: 'LED-TAX-IN-IGST', groupId: groupsByCode.DUTIES_TAXES, taxType: 'IGST', sys: true },
+                { name: 'Round Off Account', code: 'LED-ROUND-OFF', groupId: groupsByCode.INDIRECT_EXPENSES, taxType: 'NONE', sys: true }
             ];
 
             for (const dl of defaultLedgers) {
                 if (dl.groupId) {
                     await client.query(`
-                        INSERT INTO
-                         ledgers (company_id, group_id, ledger_name, ledger_code, tax_type, is_active)
-                        VALUES ($1, $2, $3, $4, $5, TRUE)
+                        INSERT INTO ledgers (company_id, group_id, ledger_name, ledger_code, tax_type, is_active, is_system_defined)
+                        VALUES ($1, $2, $3, $4, $5, TRUE, $6)
                         ON CONFLICT (company_id, ledger_code) DO NOTHING
-                    `, [cId, dl.groupId, dl.name, dl.code, dl.taxType]);
+                    `, [cId, dl.groupId, dl.name, dl.code, dl.taxType, dl.sys]);
                 }
             }
         }
+
+        // Idempotently ensure predefined Cash and reserved Profit & Loss A/c system ledgers exist
+        await ensurePredefinedSystemLedgers(client, cId, groupsByCode);
 
         // Check if standard voucher types exist
         const existingVouchersRes = await client.query('SELECT COUNT(*) FROM voucher_types WHERE company_id = $1', [cId]);

@@ -1,6 +1,7 @@
 import pool from '../config/database.js';
 import { applyLedgerBalance, resolveFinancialYearForDate } from '../services/AccountingPosting.js';
 import { resolveTaxRates } from '../services/TaxMaster.js';
+import { resolveFilterGroupIds } from '../services/LedgerService.js';
 import { recalculateLedgerBalance } from './Accounting.Controller.js';
 
 // Helper: Sanitize foreign keys / BigInt IDs (convert empty string, 'null', etc. to null)
@@ -28,7 +29,7 @@ export const resolveSalesAuxLedger = async (client, companyId, {
     fallbackCode = null,
     name,
     taxType = 'NONE',
-    groupCodes = ['GRP-TAXES', 'DUTIES_AND_TAXES'],
+    groupCodes = ['GRP-TAXES', 'DUTIES_TAXES', 'DUTIES_AND_TAXES'],
     normalSide = 'CR'
 }) => {
     const codes = fallbackCode ? [primaryCode, fallbackCode] : [primaryCode];
@@ -41,12 +42,19 @@ export const resolveSalesAuxLedger = async (client, companyId, {
     );
     if (existing.rows.length > 0) return existing.rows[0].ledger_id;
 
+    const normalizedGroupCodes = Array.from(new Set([
+        ...groupCodes.map((c) => String(c || '').toUpperCase()),
+        ...(groupCodes.some((c) => String(c || '').toUpperCase().includes('TAX')) ? ['DUTIES_TAXES'] : []),
+        ...(groupCodes.some((c) => String(c || '').toUpperCase().includes('INDIR')) ? ['INDIRECT_EXPENSES'] : []),
+        ...(groupCodes.some((c) => String(c || '').toUpperCase().includes('SALES')) ? ['SALES_ACCOUNTS'] : [])
+    ]));
     const grp = await client.query(
         `SELECT group_id FROM account_groups
-         WHERE (company_id = $1 OR company_id IS NULL) AND group_code = ANY($2)
-         ORDER BY (company_id = $1) DESC NULLS LAST
+         WHERE (company_id = $1 OR company_id IS NULL)
+           AND (UPPER(COALESCE(system_group_code, '')) = ANY($2) OR UPPER(group_code) = ANY($2))
+         ORDER BY (company_id = $1) DESC NULLS LAST, (system_group_code IS NOT NULL) DESC
          LIMIT 1`,
-        [companyId, groupCodes]
+        [companyId, normalizedGroupCodes]
     );
     const gid = grp.rows[0]?.group_id;
     const created = await client.query(
@@ -342,7 +350,7 @@ export const createSalesInvoice = async (req, res) => {
         let salesLedgerId;
         if (salesLedRes.rows.length === 0) {
             // Find Sales Accounts group
-            const grpRes = await client.query(`SELECT group_id FROM account_groups WHERE (company_id = $1 OR company_id IS NULL) AND (group_code = 'GRP-SALES' OR group_code = 'SALES_ACCOUNTS') LIMIT 1`, [companyId]);
+            const grpRes = await client.query(`SELECT group_id FROM account_groups WHERE (company_id = $1 OR company_id IS NULL) AND (system_group_code = 'SALES_ACCOUNTS' OR group_code IN ('GRP-SALES', 'SALES_ACCOUNTS')) ORDER BY (company_id = $1) DESC NULLS LAST LIMIT 1`, [companyId]);
             const gid = grpRes.rows[0]?.group_id;
             const newLed = await client.query(`
                 INSERT INTO ledgers (company_id, group_id, ledger_name, ledger_code, opening_balance_type, current_balance_type)
@@ -429,13 +437,21 @@ export const createSalesInvoice = async (req, res) => {
         // CREDIT: IGST Output (if any)
         // CREDIT/DEBIT: Round Off (if any)
         // =====================================================================
-        const vtRes = await client.query(`SELECT voucher_type_id FROM voucher_types WHERE voucher_type_code IN ('VCH-SALES', 'SALES') LIMIT 1`);
+        const vtRes = await client.query(
+            `SELECT voucher_type_id FROM voucher_types
+             WHERE (company_id = $1 OR company_id IS NULL)
+               AND voucher_type_code IN ('VCH-SALES', 'SALES')
+             ORDER BY (company_id = $1) DESC NULLS LAST
+             LIMIT 1`,
+            [companyId]
+        );
         const voucherTypeId = vtRes.rows[0]?.voucher_type_id;
 
         const countV = await client.query(`SELECT COUNT(*)::INT AS cnt FROM vouchers WHERE company_id = $1`, [companyId]);
         const vNum = `V-SAL-${new Date().getFullYear()}-${(countV.rows[0].cnt + 1).toString().padStart(4, '0')}`;
 
         const voucherNarration = cleanNarration || `Sales Invoice ${invoiceNumber} issued to ${customer.trade_name}`;
+        // Always post finalized Sales Invoices immediately on issuance (Tally accrual accounting)
         const voucherRes = await client.query(`
             INSERT INTO vouchers (
                 company_id, branch_id, financial_year_id, voucher_type_id, voucher_number, voucher_date,
@@ -444,12 +460,12 @@ export const createSalesInvoice = async (req, res) => {
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $6, $8, 'SALES_INVOICE', $9,
-                $10, $11, $11, CURRENT_TIMESTAMP
+                TRUE, $10, $10, CURRENT_TIMESTAMP
             ) RETURNING *
         `, [
             companyId, branchId, fyContext.financial_year_id, voucherTypeId, vNum, invoice_date,
             invoiceNumber, voucherNarration,
-            invoice.sales_invoice_id, isPaidImmediately, createdBy
+            invoice.sales_invoice_id, createdBy
         ]);
         const voucher = voucherRes.rows[0];
 
@@ -489,7 +505,7 @@ export const createSalesInvoice = async (req, res) => {
                 fallbackCode: 'CGST_OUT',
                 name: 'Output CGST',
                 taxType: 'CGST',
-                groupCodes: ['GRP-TAXES', 'DUTIES_AND_TAXES'],
+                groupCodes: ['GRP-TAXES', 'DUTIES_TAXES', 'DUTIES_AND_TAXES'],
                 normalSide: 'CR'
             });
             await client.query(`
@@ -507,7 +523,7 @@ export const createSalesInvoice = async (req, res) => {
                 fallbackCode: 'SGST_OUT',
                 name: 'Output SGST',
                 taxType: 'SGST',
-                groupCodes: ['GRP-TAXES', 'DUTIES_AND_TAXES'],
+                groupCodes: ['GRP-TAXES', 'DUTIES_TAXES', 'DUTIES_AND_TAXES'],
                 normalSide: 'CR'
             });
             await client.query(`
@@ -525,7 +541,7 @@ export const createSalesInvoice = async (req, res) => {
                 fallbackCode: 'IGST_OUT',
                 name: 'Output IGST',
                 taxType: 'IGST',
-                groupCodes: ['GRP-TAXES', 'DUTIES_AND_TAXES'],
+                groupCodes: ['GRP-TAXES', 'DUTIES_TAXES', 'DUTIES_AND_TAXES'],
                 normalSide: 'CR'
             });
             await client.query(`
@@ -563,11 +579,9 @@ export const createSalesInvoice = async (req, res) => {
             WHERE sales_invoice_id = $2
         `, [voucher.voucher_id, invoice.sales_invoice_id]);
 
-        // Only update live ledger balances if posted at invoice time; otherwise balances are posted upon collection
-        if (isPaidImmediately) {
-            for (const lid of touchedLedgers) {
-                await recalculateLedgerBalance(client, lid, companyId);
-            }
+        // Update live ledger balances immediately when finalized Sales Invoice is posted
+        for (const lid of touchedLedgers) {
+            await recalculateLedgerBalance(client, lid, companyId);
         }
 
         if (cleanQuotationId) {
@@ -852,12 +866,15 @@ export const recordReceiptSettlement = async (req, res) => {
                     targetPaymentLedgerId = baRes.rows[0].ledger_id;
                     selectedBankDetails = baRes.rows[0];
                 } else {
-                    const ledCheck = await client.query(`
-                        SELECT l.ledger_id, l.ledger_name, l.ledger_code
-                        FROM ledgers l
-                        JOIN account_groups ag ON ag.group_id = l.group_id
-                        WHERE l.ledger_id::TEXT = $1 AND l.company_id = $2 AND ag.group_code IN ('GRP-BANK', 'BANK_ACCOUNTS') AND l.is_active = TRUE
-                    `, [String(bank_account_id), companyId]);
+                    const bankGroupIds = await resolveFilterGroupIds(client, companyId, { groupCode: 'BANK_ACCOUNTS,BANK_OD' });
+                    const ledCheck = bankGroupIds?.length
+                        ? await client.query(`
+                            SELECT l.ledger_id, l.ledger_name, l.ledger_code
+                            FROM ledgers l
+                            WHERE l.ledger_id::TEXT = $1 AND l.company_id = $2
+                              AND l.group_id = ANY($3::BIGINT[]) AND l.is_active = TRUE
+                        `, [String(bank_account_id), companyId, bankGroupIds])
+                        : { rows: [] };
                     if (ledCheck.rows.length > 0) {
                         targetPaymentLedgerId = ledCheck.rows[0].ledger_id;
                         selectedBankDetails = {
@@ -881,14 +898,16 @@ export const recordReceiptSettlement = async (req, res) => {
                     targetPaymentLedgerId = defaultBankRes.rows[0].ledger_id;
                     selectedBankDetails = defaultBankRes.rows[0];
                 } else {
-                    const fallbackRes = await client.query(`
-                        SELECT l.ledger_id, l.ledger_name, l.ledger_code
-                        FROM ledgers l
-                        JOIN account_groups ag ON l.group_id = ag.group_id
-                        WHERE l.company_id = $1 AND ag.group_code IN ('GRP-BANK', 'BANK_ACCOUNTS') AND l.is_active = TRUE
-                        ORDER BY (l.ledger_code = 'LED-BANK-MAIN') DESC, l.ledger_id ASC
-                        LIMIT 1
-                    `, [companyId]);
+                    const bankGroupIds = await resolveFilterGroupIds(client, companyId, { groupCode: 'BANK_ACCOUNTS,BANK_OD' });
+                    const fallbackRes = bankGroupIds?.length
+                        ? await client.query(`
+                            SELECT l.ledger_id, l.ledger_name, l.ledger_code
+                            FROM ledgers l
+                            WHERE l.company_id = $1 AND l.group_id = ANY($2::BIGINT[]) AND l.is_active = TRUE
+                            ORDER BY (l.ledger_code = 'LED-BANK-MAIN') DESC, l.ledger_id ASC
+                            LIMIT 1
+                        `, [companyId, bankGroupIds])
+                        : { rows: [] };
                     if (fallbackRes.rows.length > 0) {
                         targetPaymentLedgerId = fallbackRes.rows[0].ledger_id;
                         selectedBankDetails = {
@@ -909,43 +928,44 @@ export const recordReceiptSettlement = async (req, res) => {
                 });
             }
         } else {
-            // CASH mode
-            if (payment_ledger_id) {
+            // CASH mode (resolves Cash-in-hand and all nested custom Cash subgroups)
+            const cashGroupIds = await resolveFilterGroupIds(client, companyId, { groupCode: 'CASH_IN_HAND' });
+            if (payment_ledger_id && cashGroupIds?.length) {
                 const ledCheck = await client.query(`
                     SELECT l.ledger_id, l.ledger_name, l.current_balance, l.current_balance_type
                     FROM ledgers l
-                    JOIN account_groups ag ON ag.group_id = l.group_id
-                    WHERE l.ledger_id::TEXT = $1 AND l.company_id = $2 AND ag.group_code IN ('GRP-CASH', 'CASH_IN_HAND') AND l.is_active = TRUE
-                `, [String(payment_ledger_id), companyId]);
+                    WHERE l.ledger_id::TEXT = $1 AND l.company_id = $2
+                      AND l.group_id = ANY($3::BIGINT[]) AND l.is_active = TRUE
+                `, [String(payment_ledger_id), companyId, cashGroupIds]);
                 if (ledCheck.rows.length > 0) {
                     targetPaymentLedgerId = ledCheck.rows[0].ledger_id;
                 }
             }
 
             if (!targetPaymentLedgerId) {
-                const fundedCashRes = await client.query(`
-                    SELECT l.ledger_id FROM ledgers l
-                    JOIN account_groups ag ON ag.group_id = l.group_id
-                    WHERE l.company_id = $1 AND ag.group_code IN ('GRP-CASH', 'CASH_IN_HAND') AND l.current_balance > 0 AND l.is_active = TRUE
-                    ORDER BY l.current_balance DESC
-                    LIMIT 1
-                `, [companyId]);
+                const fundedCashRes = cashGroupIds?.length
+                    ? await client.query(`
+                        SELECT l.ledger_id FROM ledgers l
+                        WHERE l.company_id = $1 AND l.group_id = ANY($2::BIGINT[]) AND l.current_balance > 0 AND l.is_active = TRUE
+                        ORDER BY l.current_balance DESC
+                        LIMIT 1
+                    `, [companyId, cashGroupIds])
+                    : { rows: [] };
                 if (fundedCashRes.rows.length > 0) {
                     targetPaymentLedgerId = fundedCashRes.rows[0].ledger_id;
                 } else {
-                    let payLedRes = await client.query(
-                        `SELECT ledger_id FROM ledgers WHERE company_id = $1 AND ledger_code = 'LED-CASH-MAIN' AND is_active = TRUE`,
+                    const payLedRes = await client.query(
+                        `SELECT ledger_id FROM ledgers WHERE company_id = $1 AND (system_role = 'CASH' OR ledger_code = 'LED-CASH-MAIN') AND is_active = TRUE ORDER BY (system_role = 'CASH') DESC LIMIT 1`,
                         [companyId]
                     );
                     if (payLedRes.rows.length > 0) {
                         targetPaymentLedgerId = payLedRes.rows[0].ledger_id;
-                    } else {
+                    } else if (cashGroupIds?.length) {
                         const fallbackRes = await client.query(`
                             SELECT l.ledger_id FROM ledgers l
-                            JOIN account_groups ag ON l.group_id = ag.group_id
-                            WHERE l.company_id = $1 AND ag.group_code IN ('GRP-CASH', 'CASH_IN_HAND') AND l.is_active = TRUE
+                            WHERE l.company_id = $1 AND l.group_id = ANY($2::BIGINT[]) AND l.is_active = TRUE
                             LIMIT 1
-                        `, [companyId]);
+                        `, [companyId, cashGroupIds]);
                         targetPaymentLedgerId = fallbackRes.rows[0]?.ledger_id;
                     }
                 }
@@ -970,7 +990,7 @@ export const recordReceiptSettlement = async (req, res) => {
             if (salesLedRes.rows.length > 0) {
                 targetSalesLedgerId = salesLedRes.rows[0].ledger_id;
             } else {
-                const grpRes = await client.query(`SELECT group_id FROM account_groups WHERE (company_id = $1 OR company_id IS NULL) AND (group_code = 'GRP-SALES' OR group_code = 'SALES_ACCOUNTS') LIMIT 1`, [companyId]);
+                const grpRes = await client.query(`SELECT group_id FROM account_groups WHERE (company_id = $1 OR company_id IS NULL) AND (system_group_code = 'SALES_ACCOUNTS' OR group_code IN ('GRP-SALES', 'SALES_ACCOUNTS')) ORDER BY (company_id = $1) DESC NULLS LAST LIMIT 1`, [companyId]);
                 const gid = grpRes.rows[0]?.group_id;
                 const newLed = await client.query(`
                     INSERT INTO ledgers (company_id, group_id, ledger_name, ledger_code, opening_balance_type, current_balance_type)
@@ -981,7 +1001,14 @@ export const recordReceiptSettlement = async (req, res) => {
         }
 
         // Post Double-Entry Receipt Voucher (VCH-RECEIPT)
-        const vtRes = await client.query(`SELECT voucher_type_id FROM voucher_types WHERE voucher_type_code IN ('VCH-RECEIPT', 'RECEIPT') LIMIT 1`);
+        const vtRes = await client.query(
+            `SELECT voucher_type_id FROM voucher_types
+             WHERE (company_id = $1 OR company_id IS NULL)
+               AND voucher_type_code IN ('VCH-RECEIPT', 'RECEIPT')
+             ORDER BY (company_id = $1) DESC NULLS LAST
+             LIMIT 1`,
+            [companyId]
+        );
         const voucherTypeId = vtRes.rows[0]?.voucher_type_id;
 
         const countV = await client.query(`SELECT COUNT(*)::INT AS cnt FROM vouchers WHERE company_id = $1`, [companyId]);
@@ -1024,19 +1051,29 @@ export const recordReceiptSettlement = async (req, res) => {
         let receiptSgstTotal = 0;
         let receiptIgstTotal = 0;
         let receiptRoundOffTotal = 0;
+        let infoSalesRecognized = 0;
+        let infoCgstTotal = 0;
+        let infoSgstTotal = 0;
+        let infoIgstTotal = 0;
+        let infoRoundOffTotal = 0;
         let allocatedTotal = 0;
 
         for (const item of invoiceAllocationDetails) {
             const inv = item.invoice;
             const allocAmt = item.allocated_amount;
             allocatedTotal = round2(allocatedTotal + allocAmt);
+            const split = splitReceiptAllocationByTax(inv, allocAmt);
 
             if (inv.invoice_voucher_posted) {
-                // Sales Invoice voucher was already posted at billing time -> settle Customer Receivable
+                // Sales Invoice voucher was already posted at billing time -> settle Customer Receivable only (no duplicate P&L)
                 customerSettlementCredit = round2(customerSettlementCredit + allocAmt);
+                infoSalesRecognized = round2(infoSalesRecognized + split.salesRevenue);
+                infoCgstTotal = round2(infoCgstTotal + split.cgst);
+                infoSgstTotal = round2(infoSgstTotal + split.sgst);
+                infoIgstTotal = round2(infoIgstTotal + split.igst);
+                infoRoundOffTotal = round2(infoRoundOffTotal + split.roundOff);
             } else {
-                // Revenue & tax are recognized on collection -> separate ex-tax sales from GST output liabilities
-                const split = splitReceiptAllocationByTax(inv, allocAmt);
+                // Legacy unposted invoice fallback -> recognize ex-tax sales & output GST upon collection
                 const invSalesLedgerId = inv.sales_ledger_id || targetSalesLedgerId;
                 salesRevenueByLedger.set(
                     invSalesLedgerId,
@@ -1150,7 +1187,7 @@ export const recordReceiptSettlement = async (req, res) => {
                 fallbackCode: 'CGST_OUT',
                 name: 'Output CGST',
                 taxType: 'CGST',
-                groupCodes: ['GRP-TAXES', 'DUTIES_AND_TAXES'],
+                groupCodes: ['GRP-TAXES', 'DUTIES_TAXES', 'DUTIES_AND_TAXES'],
                 normalSide: 'CR'
             });
             const taxLineRes = await client.query(`
@@ -1169,7 +1206,7 @@ export const recordReceiptSettlement = async (req, res) => {
                 fallbackCode: 'SGST_OUT',
                 name: 'Output SGST',
                 taxType: 'SGST',
-                groupCodes: ['GRP-TAXES', 'DUTIES_AND_TAXES'],
+                groupCodes: ['GRP-TAXES', 'DUTIES_TAXES', 'DUTIES_AND_TAXES'],
                 normalSide: 'CR'
             });
             const taxLineRes = await client.query(`
@@ -1188,7 +1225,7 @@ export const recordReceiptSettlement = async (req, res) => {
                 fallbackCode: 'IGST_OUT',
                 name: 'Output IGST',
                 taxType: 'IGST',
-                groupCodes: ['GRP-TAXES', 'DUTIES_AND_TAXES'],
+                groupCodes: ['GRP-TAXES', 'DUTIES_TAXES', 'DUTIES_AND_TAXES'],
                 normalSide: 'CR'
             });
             const taxLineRes = await client.query(`
@@ -1273,8 +1310,13 @@ export const recordReceiptSettlement = async (req, res) => {
 
         await client.query('COMMIT');
 
-        const totalSalesRecognized = Array.from(salesRevenueByLedger.values()).reduce((s, v) => round2(s + v), 0);
-        const totalTaxRecognized = round2(receiptCgstTotal + receiptSgstTotal + receiptIgstTotal);
+        const totalSalesRecognized = round2(
+            Array.from(salesRevenueByLedger.values()).reduce((s, v) => round2(s + v), 0) + infoSalesRecognized
+        );
+        const totalCgstBreakdown = round2(receiptCgstTotal + infoCgstTotal);
+        const totalSgstBreakdown = round2(receiptSgstTotal + infoSgstTotal);
+        const totalIgstBreakdown = round2(receiptIgstTotal + infoIgstTotal);
+        const totalTaxRecognized = round2(totalCgstBreakdown + totalSgstBreakdown + totalIgstBreakdown);
 
         return res.status(201).json({
             success: true,
@@ -1286,11 +1328,11 @@ export const recordReceiptSettlement = async (req, res) => {
                 breakdown: {
                     total_collected: receiptAmount,
                     sales_revenue: totalSalesRecognized,
-                    cgst: receiptCgstTotal,
-                    sgst: receiptSgstTotal,
-                    igst: receiptIgstTotal,
+                    cgst: totalCgstBreakdown,
+                    sgst: totalSgstBreakdown,
+                    igst: totalIgstBreakdown,
                     total_tax: totalTaxRecognized,
-                    round_off: receiptRoundOffTotal
+                    round_off: round2(receiptRoundOffTotal + infoRoundOffTotal)
                 }
             }
         });

@@ -1,6 +1,8 @@
 import pool from '../config/database.js';
 import { applyLedgerBalance, resolveFinancialYearForDate } from '../services/AccountingPosting.js';
 import { resolveTaxRates } from '../services/TaxMaster.js';
+import { computePurchaseAllocation } from '../services/AccountGroupService.js';
+import { resolveFilterGroupIds } from '../services/LedgerService.js';
 import { recalculateLedgerBalance } from './Accounting.Controller.js';
 
 export const getPendingGrns = async (req, res) => {
@@ -58,7 +60,14 @@ const generateDocNumber = async (client, companyId, prefix) => {
 const getTaxLedger = async (client, companyId, code, name, taxType = 'NONE') => {
     let resL = await client.query(`SELECT ledger_id FROM ledgers WHERE company_id = $1 AND ledger_code = $2`, [companyId, code]);
     if (resL.rows.length === 0) {
-        const grp = await client.query(`SELECT group_id FROM account_groups WHERE (company_id = $1 OR company_id IS NULL) AND (group_code = 'GRP-TAXES' OR group_code = 'DUTIES_AND_TAXES') LIMIT 1`, [companyId]);
+        const grp = await client.query(
+            `SELECT group_id FROM account_groups
+             WHERE (company_id = $1 OR company_id IS NULL)
+               AND (system_group_code = 'DUTIES_TAXES' OR group_code IN ('GRP-TAXES', 'DUTIES_TAXES', 'DUTIES_AND_TAXES'))
+             ORDER BY (company_id = $1) DESC NULLS LAST
+             LIMIT 1`,
+            [companyId]
+        );
         const gid = grp.rows[0]?.group_id;
         resL = await client.query(`
             INSERT INTO ledgers (company_id, group_id, ledger_name, ledger_code, opening_balance_type, current_balance_type, tax_type)
@@ -77,7 +86,7 @@ const getStockLedger = async (client, companyId, code, name) => {
 
     const group = await client.query(
         `SELECT group_id FROM account_groups
-         WHERE company_id = $1 AND group_code = 'GRP-STOCK'
+         WHERE company_id = $1 AND (system_group_code = 'STOCK_IN_HAND' OR group_code = 'GRP-STOCK')
          LIMIT 1`,
         [companyId]
     );
@@ -191,7 +200,7 @@ export const createPurchaseInvoice = async (req, res) => {
 
         // 1. Fetch Vendor & Accounting Ledger
         let vendorRes = await client.query(`
-            SELECT vp.*, l.ledger_id, l.ledger_name, ag.group_code, ag.nature
+            SELECT vp.*, l.ledger_id, l.group_id, l.ledger_name, ag.group_code, ag.nature
             FROM vendor_profiles vp
             JOIN ledgers l ON vp.ledger_id = l.ledger_id
             JOIN account_groups ag ON ag.group_id = l.group_id
@@ -208,7 +217,7 @@ export const createPurchaseInvoice = async (req, res) => {
             }
             const v = directV.rows[0];
             // Ensure ledger under Sundry Creditors
-            const credGrp = await client.query(`SELECT group_id FROM account_groups WHERE (company_id = $1 OR company_id IS NULL) AND group_code = 'GRP-CREDITORS' LIMIT 1`, [companyId]);
+            const credGrp = await client.query(`SELECT group_id FROM account_groups WHERE (company_id = $1 OR company_id IS NULL) AND (system_group_code = 'SUNDRY_CREDITORS' OR group_code = 'GRP-CREDITORS') LIMIT 1`, [companyId]);
             const gid = credGrp.rows[0]?.group_id;
             let led = await client.query(`SELECT ledger_id FROM ledgers WHERE company_id = $1 AND ledger_code = $2`, [companyId, v.vendor_code]);
             let ledId;
@@ -231,9 +240,10 @@ export const createPurchaseInvoice = async (req, res) => {
             vendorProfile.ledger_id = ledId;
         }
 
-        // Repair legacy Party Master records that linked a supplier to the
-        // Sundry Debtors ledger because customer and supplier shared one code.
-        if (vendorProfile.ledger_id && vendorProfile.group_code !== 'GRP-CREDITORS' && vendorProfile.group_code !== 'SUNDRY_CREDITORS') {
+        // Repair legacy Party Master records that linked a supplier to Sundry Debtors
+        // instead of Sundry Creditors or any custom subgroup under Sundry Creditors.
+        const creditorSubtreeIds = await resolveFilterGroupIds(client, companyId, { groupCode: 'SUNDRY_CREDITORS' });
+        if (vendorProfile.ledger_id && !creditorSubtreeIds?.includes(Number(vendorProfile.group_id))) {
             const vendorId = vendorProfile.existing_vendor_id;
             const vendorRow = await client.query(
                 `SELECT vendor_code, vendor_name FROM vendors WHERE vendor_id = $1 AND company_id = $2`,
@@ -243,7 +253,7 @@ export const createPurchaseInvoice = async (req, res) => {
             const supplierLedgerCode = `${legacyVendorCode}-SUP`;
             const supplierLedgerName = `${vendorRow.rows[0]?.vendor_name || legacyVendorCode} (Supplier)`;
             const creditorGroup = await client.query(
-                `SELECT group_id FROM account_groups WHERE company_id = $1 AND group_code = 'GRP-CREDITORS' LIMIT 1`,
+                `SELECT group_id FROM account_groups WHERE company_id = $1 AND (system_group_code = 'SUNDRY_CREDITORS' OR group_code = 'GRP-CREDITORS') LIMIT 1`,
                 [companyId]
             );
             let creditorGroupId = creditorGroup.rows[0]?.group_id;
@@ -289,7 +299,7 @@ export const createPurchaseInvoice = async (req, res) => {
         if (!purchaseLedgerId) {
             let purchLedRes = await client.query(`SELECT ledger_id FROM ledgers WHERE company_id = $1 AND ledger_code = 'LED-PURCH-GEN'`, [companyId]);
             if (purchLedRes.rows.length === 0) {
-                const grp = await client.query(`SELECT group_id FROM account_groups WHERE (company_id = $1 OR company_id IS NULL) AND group_code = 'GRP-PURCHASE' LIMIT 1`, [companyId]);
+                const grp = await client.query(`SELECT group_id FROM account_groups WHERE (company_id = $1 OR company_id IS NULL) AND (system_group_code = 'PURCHASE_ACCOUNTS' OR group_code = 'GRP-PURCHASE') LIMIT 1`, [companyId]);
                 const gid = grp.rows[0]?.group_id;
                 const newL = await client.query(`
                     INSERT INTO ledgers (company_id, group_id, ledger_name, ledger_code, opening_balance_type, current_balance_type)
@@ -394,8 +404,32 @@ export const createPurchaseInvoice = async (req, res) => {
         ]);
         const invoice = invRes.rows[0];
 
+        const totalOtherExp = +(parseFloat(other_charges || 0) + parseFloat(freight_charges || 0)).toFixed(2);
+        let allocatedOtherCharges = calculatedItems.map(() => 0);
+        let expLedId = req.body.other_charges_ledger_id || null;
+        if (totalOtherExp > 0) {
+            if (!expLedId) {
+                expLedId = await getTaxLedger(client, companyId, 'LED-EXP-GEN', 'General Expense Account', 'EXPENSE');
+            }
+            const allocMetaRes = await client.query(`
+                SELECT ag.purchase_allocation_method
+                FROM ledgers l
+                JOIN account_groups ag ON ag.group_id = l.group_id
+                WHERE l.ledger_id = $1 AND l.company_id = $2
+                LIMIT 1
+            `, [expLedId, companyId]);
+            const allocMethod = allocMetaRes.rows[0]?.purchase_allocation_method || 'NONE';
+            allocatedOtherCharges = computePurchaseAllocation(calculatedItems, totalOtherExp, allocMethod);
+        }
+
         // 6. Insert Purchase Invoice Items & Update Raw Material Stock
-        for (const item of calculatedItems) {
+        for (let idx = 0; idx < calculatedItems.length; idx++) {
+            const item = calculatedItems[idx];
+            const extraCostShare = allocatedOtherCharges[idx] || 0;
+            const effectiveLandedUnitCost = item.billed_quantity > 0 && extraCostShare > 0
+                ? +(item.unit_rate + extraCostShare / item.billed_quantity).toFixed(2)
+                : item.unit_rate;
+
             await client.query(`
                 INSERT INTO purchase_invoice_items (
                     purchase_invoice_id, line_number, grn_id, raw_material_id, product_id,
@@ -410,7 +444,7 @@ export const createPurchaseInvoice = async (req, res) => {
                 item.taxable_amount, item.tax_rate, item.cgst_amount, item.sgst_amount, item.igst_amount, item.total_amount
             ]);
 
-            // If raw material supplied and not from a GRN, update Raw Material Inventory
+            // If raw material supplied and not from a GRN, update Raw Material Inventory (including allocated landing cost if configured on expense group)
             if (item.raw_material_id && !item.grn_id) {
                 const batchNo = item.batch_number || `BATCH-${supplier_invoice_number.trim()}`;
                 await client.query(`
@@ -419,7 +453,7 @@ export const createPurchaseInvoice = async (req, res) => {
                         received_quantity, available_quantity, reserved_quantity,
                         unit_cost, status, created_at, updated_at
                     ) VALUES ($1, $2, $3, $3, $4, $5, $5, 0, $6, 'AVAILABLE', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                `, [companyId, cleanBranchId, item.raw_material_id, batchNo, item.billed_quantity, item.unit_rate]);
+                `, [companyId, cleanBranchId, item.raw_material_id, batchNo, item.billed_quantity, effectiveLandedUnitCost]);
 
                 // Movement log
                 await client.query(`
@@ -429,14 +463,21 @@ export const createPurchaseInvoice = async (req, res) => {
                     ) VALUES ($1, $2, $3, 'Purchase Inward', 'Raw Material', $4, $5, $6, $7, $8, $9)
                 `, [
                     companyId, cleanBranchId, item.raw_material_id, item.billed_quantity,
-                    item.unit_rate, item.taxable_amount, supplier_invoice_number, batchNo,
+                    effectiveLandedUnitCost, +(item.taxable_amount + extraCostShare).toFixed(2), supplier_invoice_number, batchNo,
                     cleanNarration || `Inward from Vendor Bill ${supplier_invoice_number}`
                 ]);
             }
         }
 
         // 7. Post Double-Entry Accounting Voucher (VCH-PURCHASE)
-        const vtRes = await client.query(`SELECT voucher_type_id FROM voucher_types WHERE voucher_type_code IN ('VCH-PURCHASE', 'PURCHASE') LIMIT 1`);
+        const vtRes = await client.query(
+            `SELECT voucher_type_id FROM voucher_types
+             WHERE (company_id = $1 OR company_id IS NULL)
+               AND voucher_type_code IN ('VCH-PURCHASE', 'PURCHASE')
+             ORDER BY (company_id = $1) DESC NULLS LAST
+             LIMIT 1`,
+            [companyId]
+        );
         const voucherTypeId = vtRes.rows[0]?.voucher_type_id;
 
         const countV = await client.query(`SELECT COUNT(*)::INT AS cnt FROM vouchers WHERE company_id = $1`, [companyId]);
@@ -489,10 +530,7 @@ export const createPurchaseInvoice = async (req, res) => {
         await applyLedgerBalance(client, companyId, purchaseLedgerId, totalTaxable, 0);
 
         // Line 2b: DEBIT Other Charges / Freight (if any)
-        const totalOtherExp = +(parseFloat(other_charges || 0) + parseFloat(freight_charges || 0)).toFixed(2);
-        let expLedId = null;
         if (totalOtherExp > 0) {
-            expLedId = await getTaxLedger(client, companyId, 'LED-EXP-GEN', 'General Expense Account', 'EXPENSE');
             await client.query(`
                 INSERT INTO voucher_lines (
                     voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
@@ -762,6 +800,7 @@ export const recordVendorPayment = async (req, res) => {
         let selectedBankDetails = null;
 
         if (payment_mode === 'BANK') {
+            const bankGroupIds = await resolveFilterGroupIds(client, companyId, { groupCode: 'BANK_ACCOUNTS,BANK_OD' });
             if (bank_account_id) {
                 const bankRes = await client.query(`
                     SELECT ba.bank_account_id, ba.ledger_id, ba.bank_name, ba.account_number,
@@ -774,13 +813,12 @@ export const recordVendorPayment = async (req, res) => {
                 if (bankRes.rows.length > 0) {
                     paymentLedgerId = bankRes.rows[0].ledger_id;
                     selectedBankDetails = bankRes.rows[0];
-                } else {
+                } else if (bankGroupIds?.length) {
                     const ledCheck = await client.query(`
                         SELECT l.ledger_id, l.ledger_name, l.ledger_code, l.current_balance, l.current_balance_type
                         FROM ledgers l
-                        JOIN account_groups ag ON ag.group_id = l.group_id
-                        WHERE l.ledger_id = $1 AND l.company_id = $2 AND ag.group_code IN ('GRP-BANK', 'BANK_ACCOUNTS') AND l.is_active = TRUE
-                    `, [bank_account_id, companyId]);
+                        WHERE l.ledger_id = $1 AND l.company_id = $2 AND l.group_id = ANY($3::BIGINT[]) AND l.is_active = TRUE
+                    `, [bank_account_id, companyId, bankGroupIds]);
                     if (ledCheck.rows.length > 0) {
                         paymentLedgerId = ledCheck.rows[0].ledger_id;
                         selectedBankDetails = {
@@ -791,13 +829,12 @@ export const recordVendorPayment = async (req, res) => {
                         };
                     }
                 }
-            } else if (payment_ledger_id) {
+            } else if (payment_ledger_id && bankGroupIds?.length) {
                 const ledCheck = await client.query(`
                     SELECT l.ledger_id, l.ledger_name, l.ledger_code, l.current_balance, l.current_balance_type
                     FROM ledgers l
-                    JOIN account_groups ag ON ag.group_id = l.group_id
-                    WHERE l.ledger_id = $1 AND l.company_id = $2 AND ag.group_code IN ('GRP-BANK', 'BANK_ACCOUNTS') AND l.is_active = TRUE
-                `, [payment_ledger_id, companyId]);
+                    WHERE l.ledger_id = $1 AND l.company_id = $2 AND l.group_id = ANY($3::BIGINT[]) AND l.is_active = TRUE
+                `, [payment_ledger_id, companyId, bankGroupIds]);
                 if (ledCheck.rows.length > 0) {
                     paymentLedgerId = ledCheck.rows[0].ledger_id;
                     selectedBankDetails = {
@@ -810,7 +847,6 @@ export const recordVendorPayment = async (req, res) => {
             }
 
             if (!paymentLedgerId) {
-                // Fallback to first active bank account of the company
                 const defaultBankRes = await client.query(`
                     SELECT ba.bank_account_id, ba.ledger_id, ba.bank_name, ba.account_number
                     FROM bank_accounts ba
@@ -820,15 +856,14 @@ export const recordVendorPayment = async (req, res) => {
                 if (defaultBankRes.rows.length > 0) {
                     paymentLedgerId = defaultBankRes.rows[0].ledger_id;
                     selectedBankDetails = defaultBankRes.rows[0];
-                } else {
+                } else if (bankGroupIds?.length) {
                     const fallbackRes = await client.query(`
                         SELECT l.ledger_id, l.ledger_name, l.ledger_code
                         FROM ledgers l
-                        JOIN account_groups ag ON l.group_id = ag.group_id
-                        WHERE l.company_id = $1 AND ag.group_code IN ('GRP-BANK', 'BANK_ACCOUNTS') AND l.is_active = TRUE
+                        WHERE l.company_id = $1 AND l.group_id = ANY($2::BIGINT[]) AND l.is_active = TRUE
                         ORDER BY (l.ledger_code = 'LED-BANK-MAIN') DESC, l.ledger_id ASC
                         LIMIT 1
-                    `, [companyId]);
+                    `, [companyId, bankGroupIds]);
                     if (fallbackRes.rows.length > 0) {
                         paymentLedgerId = fallbackRes.rows[0].ledger_id;
                         selectedBankDetails = {
@@ -849,44 +884,43 @@ export const recordVendorPayment = async (req, res) => {
                 });
             }
         } else {
-            // CASH mode
-            if (payment_ledger_id) {
+            // CASH mode (resolves Cash-in-hand and all nested custom Cash subgroups)
+            const cashGroupIds = await resolveFilterGroupIds(client, companyId, { groupCode: 'CASH_IN_HAND' });
+            if (payment_ledger_id && cashGroupIds?.length) {
                 const ledCheck = await client.query(`
                     SELECT l.ledger_id, l.ledger_name, l.current_balance, l.current_balance_type
                     FROM ledgers l
-                    JOIN account_groups ag ON ag.group_id = l.group_id
-                    WHERE l.ledger_id = $1 AND l.company_id = $2 AND ag.group_code IN ('GRP-CASH', 'CASH_IN_HAND') AND l.is_active = TRUE
-                `, [payment_ledger_id, companyId]);
+                    WHERE l.ledger_id = $1 AND l.company_id = $2 AND l.group_id = ANY($3::BIGINT[]) AND l.is_active = TRUE
+                `, [payment_ledger_id, companyId, cashGroupIds]);
                 if (ledCheck.rows.length > 0) {
                     paymentLedgerId = ledCheck.rows[0].ledger_id;
                 }
             }
 
             if (!paymentLedgerId) {
-                // Pick funded cash ledger first
-                const fundedCashRes = await client.query(`
-                    SELECT l.ledger_id FROM ledgers l
-                    JOIN account_groups ag ON ag.group_id = l.group_id
-                    WHERE l.company_id = $1 AND ag.group_code IN ('GRP-CASH', 'CASH_IN_HAND') AND l.current_balance > 0 AND l.is_active = TRUE
-                    ORDER BY l.current_balance DESC
-                    LIMIT 1
-                `, [companyId]);
+                const fundedCashRes = cashGroupIds?.length
+                    ? await client.query(`
+                        SELECT l.ledger_id FROM ledgers l
+                        WHERE l.company_id = $1 AND l.group_id = ANY($2::BIGINT[]) AND l.current_balance > 0 AND l.is_active = TRUE
+                        ORDER BY l.current_balance DESC
+                        LIMIT 1
+                    `, [companyId, cashGroupIds])
+                    : { rows: [] };
                 if (fundedCashRes.rows.length > 0) {
                     paymentLedgerId = fundedCashRes.rows[0].ledger_id;
                 } else {
-                    let payLedRes = await client.query(
-                        `SELECT ledger_id FROM ledgers WHERE company_id = $1 AND ledger_code = 'LED-CASH-MAIN' AND is_active = TRUE`,
+                    const payLedRes = await client.query(
+                        `SELECT ledger_id FROM ledgers WHERE company_id = $1 AND (system_role = 'CASH' OR ledger_code = 'LED-CASH-MAIN') AND is_active = TRUE ORDER BY (system_role = 'CASH') DESC LIMIT 1`,
                         [companyId]
                     );
                     if (payLedRes.rows.length > 0) {
                         paymentLedgerId = payLedRes.rows[0].ledger_id;
-                    } else {
+                    } else if (cashGroupIds?.length) {
                         const fallbackRes = await client.query(`
                             SELECT l.ledger_id FROM ledgers l
-                            JOIN account_groups ag ON l.group_id = ag.group_id
-                            WHERE l.company_id = $1 AND ag.group_code IN ('GRP-CASH', 'CASH_IN_HAND') AND l.is_active = TRUE
+                            WHERE l.company_id = $1 AND l.group_id = ANY($2::BIGINT[]) AND l.is_active = TRUE
                             LIMIT 1
-                        `, [companyId]);
+                        `, [companyId, cashGroupIds]);
                         paymentLedgerId = fallbackRes.rows[0]?.ledger_id;
                     }
                 }
@@ -902,7 +936,14 @@ export const recordVendorPayment = async (req, res) => {
         }
 
         // Post Double-Entry Payment Voucher (VCH-PAYMENT)
-        const vtRes = await client.query(`SELECT voucher_type_id FROM voucher_types WHERE voucher_type_code IN ('VCH-PAYMENT', 'PAYMENT') LIMIT 1`);
+        const vtRes = await client.query(
+            `SELECT voucher_type_id FROM voucher_types
+             WHERE (company_id = $1 OR company_id IS NULL)
+               AND voucher_type_code IN ('VCH-PAYMENT', 'PAYMENT')
+             ORDER BY (company_id = $1) DESC NULLS LAST
+             LIMIT 1`,
+            [companyId]
+        );
         const voucherTypeId = vtRes.rows[0]?.voucher_type_id;
 
         const countV = await client.query(`SELECT COUNT(*)::INT AS cnt FROM vouchers WHERE company_id = $1`, [companyId]);

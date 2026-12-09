@@ -1,61 +1,38 @@
 import pool from '../config/database.js';
 import { resolveAccountGroupId } from '../services/ForeignKeyResolver.js';
 import { ensureAccountingPeriodsForYear, resolveFinancialYearForDate } from '../services/AccountingPosting.js';
+import {
+    getCompanyGroupsHierarchy,
+    resolveGroupClassification,
+    validateAndPrepareGroupInput,
+    recordAccountingAudit,
+    getGroupAlterImpact,
+    validateGroupDeletion
+} from '../services/AccountGroupService.js';
+import {
+    computeSignedLedgerBalance,
+    getCompanyLedgerBalances,
+    getRecursiveGroupBalances,
+    getGroupLedgers,
+    getGroupSummary,
+    recalculateLedgerBalanceCentral,
+    reconcileCompanyLedgerBalances
+} from '../services/AccountingBalanceService.js';
+import {
+    enrichLedgersWithAncestry,
+    resolveFilterGroupIds,
+    validateAndPrepareLedgerInput,
+    validateVoucherLedgersForPosting,
+    generateLedgerMigrationAssessment
+} from '../services/LedgerService.js';
+import {
+    getEligibleLedgersForVoucher,
+    validateVoucherPayload
+} from '../services/VoucherService.js';
 
 // Helper: Recalculate and persist a ledger's current_balance and current_balance_type
 export const recalculateLedgerBalance = async (client, ledgerId, companyId) => {
-    const ledRes = await client.query(`
-        SELECT l.ledger_id, l.opening_balance, l.opening_balance_type, ag.nature, ag.group_code
-        FROM ledgers l
-        JOIN account_groups ag ON l.group_id = ag.group_id
-        WHERE l.ledger_id = $1 AND (l.company_id = $2 OR $2 IS NULL)
-        FOR UPDATE
-    `, [ledgerId, companyId]);
-
-    if (ledRes.rows.length === 0) return null;
-    const led = ledRes.rows[0];
-
-    const transRes = await client.query(`
-        SELECT 
-            COALESCE(SUM(vl.debit_amount), 0)::NUMERIC(16,4) AS total_dr,
-            COALESCE(SUM(vl.credit_amount), 0)::NUMERIC(16,4) AS total_cr
-        FROM voucher_lines vl
-        JOIN vouchers v ON vl.voucher_id = v.voucher_id
-        WHERE vl.ledger_id = $1 AND v.is_posted = TRUE
-    `, [ledgerId]);
-
-    const opBal = parseFloat(led.opening_balance) || 0;
-    const isOpDr = (led.opening_balance_type || 'DR') === 'DR';
-    const totalDr = parseFloat(transRes.rows[0].total_dr) || 0;
-    const totalCr = parseFloat(transRes.rows[0].total_cr) || 0;
-
-    const isDebitNature = ['ASSET', 'EXPENSE'].includes(led.nature);
-    const isNormalBankCash = ['GRP-BANK', 'BANK_ACCOUNTS', 'GRP-CASH', 'CASH_IN_HAND'].includes(led.group_code);
-    let signedBal = 0;
-
-    if (isNormalBankCash) {
-        const opSigned = Math.abs(opBal);
-        signedBal = opSigned + (totalDr - totalCr);
-    } else if (isDebitNature) {
-        // Asset / Expense: Normal balance is Debit
-        const opSigned = isOpDr ? opBal : -opBal;
-        signedBal = opSigned + (totalDr - totalCr);
-    } else {
-        // Liability / Equity / Income: Normal balance is Credit
-        const opSigned = isOpDr ? -opBal : opBal;
-        signedBal = opSigned + (totalCr - totalDr);
-    }
-
-    const newBal = Math.abs(signedBal);
-    const newBalType = signedBal >= 0 ? (isDebitNature ? 'DR' : 'CR') : (isDebitNature ? 'CR' : 'DR');
-
-    await client.query(`
-        UPDATE ledgers
-        SET current_balance = $1, current_balance_type = $2, updated_at = CURRENT_TIMESTAMP
-        WHERE ledger_id = $3
-    `, [newBal, newBalType, ledgerId]);
-
-    return { current_balance: newBal, current_balance_type: newBalType };
+    return recalculateLedgerBalanceCentral(client, ledgerId, companyId);
 };
 
 // Helper: Generate voucher number
@@ -77,18 +54,22 @@ export const getChartOfAccounts = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Company ID is required' });
         }
 
-        // Fetch all groups
+        // Fetch all active groups (plus any legacy groups holding balances)
         const groupsRes = await pool.query(`
             SELECT * FROM account_groups 
-            WHERE company_id = $1 OR company_id IS NULL
+            WHERE (company_id = $1 OR company_id IS NULL)
+              AND COALESCE(is_active, TRUE) = TRUE
             ORDER BY nature, group_name ASC
         `, [companyId]);
 
-        // Fetch all ledgers
+        // Fetch all ledgers (including reserved Primary ledgers with group_id IS NULL)
         let ledgersRes = await pool.query(`
-            SELECT l.*, ag.group_name, ag.nature, ag.group_code
+            SELECT l.*, COALESCE(ag.group_name, 'Primary') AS group_name,
+                   COALESCE(ag.nature, 'LIABILITY') AS nature,
+                   COALESCE(ag.group_code, 'PRIMARY') AS group_code,
+                   ag.system_group_code
             FROM ledgers l
-            JOIN account_groups ag ON l.group_id = ag.group_id
+            LEFT JOIN account_groups ag ON l.group_id = ag.group_id
             WHERE l.company_id = $1
             ORDER BY l.ledger_name ASC
         `, [companyId]);
@@ -105,14 +86,14 @@ export const getChartOfAccounts = async (req, res) => {
         const rawStockVal = parseFloat(stockRawRes.rows[0]?.val || 0);
         const fgStockVal = parseFloat(stockFgRes.rows[0]?.val || 0);
 
-        ledgersRes.rows = ledgersRes.rows.map(ledger => {
-            const isBankCash = ['GRP-BANK','BANK_ACCOUNTS','GRP-CASH','CASH_IN_HAND'].includes(ledger.group_code);
-            if (isBankCash) {
-                const balance = Math.abs(parseFloat(ledger.current_balance) || 0);
-                return { ...ledger, current_balance: balance.toFixed(2), current_balance_type: 'DR' };
-            }
-            if (['GRP-STOCK', 'STOCK_IN_HAND'].includes(ledger.group_code)) {
-                let stockVal = parseFloat(ledger.current_balance) || 0;
+        const balanceBundle = await getCompanyLedgerBalances(pool, companyId, {
+            includeInactive: true,
+            includeReserved: true,
+            nominalScopeFromFyStart: false
+        });
+        const finalLedgers = balanceBundle.ledgers.map(ledger => {
+            if (ledger.capabilities?.is_stock || ['GRP-STOCK', 'STOCK_IN_HAND'].includes(ledger.group_code)) {
+                let stockVal = ledger.closing_balance;
                 if (ledger.ledger_code === 'LED-STOCK-RAW') {
                     stockVal = rawStockVal;
                 } else if (ledger.ledger_code === 'LED-STOCK-FG') {
@@ -120,14 +101,18 @@ export const getChartOfAccounts = async (req, res) => {
                 }
                 return { ...ledger, current_balance: Math.abs(stockVal).toFixed(2), current_balance_type: 'DR' };
             }
-            return ledger;
+            return {
+                ...ledger,
+                current_balance: ledger.closing_balance.toFixed(2),
+                current_balance_type: ledger.closing_balance_type
+            };
         });
 
         return res.json({
             success: true,
             data: {
                 groups: groupsRes.rows,
-                ledgers: ledgersRes.rows
+                ledgers: finalLedgers
             }
         });
     } catch (error) {
@@ -136,77 +121,541 @@ export const getChartOfAccounts = async (req, res) => {
     }
 };
 
-// 2. Get All Account Groups
+// 2. Get All Account Groups (with recursive classification, primary root, and capabilities)
 export const getAccountGroups = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
-        const result = await pool.query(`
-            SELECT ag.*, pag.group_name AS parent_group_name,
-                (SELECT COUNT(*)::INT FROM ledgers l WHERE l.group_id = ag.group_id) AS total_ledgers
-            FROM account_groups ag
-            LEFT JOIN account_groups pag ON ag.parent_group_id = pag.group_id
-            WHERE ag.company_id = $1 OR ag.company_id IS NULL
-            ORDER BY ag.nature, ag.group_name ASC
-        `, [companyId]);
-
-        return res.json({ success: true, data: result.rows });
+        if (!companyId) {
+            return res.status(400).json({ success: false, message: 'Company ID is required' });
+        }
+        const includeInactive = req.query.include_inactive === 'true';
+        const rows = await getCompanyGroupsHierarchy(pool, companyId, { includeInactive });
+        return res.json({ success: true, count: rows.length, data: rows });
     } catch (error) {
         console.error('Error in getAccountGroups:', error);
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
     }
 };
 
-// 3. Create Custom Account Group
-export const createAccountGroup = async (req, res) => {
+// 2a. Get Nested Account Group Hierarchy Tree
+export const getAccountGroupHierarchy = async (req, res) => {
     try {
-        const { group_name, group_code, parent_group_id, affects_gross_profit = false } = req.body;
-        const companyId = req.scopeCompanyId || req.body.company_id || req.user?.company_id;
-
-        if (!group_name || !parent_group_id || !companyId) {
-            return res.status(400).json({ success: false, message: 'Group Name, Parent Group, and Company ID are required' });
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        if (!companyId) {
+            return res.status(400).json({ success: false, message: 'Company ID is required' });
         }
-
-        // Get nature from parent group
-        const parent = await pool.query(
-            `SELECT nature FROM account_groups WHERE group_id = $1 AND (company_id = $2 OR company_id IS NULL)`,
-            [parent_group_id, companyId]
-        );
-        if (parent.rows.length === 0) {
-            return res.status(400).json({ success: false, message: 'Parent group not found' });
+        const includeInactive = req.query.include_inactive === 'true';
+        const flat = await getCompanyGroupsHierarchy(pool, companyId, { includeInactive });
+        const nodeMap = new Map(flat.map((g) => [String(g.group_id), { ...g, children: [] }]));
+        const tree = [];
+        for (const item of flat) {
+            const node = nodeMap.get(String(item.group_id));
+            if (item.parent_group_id && nodeMap.has(String(item.parent_group_id))) {
+                nodeMap.get(String(item.parent_group_id)).children.push(node);
+            } else {
+                tree.push(node);
+            }
         }
-        const nature = parent.rows[0].nature;
-
-        const effectiveCode = group_code ? group_code.trim().toUpperCase() : `GRP_${Date.now()}`;
-
-        const result = await pool.query(`
-            INSERT INTO account_groups (
-                company_id, parent_group_id, group_name, group_code, nature, affects_gross_profit, is_system_group
-            ) VALUES ($1, $2, $3, $4, $5, $6, FALSE)
-            RETURNING *
-        `, [companyId, parent_group_id, group_name.trim(), effectiveCode, nature, Boolean(affects_gross_profit)]);
-
-        return res.status(201).json({ success: true, message: 'Account group created successfully', data: result.rows[0] });
+        return res.json({ success: true, data: { tree, groups: flat } });
     } catch (error) {
-        console.error('Error in createAccountGroup:', error);
-        return res.status(500).json({ success: false, message: error.message });
+        console.error('Error in getAccountGroupHierarchy:', error);
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
     }
 };
 
-// 4. Get Ledgers List with filters & accurate balances
+// 2b. Resolve Effective Classification for a Specific Group
+export const getAccountGroupClassification = async (req, res) => {
+    try {
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const { group_id } = req.params;
+        const classification = await resolveGroupClassification(pool, companyId, group_id);
+        return res.json({ success: true, data: classification });
+    } catch (error) {
+        console.error('Error in getAccountGroupClassification:', error);
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    }
+};
+
+// 2c. Get Group Summary (Consolidated sub-ledger & Nett DR/CR aware)
+export const getAccountGroupSummary = async (req, res) => {
+    try {
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        if (!companyId) {
+            return res.status(400).json({ success: false, message: 'Company ID is required' });
+        }
+        const groupId = req.params.group_id || req.query.group_id || null;
+        const fromDate = req.query.from_date || null;
+        const toDate = req.query.to_date || null;
+        const summary = await getGroupSummary(pool, companyId, { groupId, fromDate, toDate });
+        return res.json({ success: true, data: summary });
+    } catch (error) {
+        console.error('Error in getAccountGroupSummary:', error);
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    }
+};
+
+// 2d. Get Single Group Display Details (classification, child groups, direct/subtree ledgers)
+export const getAccountGroupById = async (req, res) => {
+    try {
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const { group_id } = req.params;
+        const includeDescendants = req.query.include_descendants !== 'false';
+        const fromDate = req.query.from_date || null;
+        const toDate = req.query.to_date || null;
+        const summary = await getGroupSummary(pool, companyId, { groupId: group_id, fromDate, toDate });
+        const ledgerBundle = await getGroupLedgers(pool, companyId, group_id, { includeDescendants, fromDate, toDate });
+        return res.json({
+            success: true,
+            data: {
+                ...summary,
+                classification: ledgerBundle.classification,
+                ledgers: ledgerBundle.ledgers
+            }
+        });
+    } catch (error) {
+        console.error('Error in getAccountGroupById:', error);
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    }
+};
+
+// 2e. Get Group-Wise Ledger List
+export const getAccountGroupLedgers = async (req, res) => {
+    try {
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const { group_id } = req.params;
+        const includeDescendants = req.query.include_descendants !== 'false';
+        const data = await getGroupLedgers(pool, companyId, group_id, {
+            includeDescendants,
+            fromDate: req.query.from_date || null,
+            toDate: req.query.to_date || null
+        });
+        return res.json({ success: true, data });
+    } catch (error) {
+        console.error('Error in getAccountGroupLedgers:', error);
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    }
+};
+
+// 3. Create Primary or Custom Subgroup (Enforcing Nature & Reporting Inheritance)
+export const createAccountGroup = async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const companyId = req.scopeCompanyId || req.body.company_id || req.user?.company_id;
+        if (!companyId) {
+            return res.status(400).json({ success: false, message: 'Company ID is required' });
+        }
+        if (req.user?.role === 'employee') {
+            return res.status(403).json({ success: false, message: 'Permission denied to create accounting groups.' });
+        }
+
+        await client.query('BEGIN');
+        const prepared = await validateAndPrepareGroupInput(client, companyId, req.body);
+
+        const result = await client.query(`
+            INSERT INTO account_groups (
+                company_id, parent_group_id, group_name, alias, group_code,
+                nature, is_equity_classification, report_type, normal_balance,
+                affects_gross_profit, is_sub_ledger, net_balance_reporting,
+                used_for_calculation, purchase_allocation_method,
+                is_system_group, is_system_protected, is_active, created_by
+            ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7, $8, $9,
+                $10, $11, $12,
+                $13, $14,
+                FALSE, FALSE, TRUE, NULL
+            )
+            RETURNING *
+        `, [
+            companyId,
+            prepared.parent_group_id,
+            prepared.group_name,
+            prepared.alias,
+            prepared.group_code,
+            prepared.nature,
+            prepared.is_equity_classification,
+            prepared.report_type,
+            prepared.normal_balance,
+            prepared.affects_gross_profit,
+            prepared.is_sub_ledger,
+            prepared.net_balance_reporting,
+            prepared.used_for_calculation,
+            prepared.purchase_allocation_method
+        ]);
+
+        const created = result.rows[0];
+        await recordAccountingAudit(client, {
+            companyId,
+            entityName: 'account_groups',
+            entityId: created.group_id,
+            actionType: 'INSERT',
+            postState: created,
+            performedBy: req.user?.employee_id || null,
+            clientIp: req.ip
+        });
+
+        await client.query('COMMIT');
+        const classification = await resolveGroupClassification(pool, companyId, created.group_id);
+
+        return res.status(201).json({
+            success: true,
+            message: 'Account group created successfully',
+            data: {
+                ...created,
+                classification
+            }
+        });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error('Error in createAccountGroup:', error);
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    } finally {
+        client.release();
+    }
+};
+
+// 3a. Analyze Group Alteration Impact Preview
+export const previewAccountGroupAlterImpact = async (req, res) => {
+    try {
+        const companyId = req.scopeCompanyId || req.body.company_id || req.query.company_id || req.user?.company_id;
+        const { group_id } = req.params;
+        const impact = await getGroupAlterImpact(pool, companyId, group_id, req.body);
+        return res.json({ success: true, data: impact });
+    } catch (error) {
+        console.error('Error in previewAccountGroupAlterImpact:', error);
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    }
+};
+
+// 3b. Alter Custom Account Group (with Impact Analysis, Incompatibility Checks & Audit History)
+export const updateAccountGroup = async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const companyId = req.scopeCompanyId || req.body.company_id || req.user?.company_id;
+        const { group_id } = req.params;
+        if (!companyId || !group_id) {
+            return res.status(400).json({ success: false, message: 'Company ID and Group ID are required.' });
+        }
+        if (req.user?.role === 'employee') {
+            return res.status(403).json({ success: false, message: 'Permission denied to alter accounting groups.' });
+        }
+
+        await client.query('BEGIN');
+        const impact = await getGroupAlterImpact(client, companyId, group_id, req.body);
+
+        if (impact.incompatible_ledgers.length > 0) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+                success: false,
+                message: `Cannot reclassify group: ${impact.incompatible_ledgers[0].ledger_name} (${impact.incompatible_ledgers[0].reason})`,
+                incompatible_ledgers: impact.incompatible_ledgers
+            });
+        }
+
+        if (impact.requires_confirmation && !req.body.confirm_impact) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+                success: false,
+                requires_confirmation: true,
+                message: 'Reclassification affects existing ledgers, child groups, or financial reports. Confirm impact to proceed.',
+                impact
+            });
+        }
+
+        const p = impact.prepared;
+        const updatedRes = await client.query(`
+            UPDATE account_groups
+            SET parent_group_id = $1,
+                group_name = $2,
+                alias = $3,
+                group_code = $4,
+                nature = $5,
+                is_equity_classification = $6,
+                report_type = $7,
+                normal_balance = $8,
+                affects_gross_profit = $9,
+                is_sub_ledger = $10,
+                net_balance_reporting = $11,
+                used_for_calculation = $12,
+                purchase_allocation_method = $13,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE group_id = $14 AND company_id = $15
+            RETURNING *
+        `, [
+            p.parent_group_id,
+            p.group_name,
+            p.alias,
+            p.group_code,
+            p.nature,
+            p.is_equity_classification,
+            p.report_type,
+            p.normal_balance,
+            p.affects_gross_profit,
+            p.is_sub_ledger,
+            p.net_balance_reporting,
+            p.used_for_calculation,
+            p.purchase_allocation_method,
+            group_id,
+            companyId
+        ]);
+
+        // Cascade inherited nature / report / GP to any nested child custom groups
+        const childIds = impact.affected_descendant_groups.map((d) => d.group_id);
+        if (childIds.length > 0 && impact.is_material_change) {
+            await client.query(`
+                UPDATE account_groups
+                SET nature = $1,
+                    is_equity_classification = $2,
+                    report_type = $3,
+                    normal_balance = $4,
+                    affects_gross_profit = $5,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE group_id = ANY($6::BIGINT[]) AND company_id = $7 AND COALESCE(is_system_group, FALSE) = FALSE
+            `, [p.nature, p.is_equity_classification, p.report_type, p.normal_balance, p.affects_gross_profit, childIds, companyId]);
+        }
+
+        const updated = updatedRes.rows[0];
+        await recordAccountingAudit(client, {
+            companyId,
+            entityName: 'account_groups',
+            entityId: updated.group_id,
+            actionType: 'ALTER',
+            preState: impact.existing_group,
+            postState: {
+                ...updated,
+                alter_reason: req.body.reason || null,
+                affected_ledgers_count: impact.affected_ledgers.length,
+                affected_voucher_count: impact.affected_voucher_count
+            },
+            performedBy: req.user?.employee_id || null,
+            clientIp: req.ip
+        });
+
+        await client.query('COMMIT');
+        const classification = await resolveGroupClassification(pool, companyId, updated.group_id);
+        return res.json({
+            success: true,
+            message: 'Account group updated successfully',
+            data: { ...updated, classification, impact }
+        });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error('Error in updateAccountGroup:', error);
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    } finally {
+        client.release();
+    }
+};
+
+// 3c. Delete Eligible Custom Account Group
+export const deleteAccountGroup = async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const { group_id } = req.params;
+        if (!companyId || !group_id) {
+            return res.status(400).json({ success: false, message: 'Company ID and Group ID are required.' });
+        }
+        if (req.user?.role === 'employee') {
+            return res.status(403).json({ success: false, message: 'Permission denied to delete accounting groups.' });
+        }
+
+        await client.query('BEGIN');
+        const group = await validateGroupDeletion(client, companyId, group_id);
+        await client.query(`DELETE FROM account_groups WHERE group_id = $1 AND company_id = $2`, [group_id, companyId]);
+        await recordAccountingAudit(client, {
+            companyId,
+            entityName: 'account_groups',
+            entityId: group.group_id,
+            actionType: 'DELETE',
+            preState: group,
+            performedBy: req.user?.employee_id || null,
+            clientIp: req.ip
+        });
+        await client.query('COMMIT');
+        return res.json({ success: true, message: `Account group "${group.group_name}" deleted successfully.` });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error('Error in deleteAccountGroup:', error);
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    } finally {
+        client.release();
+    }
+};
+
+// 3d. Multi-Group Atomic Creation
+export const bulkCreateAccountGroups = async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const companyId = req.scopeCompanyId || req.body.company_id || req.user?.company_id;
+        const { items = [] } = req.body;
+        if (!companyId || !Array.isArray(items) || items.length === 0) {
+            return res.status(400).json({ success: false, message: 'Company ID and non-empty group items array are required.' });
+        }
+        if (req.user?.role === 'employee') {
+            return res.status(403).json({ success: false, message: 'Permission denied.' });
+        }
+
+        await client.query('BEGIN');
+        const createdList = [];
+        for (let i = 0; i < items.length; i++) {
+            const prepared = await validateAndPrepareGroupInput(client, companyId, items[i]);
+            const code = items[i].group_code
+                ? prepared.group_code
+                : `GRP_USR_${Date.now().toString(36).toUpperCase()}_${i + 1}`;
+            const ins = await client.query(`
+                INSERT INTO account_groups (
+                    company_id, parent_group_id, group_name, alias, group_code,
+                    nature, is_equity_classification, report_type, normal_balance,
+                    affects_gross_profit, is_sub_ledger, net_balance_reporting,
+                    used_for_calculation, purchase_allocation_method,
+                    is_system_group, is_system_protected, is_active
+                ) VALUES (
+                    $1, $2, $3, $4, $5,
+                    $6, $7, $8, $9,
+                    $10, $11, $12,
+                    $13, $14,
+                    FALSE, FALSE, TRUE
+                ) RETURNING *
+            `, [
+                companyId,
+                prepared.parent_group_id,
+                prepared.group_name,
+                prepared.alias,
+                code,
+                prepared.nature,
+                prepared.is_equity_classification,
+                prepared.report_type,
+                prepared.normal_balance,
+                prepared.affects_gross_profit,
+                prepared.is_sub_ledger,
+                prepared.net_balance_reporting,
+                prepared.used_for_calculation,
+                prepared.purchase_allocation_method
+            ]);
+            createdList.push(ins.rows[0]);
+            await recordAccountingAudit(client, {
+                companyId,
+                entityName: 'account_groups',
+                entityId: ins.rows[0].group_id,
+                actionType: 'INSERT',
+                postState: ins.rows[0],
+                performedBy: req.user?.employee_id || null,
+                clientIp: req.ip
+            });
+        }
+        await client.query('COMMIT');
+        return res.status(201).json({
+            success: true,
+            message: `${createdList.length} account group(s) created successfully.`,
+            data: createdList
+        });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error('Error in bulkCreateAccountGroups:', error);
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    } finally {
+        client.release();
+    }
+};
+
+// 3e. Multi-Group Atomic Alteration
+export const bulkUpdateAccountGroups = async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const companyId = req.scopeCompanyId || req.body.company_id || req.user?.company_id;
+        const { items = [], confirm_impact = false } = req.body;
+        if (!companyId || !Array.isArray(items) || items.length === 0) {
+            return res.status(400).json({ success: false, message: 'Company ID and non-empty group items array are required.' });
+        }
+        if (req.user?.role === 'employee') {
+            return res.status(403).json({ success: false, message: 'Permission denied.' });
+        }
+
+        await client.query('BEGIN');
+        const updatedList = [];
+        for (const item of items) {
+            if (!item.group_id) throw new Error('Each item must contain group_id.');
+            const impact = await getGroupAlterImpact(client, companyId, item.group_id, item);
+            if (impact.incompatible_ledgers.length > 0) {
+                await client.query('ROLLBACK');
+                return res.status(400).json({
+                    success: false,
+                    message: `Group "${impact.existing_group.group_name}": ${impact.incompatible_ledgers[0].reason}`
+                });
+            }
+            if (impact.requires_confirmation && !confirm_impact) {
+                await client.query('ROLLBACK');
+                return res.status(409).json({
+                    success: false,
+                    requires_confirmation: true,
+                    message: `Reclassification of "${impact.existing_group.group_name}" affects existing ledgers or reports. Confirm to proceed.`,
+                    impact
+                });
+            }
+            const p = impact.prepared;
+            const upd = await client.query(`
+                UPDATE account_groups
+                SET parent_group_id = $1, group_name = $2, alias = $3, group_code = $4,
+                    nature = $5, is_equity_classification = $6, report_type = $7, normal_balance = $8,
+                    affects_gross_profit = $9, is_sub_ledger = $10, net_balance_reporting = $11,
+                    used_for_calculation = $12, purchase_allocation_method = $13, updated_at = CURRENT_TIMESTAMP
+                WHERE group_id = $14 AND company_id = $15
+                RETURNING *
+            `, [
+                p.parent_group_id, p.group_name, p.alias, p.group_code,
+                p.nature, p.is_equity_classification, p.report_type, p.normal_balance,
+                p.affects_gross_profit, p.is_sub_ledger, p.net_balance_reporting,
+                p.used_for_calculation, p.purchase_allocation_method, item.group_id, companyId
+            ]);
+            updatedList.push(upd.rows[0]);
+            await recordAccountingAudit(client, {
+                companyId,
+                entityName: 'account_groups',
+                entityId: upd.rows[0].group_id,
+                actionType: 'ALTER',
+                preState: impact.existing_group,
+                postState: upd.rows[0],
+                performedBy: req.user?.employee_id || null,
+                clientIp: req.ip
+            });
+        }
+        await client.query('COMMIT');
+        return res.json({
+            success: true,
+            message: `${updatedList.length} account group(s) updated successfully.`,
+            data: updatedList
+        });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error('Error in bulkUpdateAccountGroups:', error);
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    } finally {
+        client.release();
+    }
+};
+
+// 4. Get Ledgers List with ancestry filters & accurate balances
 export const getLedgers = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const groupId = req.query.group_id;
         const groupCode = req.query.group_code;
-        const nature = req.query.nature;
+        const nature = req.query.nature ? String(req.query.nature).trim().toUpperCase() : null;
         const search = req.query.search;
         const isActive = req.query.is_active;
+
+        const targetGroupIds = (groupId || groupCode)
+            ? await resolveFilterGroupIds(pool, companyId, { groupId, groupCode })
+            : null;
 
         let query = `
             SELECT 
                 l.*,
-                ag.group_name,
-                ag.group_code,
-                ag.nature,
+                COALESCE(ag.group_name, 'Primary') AS group_name,
+                COALESCE(ag.group_code, 'PRIMARY') AS group_code,
+                ag.system_group_code,
+                COALESCE(ag.nature, 'LIABILITY') AS nature,
                 COALESCE((
                     SELECT COUNT(*)::INT 
                     FROM voucher_lines vl 
@@ -226,28 +675,17 @@ export const getLedgers = async (req, res) => {
                     WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE
                 ), 0) AS total_credit
             FROM ledgers l
-            JOIN account_groups ag ON l.group_id = ag.group_id
+            LEFT JOIN account_groups ag ON l.group_id = ag.group_id
             WHERE l.company_id = $1
         `;
         const params = [companyId];
 
-        if (groupCode) {
-            if (groupCode === 'GRP-CASH' || groupCode === 'CASH_IN_HAND') {
-                query += ` AND ag.group_code IN ('GRP-CASH', 'CASH_IN_HAND')`;
-            } else if (groupCode === 'GRP-BANK' || groupCode === 'BANK_ACCOUNTS') {
-                query += ` AND ag.group_code IN ('GRP-BANK', 'BANK_ACCOUNTS')`;
-            } else if (groupCode.includes(',')) {
-                const codes = groupCode.split(',').map(c => c.trim().toUpperCase());
-                params.push(codes);
-                query += ` AND ag.group_code = ANY($${params.length})`;
-            } else {
-                params.push(groupCode);
-                query += ` AND ag.group_code = $${params.length}`;
+        if (Array.isArray(targetGroupIds)) {
+            if (targetGroupIds.length === 0) {
+                return res.json({ success: true, count: 0, data: [] });
             }
-        }
-        if (nature) {
-            params.push(nature);
-            query += ` AND ag.nature = $${params.length}`;
+            params.push(targetGroupIds);
+            query += ` AND l.group_id = ANY($${params.length}::BIGINT[])`;
         }
         if (isActive !== undefined && isActive !== '') {
             params.push(isActive === 'true' || isActive === true);
@@ -255,41 +693,36 @@ export const getLedgers = async (req, res) => {
         }
         if (search) {
             params.push(`%${search}%`);
-            query += ` AND (l.ledger_name ILIKE $${params.length} OR l.ledger_code ILIKE $${params.length})`;
+            query += ` AND (l.ledger_name ILIKE $${params.length} OR l.ledger_code ILIKE $${params.length} OR COALESCE(l.alias, '') ILIKE $${params.length})`;
         }
 
         query += ` ORDER BY l.ledger_name ASC`;
 
         const result = await pool.query(query, params);
+        const enriched = await enrichLedgersWithAncestry(pool, companyId, result.rows);
 
-        const rows = result.rows.map(l => {
-            const opBal = parseFloat(l.opening_balance) || 0;
-            const isOpDr = (l.opening_balance_type || 'DR') === 'DR';
-            const totDr = parseFloat(l.total_debit) || 0;
-            const totCr = parseFloat(l.total_credit) || 0;
-            const isDebitNature = ['ASSET', 'EXPENSE'].includes(l.nature);
-            const isNormalBankCash = ['GRP-BANK', 'BANK_ACCOUNTS', 'GRP-CASH', 'CASH_IN_HAND'].includes(l.group_code);
-
-            let signedBal = 0;
-            if (isNormalBankCash) {
-                signedBal = Math.abs(opBal) + (totDr - totCr);
-            } else if (isDebitNature) {
-                const opSigned = isOpDr ? opBal : -opBal;
-                signedBal = opSigned + (totDr - totCr);
-            } else {
-                const opSigned = isOpDr ? -opBal : opBal;
-                signedBal = opSigned + (totCr - totDr);
-            }
-
-            const curBal = Math.abs(signedBal);
-            const curType = signedBal >= 0 ? (isDebitNature ? 'DR' : 'CR') : (isDebitNature ? 'CR' : 'DR');
+        let rows = enriched.map(l => {
+            const computed = computeSignedLedgerBalance({
+                openingBalance: l.opening_balance,
+                openingBalanceType: l.opening_balance_type,
+                periodDebit: l.total_debit,
+                periodCredit: l.total_credit,
+                effectiveNature: l.effective_nature || l.nature,
+                capabilities: l.capabilities,
+                isReservedSystemAccount: Boolean(l.is_reserved_system_account)
+            });
 
             return {
                 ...l,
-                current_balance: curBal.toFixed(2),
-                current_balance_type: curType
+                ...computed,
+                current_balance: computed.closing_balance.toFixed(2),
+                current_balance_type: computed.closing_balance_type
             };
         });
+
+        if (nature) {
+            rows = rows.filter((r) => (r.effective_nature || r.nature) === nature);
+        }
 
         return res.json({ success: true, count: rows.length, data: rows });
     } catch (error) {
@@ -305,7 +738,10 @@ export const getLedgerById = async (req, res) => {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
 
         const result = await pool.query(`
-            SELECT l.*, ag.group_name, ag.group_code, ag.nature,
+            SELECT l.*, COALESCE(ag.group_name, 'Primary') AS group_name,
+                COALESCE(ag.group_code, 'PRIMARY') AS group_code,
+                ag.system_group_code,
+                COALESCE(ag.nature, 'LIABILITY') AS nature,
                 COALESCE((
                     SELECT COUNT(*)::INT 
                     FROM voucher_lines vl 
@@ -325,7 +761,7 @@ export const getLedgerById = async (req, res) => {
                     WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE
                 ), 0) AS total_credit
             FROM ledgers l
-            JOIN account_groups ag ON l.group_id = ag.group_id
+            LEFT JOIN account_groups ag ON l.group_id = ag.group_id
             WHERE l.ledger_id = $1 AND l.company_id = $2
         `, [ledger_id, companyId]);
 
@@ -333,26 +769,24 @@ export const getLedgerById = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Ledger not found.' });
         }
 
-        const l = result.rows[0];
-        const opBal = parseFloat(l.opening_balance) || 0;
-        const isOpDr = (l.opening_balance_type || 'DR') === 'DR';
-        const totDr = parseFloat(l.total_debit) || 0;
-        const totCr = parseFloat(l.total_credit) || 0;
-        const isDebitNature = ['ASSET', 'EXPENSE'].includes(l.nature);
-
-        const isNormalBankCash = ['GRP-BANK', 'BANK_ACCOUNTS', 'GRP-CASH', 'CASH_IN_HAND'].includes(l.group_code);
-        let signedBal = isNormalBankCash
-            ? (Math.abs(opBal) + totDr - totCr)
-            : (isDebitNature ? ((isOpDr ? opBal : -opBal) + totDr - totCr) : ((isOpDr ? -opBal : opBal) + totCr - totDr));
-        const curBal = Math.abs(signedBal);
-        const curType = signedBal >= 0 ? (isDebitNature ? 'DR' : 'CR') : (isDebitNature ? 'CR' : 'DR');
+        const [l] = await enrichLedgersWithAncestry(pool, companyId, result.rows);
+        const computed = computeSignedLedgerBalance({
+            openingBalance: l.opening_balance,
+            openingBalanceType: l.opening_balance_type,
+            periodDebit: l.total_debit,
+            periodCredit: l.total_credit,
+            effectiveNature: l.effective_nature || l.nature,
+            capabilities: l.capabilities,
+            isReservedSystemAccount: Boolean(l.is_reserved_system_account)
+        });
 
         return res.json({
             success: true,
             data: {
                 ...l,
-                current_balance: curBal.toFixed(2),
-                current_balance_type: curType
+                ...computed,
+                current_balance: computed.closing_balance.toFixed(2),
+                current_balance_type: computed.closing_balance_type
             }
         });
     } catch (error) {
@@ -361,100 +795,143 @@ export const getLedgerById = async (req, res) => {
     }
 };
 
-// 5. Create Standard / Custom Ledger
+// 5. Create Standard / Custom Ledger (Group-Inheritance Aware)
 export const createLedger = async (req, res) => {
+    const client = await pool.connect();
     try {
-        const {
-            group_id,
-            ledger_name,
-            ledger_code,
-            opening_balance = 0,
-            opening_balance_type = 'DR',
-            opening_balance_date,
-            notes,
-            maintain_bill_by_bill = false,
-            default_credit_period_days = 0,
-            credit_limit = 0,
-            tax_type = 'NONE',
-            is_cost_centres_applicable = false
-        } = req.body;
         const companyId = req.scopeCompanyId || req.body.company_id || req.user?.company_id;
-
-        if (!companyId || !group_id || !ledger_name) {
-            return res.status(400).json({ success: false, message: 'Company ID, Group ID, and Ledger Name are required' });
+        if (!companyId) {
+            return res.status(400).json({ success: false, message: 'Company ID is required' });
         }
 
-        const groupRes = await pool.query(
-            `SELECT group_id, nature FROM account_groups WHERE group_id = $1 AND (company_id = $2 OR company_id IS NULL)`,
-            [group_id, companyId]
-        );
-        if (groupRes.rows.length === 0) {
-            return res.status(400).json({ success: false, message: 'Account group does not belong to this company.' });
-        }
+        await client.query('BEGIN');
+        const prepared = await validateAndPrepareLedgerInput(client, companyId, req.body, null);
+        const { sanitized, syncBankAccount } = prepared;
+        const opDate = sanitized.opening_balance_date || new Date().toISOString().split('T')[0];
 
-        const effectiveCode = ledger_code ? ledger_code.trim().toUpperCase() : `LED-${Date.now().toString().slice(-6)}`;
-        const parsedBal = parseFloat(opening_balance) || 0;
-        const opType = opening_balance_type === 'CR' ? 'CR' : 'DR';
-        const opDate = opening_balance_date || new Date().toISOString().split('T')[0];
-
-        const result = await pool.query(`
+        const result = await client.query(`
             INSERT INTO ledgers (
-                company_id, group_id, ledger_name, ledger_code, currency_code,
+                company_id, group_id, ledger_name, alias, ledger_code, currency_code,
                 opening_balance, opening_balance_type, opening_balance_date, notes,
                 current_balance, current_balance_type,
                 maintain_bill_by_bill, default_credit_period_days, credit_limit,
-                tax_type, is_cost_centres_applicable, is_active, is_system_defined
+                tax_type, is_cost_centres_applicable, is_reconciliation_enabled,
+                mailing_details, banking_details, tax_details,
+                created_by, updated_by, is_active, is_system_defined
             ) VALUES (
-                $1, $2, $3, $4, 'INR',
-                $5, $6, $7, $8,
-                $5, $6,
-                $9, $10, $11,
-                $12, $13, TRUE, FALSE
+                $1, $2, $3, $4, $5, 'INR',
+                $6, $7, $8, $9,
+                $6, $7,
+                $10, $11, $12,
+                $13, $14, $15,
+                $16, $17, $18,
+                $19, $19, $20, FALSE
             ) RETURNING *
         `, [
             companyId,
-            group_id,
-            ledger_name.trim(),
-            effectiveCode,
-            parsedBal,
-            opType,
+            sanitized.group_id,
+            sanitized.ledger_name,
+            sanitized.alias,
+            sanitized.ledger_code,
+            sanitized.opening_balance,
+            sanitized.opening_balance_type,
             opDate,
-            notes || null,
-            Boolean(maintain_bill_by_bill),
-            parseInt(default_credit_period_days) || 0,
-            parseFloat(credit_limit) || 0,
-            tax_type,
-            Boolean(is_cost_centres_applicable)
+            sanitized.notes,
+            sanitized.maintain_bill_by_bill,
+            sanitized.default_credit_period_days,
+            sanitized.credit_limit,
+            sanitized.tax_type,
+            sanitized.is_cost_centres_applicable,
+            sanitized.is_reconciliation_enabled,
+            sanitized.mailing_details ? JSON.stringify(sanitized.mailing_details) : null,
+            sanitized.banking_details ? JSON.stringify(sanitized.banking_details) : null,
+            sanitized.tax_details ? JSON.stringify(sanitized.tax_details) : null,
+            req.user?.employee_id || null,
+            sanitized.is_active
         ]);
 
-        return res.status(201).json({ success: true, message: 'Ledger created successfully', data: result.rows[0] });
+        const created = result.rows[0];
+        if (syncBankAccount) {
+            await client.query(`
+                INSERT INTO bank_accounts (
+                    company_id, ledger_id, bank_name, account_number, ifsc_code,
+                    branch_name, account_type, account_holder_name, is_active
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE)
+            `, [
+                companyId,
+                created.ledger_id,
+                syncBankAccount.bank_name,
+                syncBankAccount.account_number,
+                syncBankAccount.ifsc_code,
+                syncBankAccount.branch_name,
+                syncBankAccount.account_type,
+                syncBankAccount.account_holder_name
+            ]);
+        }
+
+        await recordAccountingAudit(client, {
+            companyId,
+            entityName: 'ledgers',
+            entityId: created.ledger_id,
+            actionType: 'INSERT',
+            postState: created,
+            performedBy: req.user?.employee_id || null,
+            clientIp: req.ip
+        });
+
+        await client.query('COMMIT');
+        const [enriched] = await enrichLedgersWithAncestry(pool, companyId, [created]);
+        return res.status(201).json({ success: true, message: 'Ledger created successfully', data: enriched });
     } catch (error) {
+        await client.query('ROLLBACK');
         console.error('Error in createLedger:', error);
-        return res.status(500).json({ success: false, message: error.message });
+        if (error.code === '23505') {
+            return res.status(409).json({ success: false, message: 'Ledger name or code already exists in this company.' });
+        }
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    } finally {
+        client.release();
     }
 };
 
-// 5b. Update Ledger
+// 5a-preview. Preview Ledger Alteration Impact before committing group change
+export const previewLedgerAlterImpact = async (req, res) => {
+    try {
+        const { ledger_id } = req.params;
+        const companyId = req.scopeCompanyId || req.body.company_id || req.user?.company_id;
+        if (!companyId || !ledger_id) {
+            return res.status(400).json({ success: false, message: 'Company ID and Ledger ID are required.' });
+        }
+
+        const existingRes = await pool.query(`
+            SELECT l.*, COALESCE(ag.group_name, 'Primary') AS group_name, COALESCE(ag.nature, 'LIABILITY') AS nature
+            FROM ledgers l
+            LEFT JOIN account_groups ag ON l.group_id = ag.group_id
+            WHERE l.ledger_id = $1 AND l.company_id = $2
+        `, [ledger_id, companyId]);
+        if (existingRes.rows.length === 0) {
+            return res.status(404).json({ success: false, message: 'Ledger not found.' });
+        }
+
+        const prepared = await validateAndPrepareLedgerInput(pool, companyId, req.body, existingRes.rows[0]);
+        return res.json({
+            success: true,
+            data: prepared.impact,
+            classification: prepared.classification,
+            capabilities: prepared.capabilities
+        });
+    } catch (error) {
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    }
+};
+
+// 5b. Update Ledger (with group validation, impact check & audit history)
 export const updateLedger = async (req, res) => {
     const client = await pool.connect();
     try {
         const { ledger_id } = req.params;
         const companyId = req.scopeCompanyId || req.body.company_id || req.user?.company_id;
-        const {
-            group_id,
-            ledger_name,
-            ledger_code,
-            opening_balance,
-            opening_balance_type,
-            opening_balance_date,
-            maintain_bill_by_bill,
-            default_credit_period_days,
-            credit_limit,
-            tax_type,
-            is_cost_centres_applicable,
-            is_active,
-            notes
-        } = req.body;
+        const confirmImpact = Boolean(req.body.confirm_impact);
 
         if (!companyId || !ledger_id) {
             return res.status(400).json({ success: false, message: 'Company ID and Ledger ID are required.' });
@@ -462,93 +939,158 @@ export const updateLedger = async (req, res) => {
 
         await client.query('BEGIN');
 
-        const existingRes = await client.query(
-            `SELECT l.*, ag.nature FROM ledgers l JOIN account_groups ag ON l.group_id = ag.group_id WHERE l.ledger_id = $1 AND l.company_id = $2 FOR UPDATE`,
-            [ledger_id, companyId]
-        );
+        const existingRes = await client.query(`
+            SELECT l.*, COALESCE(ag.group_name, 'Primary') AS group_name, COALESCE(ag.nature, 'LIABILITY') AS nature
+            FROM ledgers l
+            LEFT JOIN account_groups ag ON l.group_id = ag.group_id
+            WHERE l.ledger_id = $1 AND l.company_id = $2
+            FOR UPDATE OF l
+        `, [ledger_id, companyId]);
         if (existingRes.rows.length === 0) {
             await client.query('ROLLBACK');
             return res.status(404).json({ success: false, message: 'Ledger not found.' });
         }
         const existing = existingRes.rows[0];
 
-        const targetGroupId = group_id || existing.group_id;
-        if (group_id && group_id !== existing.group_id) {
-            const groupCheck = await client.query(
-                `SELECT group_id FROM account_groups WHERE group_id = $1 AND (company_id = $2 OR company_id IS NULL)`,
-                [group_id, companyId]
-            );
-            if (groupCheck.rows.length === 0) {
-                await client.query('ROLLBACK');
-                return res.status(400).json({ success: false, message: 'Specified account group does not exist.' });
-            }
+        const prepared = await validateAndPrepareLedgerInput(client, companyId, req.body, existing);
+        const { sanitized, impact, syncBankAccount } = prepared;
+
+        if (impact.requires_confirmation && !confirmImpact) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+                success: false,
+                requires_confirmation: true,
+                message: 'Reclassifying this ledger changes its accounting nature/reporting treatment on existing transactions. Confirm to proceed.',
+                data: impact
+            });
         }
 
-        const newName = ledger_name ? ledger_name.trim() : existing.ledger_name;
-        const newCode = ledger_code ? ledger_code.trim().toUpperCase() : existing.ledger_code;
-        const newOpBal = opening_balance !== undefined ? parseFloat(opening_balance) || 0 : parseFloat(existing.opening_balance) || 0;
-        const newOpType = opening_balance_type ? (opening_balance_type === 'CR' ? 'CR' : 'DR') : existing.opening_balance_type;
-        const newOpDate = opening_balance_date || existing.opening_balance_date || new Date().toISOString().split('T')[0];
-        const newNotes = notes !== undefined ? notes : existing.notes;
-        const newIsActive = is_active !== undefined ? Boolean(is_active) : existing.is_active;
+        const opDate = sanitized.opening_balance_date || existing.opening_balance_date || new Date().toISOString().split('T')[0];
 
         await client.query(`
             UPDATE ledgers SET
                 group_id = $1,
                 ledger_name = $2,
-                ledger_code = $3,
-                opening_balance = $4,
-                opening_balance_type = $5,
-                opening_balance_date = $6,
-                notes = $7,
-                maintain_bill_by_bill = $8,
-                default_credit_period_days = $9,
-                credit_limit = $10,
-                tax_type = $11,
-                is_cost_centres_applicable = $12,
-                is_active = $13,
+                alias = $3,
+                ledger_code = $4,
+                opening_balance = $5,
+                opening_balance_type = $6,
+                opening_balance_date = $7,
+                notes = $8,
+                maintain_bill_by_bill = $9,
+                default_credit_period_days = $10,
+                credit_limit = $11,
+                tax_type = $12,
+                is_cost_centres_applicable = $13,
+                is_reconciliation_enabled = $14,
+                mailing_details = $15,
+                banking_details = $16,
+                tax_details = $17,
+                updated_by = $18,
+                is_active = $19,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE ledger_id = $14 AND company_id = $15
+            WHERE ledger_id = $20 AND company_id = $21
         `, [
-            targetGroupId,
-            newName,
-            newCode,
-            newOpBal,
-            newOpType,
-            newOpDate,
-            newNotes,
-            maintain_bill_by_bill !== undefined ? Boolean(maintain_bill_by_bill) : existing.maintain_bill_by_bill,
-            default_credit_period_days !== undefined ? parseInt(default_credit_period_days) || 0 : existing.default_credit_period_days,
-            credit_limit !== undefined ? parseFloat(credit_limit) || 0 : existing.credit_limit,
-            tax_type !== undefined ? tax_type : existing.tax_type,
-            is_cost_centres_applicable !== undefined ? Boolean(is_cost_centres_applicable) : existing.is_cost_centres_applicable,
-            newIsActive,
+            sanitized.group_id,
+            sanitized.ledger_name,
+            sanitized.alias,
+            sanitized.ledger_code,
+            sanitized.opening_balance,
+            sanitized.opening_balance_type,
+            opDate,
+            sanitized.notes,
+            sanitized.maintain_bill_by_bill,
+            sanitized.default_credit_period_days,
+            sanitized.credit_limit,
+            sanitized.tax_type,
+            sanitized.is_cost_centres_applicable,
+            sanitized.is_reconciliation_enabled,
+            sanitized.mailing_details ? JSON.stringify(sanitized.mailing_details) : null,
+            sanitized.banking_details ? JSON.stringify(sanitized.banking_details) : null,
+            sanitized.tax_details ? JSON.stringify(sanitized.tax_details) : null,
+            req.user?.employee_id || null,
+            sanitized.is_active,
             ledger_id,
             companyId
         ]);
 
+        if (syncBankAccount) {
+            const existingBank = await client.query('SELECT bank_account_id FROM bank_accounts WHERE ledger_id = $1 LIMIT 1', [ledger_id]);
+            if (existingBank.rows.length > 0) {
+                await client.query(`
+                    UPDATE bank_accounts
+                    SET bank_name = $1, account_number = $2, ifsc_code = $3,
+                        branch_name = $4, account_type = $5, account_holder_name = $6
+                    WHERE bank_account_id = $7
+                `, [
+                    syncBankAccount.bank_name,
+                    syncBankAccount.account_number,
+                    syncBankAccount.ifsc_code,
+                    syncBankAccount.branch_name,
+                    syncBankAccount.account_type,
+                    syncBankAccount.account_holder_name,
+                    existingBank.rows[0].bank_account_id
+                ]);
+            } else {
+                await client.query(`
+                    INSERT INTO bank_accounts (
+                        company_id, ledger_id, bank_name, account_number, ifsc_code,
+                        branch_name, account_type, account_holder_name, is_active
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE)
+                `, [
+                    companyId,
+                    ledger_id,
+                    syncBankAccount.bank_name,
+                    syncBankAccount.account_number,
+                    syncBankAccount.ifsc_code,
+                    syncBankAccount.branch_name,
+                    syncBankAccount.account_type,
+                    syncBankAccount.account_holder_name
+                ]);
+            }
+        }
+
         await recalculateLedgerBalance(client, ledger_id, companyId);
 
         const updatedRes = await client.query(`
-            SELECT l.*, ag.group_name, ag.group_code, ag.nature
+            SELECT l.*, COALESCE(ag.group_name, 'Primary') AS group_name,
+                   COALESCE(ag.group_code, 'PRIMARY') AS group_code,
+                   ag.system_group_code,
+                   COALESCE(ag.nature, 'LIABILITY') AS nature
             FROM ledgers l
-            JOIN account_groups ag ON l.group_id = ag.group_id
+            LEFT JOIN account_groups ag ON l.group_id = ag.group_id
             WHERE l.ledger_id = $1
         `, [ledger_id]);
 
+        await recordAccountingAudit(client, {
+            companyId,
+            entityName: 'ledgers',
+            entityId: ledger_id,
+            actionType: 'ALTER',
+            preState: existing,
+            postState: updatedRes.rows[0],
+            performedBy: req.user?.employee_id || null,
+            clientIp: req.ip
+        });
+
         await client.query('COMMIT');
-        return res.json({ success: true, message: 'Ledger updated successfully', data: updatedRes.rows[0] });
+        const [enriched] = await enrichLedgersWithAncestry(pool, companyId, updatedRes.rows);
+        return res.json({ success: true, message: 'Ledger updated successfully', data: enriched, impact });
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error in updateLedger:', error);
-        return res.status(500).json({ success: false, message: error.message });
+        if (error.code === '23505') {
+            return res.status(409).json({ success: false, message: 'Ledger name or code already exists in this company.' });
+        }
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
     } finally {
         client.release();
     }
 };
 
-// 5c. Delete Ledger with Accounting Rule Validations
+// 5c. Delete Ledger with Accounting Rule Validations & Audit Log
 export const deleteLedger = async (req, res) => {
+    const client = await pool.connect();
     try {
         const { ledger_id } = req.params;
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
@@ -557,11 +1099,13 @@ export const deleteLedger = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Company ID and Ledger ID are required.' });
         }
 
-        const ledRes = await pool.query(
-            `SELECT * FROM ledgers WHERE ledger_id = $1 AND company_id = $2`,
+        await client.query('BEGIN');
+        const ledRes = await client.query(
+            `SELECT * FROM ledgers WHERE ledger_id = $1 AND company_id = $2 FOR UPDATE`,
             [ledger_id, companyId]
         );
         if (ledRes.rows.length === 0) {
+            await client.query('ROLLBACK');
             return res.status(404).json({ success: false, message: 'Ledger not found.' });
         }
         const ledger = ledRes.rows[0];
@@ -570,54 +1114,85 @@ export const deleteLedger = async (req, res) => {
             'LED-CASH-MAIN', 'LED-BANK-MAIN', 'LED-SALES-GEN', 'LED-PURCH-GEN',
             'LED-TAX-OUT-CGST', 'LED-TAX-OUT-SGST', 'LED-TAX-OUT-IGST',
             'LED-TAX-IN-CGST', 'LED-TAX-IN-SGST', 'LED-TAX-IN-IGST',
-            'LED-ROUND-OFF', 'LED-EXP-GEN'
+            'LED-ROUND-OFF', 'LED-EXP-GEN', 'LED-PNL-SYS'
         ];
-        if (ledger.is_system_defined || systemLedgerCodes.includes(ledger.ledger_code)) {
+        if (
+            ledger.is_reserved_system_account ||
+            ledger.system_role ||
+            ledger.is_system_defined ||
+            systemLedgerCodes.includes(ledger.ledger_code)
+        ) {
+            await client.query('ROLLBACK');
             return res.status(400).json({
                 success: false,
-                message: 'System-defined default accounts cannot be deleted. You can rename or deactivate them.'
+                message: 'System-defined or reserved accounts cannot be deleted.'
             });
         }
 
-        const transCount = await pool.query(
+        const transCount = await client.query(
             `SELECT COUNT(*)::INT AS cnt FROM voucher_lines WHERE ledger_id = $1`,
             [ledger_id]
         );
         if (transCount.rows[0].cnt > 0) {
+            await client.query('ROLLBACK');
             return res.status(400).json({
                 success: false,
                 message: `Cannot delete ledger "${ledger.ledger_name}" because it has ${transCount.rows[0].cnt} recorded accounting transaction(s). You can deactivate it instead.`
             });
         }
 
-        const bankCheck = await pool.query(`SELECT bank_account_id FROM bank_accounts WHERE ledger_id = $1`, [ledger_id]);
+        const bankCheck = await client.query(`SELECT bank_account_id FROM bank_accounts WHERE ledger_id = $1 LIMIT 1`, [ledger_id]);
         if (bankCheck.rows.length > 0) {
+            await client.query('ROLLBACK');
             return res.status(400).json({ success: false, message: 'Cannot delete ledger because it is linked to a Bank Account.' });
         }
-        const custCheck = await pool.query(`SELECT customer_id FROM customer_profiles WHERE ledger_id = $1`, [ledger_id]);
+        const custCheck = await client.query(`SELECT customer_id FROM customer_profiles WHERE ledger_id = $1 LIMIT 1`, [ledger_id]);
         if (custCheck.rows.length > 0) {
+            await client.query('ROLLBACK');
             return res.status(400).json({ success: false, message: 'Cannot delete ledger because it is linked to a Customer Profile.' });
         }
-        const vendCheck = await pool.query(`SELECT vendor_profile_id FROM vendor_profiles WHERE ledger_id = $1`, [ledger_id]);
+        const vendCheck = await client.query(`SELECT vendor_profile_id FROM vendor_profiles WHERE ledger_id = $1 LIMIT 1`, [ledger_id]);
         if (vendCheck.rows.length > 0) {
+            await client.query('ROLLBACK');
             return res.status(400).json({ success: false, message: 'Cannot delete ledger because it is linked to a Vendor Profile.' });
         }
 
-        await pool.query(`DELETE FROM ledgers WHERE ledger_id = $1 AND company_id = $2`, [ledger_id, companyId]);
+        await client.query(`DELETE FROM ledgers WHERE ledger_id = $1 AND company_id = $2`, [ledger_id, companyId]);
+        await recordAccountingAudit(client, {
+            companyId,
+            entityName: 'ledgers',
+            entityId: ledger_id,
+            actionType: 'DELETE',
+            preState: ledger,
+            performedBy: req.user?.employee_id || null,
+            clientIp: req.ip
+        });
 
+        await client.query('COMMIT');
         return res.json({ success: true, message: `Ledger "${ledger.ledger_name}" deleted successfully.` });
     } catch (error) {
+        await client.query('ROLLBACK');
         console.error('Error in deleteLedger:', error);
+        if (error.code === '23503') {
+            return res.status(400).json({ success: false, message: 'Cannot delete ledger because other accounting or commercial records reference it.' });
+        }
         return res.status(500).json({ success: false, message: error.message });
+    } finally {
+        client.release();
     }
 };
 
-// 5a. Get bank accounts with their linked ledger balances
+// 5a. Get bank accounts with their linked ledger balances (ancestry-aware across Bank & Bank OD subgroups)
 export const getBankAccounts = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
         if (!companyId) {
             return res.status(400).json({ success: false, message: 'Company ID is required' });
+        }
+
+        const bankGroupIds = await resolveFilterGroupIds(pool, companyId, { groupCode: 'BANK_ACCOUNTS,BANK_OD' });
+        if (!bankGroupIds || bankGroupIds.length === 0) {
+            return res.json({ success: true, data: [] });
         }
 
         const result = await pool.query(`
@@ -643,10 +1218,10 @@ export const getBankAccounts = async (req, res) => {
             JOIN account_groups ag ON l.group_id = ag.group_id
             LEFT JOIN bank_accounts ba ON ba.ledger_id = l.ledger_id AND ba.company_id = l.company_id
             WHERE l.company_id = $1 
-              AND ag.group_code IN ('GRP-BANK', 'BANK_ACCOUNTS')
+              AND l.group_id = ANY($2::BIGINT[])
               AND l.is_active = TRUE
             ORDER BY (ba.bank_account_id IS NOT NULL) DESC, COALESCE(ba.bank_name, l.ledger_name) ASC
-        `, [companyId]);
+        `, [companyId, bankGroupIds]);
 
         return res.json({ success: true, data: result.rows });
     } catch (error) {
@@ -692,9 +1267,19 @@ export const createBankAccount = async (req, res) => {
             : 'DR';
 
         await client.query('BEGIN');
+        const groupCode = ['OVERDRAFT', 'CASH_CREDIT'].includes(account_type) ? 'BANK_OD' : 'BANK_ACCOUNTS';
         const groupResult = await client.query(
-            `SELECT group_id FROM account_groups WHERE company_id = $1 AND group_code = 'GRP-BANK'`,
-            [companyId]
+            `SELECT group_id FROM account_groups
+             WHERE company_id = $1
+               AND COALESCE(is_active, TRUE) = TRUE
+               AND (
+                   system_group_code = $2
+                   OR ($2 = 'BANK_ACCOUNTS' AND group_code IN ('GRP-BANK', 'BANK_ACCOUNTS'))
+                   OR ($2 = 'BANK_OD' AND group_code = 'BANK_OD')
+               )
+             ORDER BY (system_group_code = $2) DESC
+             LIMIT 1`,
+            [companyId, groupCode]
         );
         if (groupResult.rows.length === 0) {
             await client.query('ROLLBACK');
@@ -753,11 +1338,11 @@ export const getLedgerStatement = async (req, res) => {
         const { from_date, to_date, voucher_type, financial_year_id } = req.query;
         const companyId = req.scopeCompanyId || req.user?.company_id;
 
-        // Fetch ledger basic info
+        // Fetch ledger basic info (LEFT JOIN supports reserved Primary ledgers with group_id IS NULL)
         const ledgerRes = await pool.query(`
-            SELECT l.*, ag.group_name, ag.nature
+            SELECT l.*, COALESCE(ag.group_name, 'Primary') AS group_name, COALESCE(ag.nature, 'LIABILITY') AS nature
             FROM ledgers l
-            JOIN account_groups ag ON l.group_id = ag.group_id
+            LEFT JOIN account_groups ag ON l.group_id = ag.group_id
             WHERE l.ledger_id = $1 AND l.company_id = $2
         `, [ledger_id, companyId]);
 
@@ -782,40 +1367,36 @@ export const getLedgerStatement = async (req, res) => {
             }
         }
 
-        // 1. Calculate Period Opening Balance (Base opening balance + all transactions before effectiveFromDate)
-        const baseOpBal = parseFloat(ledger.opening_balance) || 0;
-        const isBaseOpDr = (ledger.opening_balance_type || 'DR') === 'DR';
-        let periodOpeningSigned = 0;
-
-        if (isDebitNature) {
-            periodOpeningSigned = isBaseOpDr ? baseOpBal : -baseOpBal;
-        } else {
-            periodOpeningSigned = isBaseOpDr ? -baseOpBal : baseOpBal;
-        }
-
+        // 1. Calculate Period Opening Balance via Centralized Signed Balance Engine
+        let priorDr = 0;
+        let priorCr = 0;
         if (effectiveFromDate) {
             const priorRes = await pool.query(`
                 SELECT 
-                    COALESCE(SUM(vl.debit_amount), 0)::NUMERIC(16,2) AS prior_dr,
-                    COALESCE(SUM(vl.credit_amount), 0)::NUMERIC(16,2) AS prior_cr
+                    COALESCE(SUM(vl.debit_amount), 0)::NUMERIC(16,4) AS prior_dr,
+                    COALESCE(SUM(vl.credit_amount), 0)::NUMERIC(16,4) AS prior_cr
                 FROM voucher_lines vl
                 JOIN vouchers v ON vl.voucher_id = v.voucher_id
-                WHERE vl.ledger_id = $1 AND v.company_id = $2 AND v.is_posted = TRUE
+                WHERE vl.ledger_id = $1 AND v.company_id = $2
+                  AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
                   AND v.voucher_date < $3
             `, [ledger_id, companyId, effectiveFromDate]);
 
-            const priorDr = parseFloat(priorRes.rows[0].prior_dr) || 0;
-            const priorCr = parseFloat(priorRes.rows[0].prior_cr) || 0;
-
-            if (isDebitNature) {
-                periodOpeningSigned += (priorDr - priorCr);
-            } else {
-                periodOpeningSigned += (priorCr - priorDr);
-            }
+            priorDr = parseFloat(priorRes.rows[0].prior_dr) || 0;
+            priorCr = parseFloat(priorRes.rows[0].prior_cr) || 0;
         }
 
-        const periodOpeningBalance = Math.abs(periodOpeningSigned);
-        const periodOpeningBalanceType = periodOpeningSigned >= 0 ? (isDebitNature ? 'DR' : 'CR') : (isDebitNature ? 'CR' : 'DR');
+        const openingSummary = computeSignedLedgerBalance({
+            openingBalance: ledger.opening_balance,
+            openingBalanceType: ledger.opening_balance_type,
+            priorDebit: priorDr,
+            priorCredit: priorCr,
+            effectiveNature: ledger.nature,
+            isReservedSystemAccount: Boolean(ledger.is_reserved_system_account)
+        });
+        let runningSigned = openingSummary.signed_opening;
+        const periodOpeningBalance = openingSummary.opening_balance;
+        const periodOpeningBalanceType = openingSummary.opening_balance_type;
 
         // 2. Fetch voucher lines for this ledger within the range
         let query = `
@@ -840,7 +1421,8 @@ export const getLedgerStatement = async (req, res) => {
             FROM voucher_lines vl
             JOIN vouchers v ON vl.voucher_id = v.voucher_id
             JOIN voucher_types vt ON v.voucher_type_id = vt.voucher_type_id
-            WHERE vl.ledger_id = $1 AND v.company_id = $2 AND v.is_posted = TRUE
+            WHERE vl.ledger_id = $1 AND v.company_id = $2
+              AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
         `;
         const params = [ledger_id, companyId];
 
@@ -868,7 +1450,6 @@ export const getLedgerStatement = async (req, res) => {
 
         const linesRes = await pool.query(query, params);
 
-        let runningSigned = periodOpeningSigned;
         let totalDebit = 0;
         let totalCredit = 0;
 
@@ -877,12 +1458,7 @@ export const getLedgerStatement = async (req, res) => {
             const cr = parseFloat(line.credit_amount) || 0;
             totalDebit += dr;
             totalCredit += cr;
-
-            if (isDebitNature) {
-                runningSigned += (dr - cr);
-            } else {
-                runningSigned += (cr - dr);
-            }
+            runningSigned = +(runningSigned + dr - cr).toFixed(4);
 
             const particulars = line.contra_ledgers || line.line_narration || line.voucher_narration || line.voucher_type_name;
 
@@ -890,12 +1466,12 @@ export const getLedgerStatement = async (req, res) => {
                 ...line,
                 particulars,
                 running_balance: Math.abs(runningSigned).toFixed(2),
-                running_balance_type: runningSigned >= 0 ? (isDebitNature ? 'DR' : 'CR') : (isDebitNature ? 'CR' : 'DR')
+                running_balance_type: runningSigned === 0 ? (isDebitNature ? 'DR' : 'CR') : (runningSigned > 0 ? 'DR' : 'CR')
             };
         });
 
         const closingBalance = Math.abs(runningSigned);
-        const closingBalanceType = runningSigned >= 0 ? (isDebitNature ? 'DR' : 'CR') : (isDebitNature ? 'CR' : 'DR');
+        const closingBalanceType = runningSigned === 0 ? (isDebitNature ? 'DR' : 'CR') : (runningSigned > 0 ? 'DR' : 'CR');
 
         return res.json({
             success: true,
@@ -924,22 +1500,40 @@ export const getLedgerStatement = async (req, res) => {
 };
 
 // 7. Create Double-Entry Voucher (Manual Journal, Payment, Receipt, Contra)
+// 7a. Get Group-Aware Eligible Ledgers for Voucher Type & Line Role
+export const getEligibleVoucherLedgers = async (req, res) => {
+    try {
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const voucherType = req.query.voucher_type || req.query.voucher_type_code || 'JOURNAL';
+        const role = req.query.role || 'ANY';
+        const search = req.query.search || '';
+        const ledgers = await getEligibleLedgersForVoucher(pool, companyId, { voucherType, role, search });
+        return res.json({ success: true, count: ledgers.length, data: ledgers });
+    } catch (error) {
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    }
+};
+
+// 8. Create Double-Entry Accounting Voucher (Group-Aware, Exact Decimal & Atomic)
 export const createVoucher = async (req, res) => {
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
 
         const {
-            voucher_type_code, // JOURNAL, PAYMENT, RECEIPT, CONTRA
+            voucher_type_code, // JOURNAL, PAYMENT, RECEIPT, CONTRA, CREDIT_NOTE, DEBIT_NOTE
             voucher_date = new Date().toISOString().split('T')[0],
             reference_number,
             reference_date,
             narration,
             lines = [], // [{ ledger_id, debit_amount, credit_amount, narration }]
-            bill_allocations = []
+            bill_allocations = [],
+            original_voucher_id = null,
+            is_draft = false
         } = req.body;
 
-        const companyId = req.body.company_id || req.user?.company_id;
+        const idempotencyKey = (req.body.idempotency_key || req.headers['x-idempotency-key'] || '').toString().trim() || null;
+        const companyId = req.scopeCompanyId || req.body.company_id || req.user?.company_id;
         const branchId = req.body.branch_id || req.user?.branch_id || null;
         let createdBy = req.user?.employee_id || null;
         if (createdBy) {
@@ -947,7 +1541,7 @@ export const createVoucher = async (req, res) => {
             if (empCheck.rows.length === 0) createdBy = null;
         }
 
-        if (!companyId || !voucher_type_code || lines.length < 2) {
+        if (!companyId || !voucher_type_code || !Array.isArray(lines) || lines.length < 2) {
             await client.query('ROLLBACK');
             return res.status(400).json({
                 success: false,
@@ -955,36 +1549,21 @@ export const createVoucher = async (req, res) => {
             });
         }
 
-        // Validate Total Debit == Total Credit
-        let totalDebit = 0;
-        let totalCredit = 0;
-        for (const line of lines) {
-            const dr = parseFloat(line.debit_amount) || 0;
-            const cr = parseFloat(line.credit_amount) || 0;
-            if (!Number.isFinite(dr) || !Number.isFinite(cr) || dr < 0 || cr < 0 || (dr > 0 && cr > 0)) {
+        // Duplicate submission / idempotency guard
+        if (idempotencyKey) {
+            const dupRes = await client.query(
+                `SELECT * FROM vouchers WHERE company_id = $1 AND idempotency_key = $2 LIMIT 1`,
+                [companyId, idempotencyKey]
+            );
+            if (dupRes.rows.length > 0) {
                 await client.query('ROLLBACK');
-                return res.status(400).json({
-                    success: false,
-                    message: 'A single voucher line cannot have both Debit and Credit amounts.'
+                return res.status(200).json({
+                    success: true,
+                    idempotent_replay: true,
+                    message: `Voucher ${dupRes.rows[0].voucher_number} was already submitted.`,
+                    data: dupRes.rows[0]
                 });
             }
-            if (dr === 0 && cr === 0) {
-                await client.query('ROLLBACK');
-                return res.status(400).json({
-                    success: false,
-                    message: 'Each voucher line must have a non-zero Debit or Credit amount.'
-                });
-            }
-            totalDebit += dr;
-            totalCredit += cr;
-        }
-
-        if (Math.abs(totalDebit - totalCredit) > 0.01) {
-            await client.query('ROLLBACK');
-            return res.status(400).json({
-                success: false,
-                message: `Double entry mismatch! Total Debit (₹${totalDebit.toFixed(2)}) must equal Total Credit (₹${totalCredit.toFixed(2)}).`
-            });
         }
 
         // Fetch voucher type (support codes like 'CONTRA', 'VCH-CONTRA', or base category)
@@ -993,7 +1572,7 @@ export const createVoucher = async (req, res) => {
         const codeWithPrefix = `VCH-${codeWithoutPrefix}`;
 
         const vtRes = await client.query(
-            `SELECT voucher_type_id, voucher_type_code FROM voucher_types
+            `SELECT voucher_type_id, voucher_type_code, base_category FROM voucher_types
              WHERE (company_id = $1 OR company_id IS NULL)
                AND (
                  UPPER(voucher_type_code) = $2
@@ -1009,8 +1588,18 @@ export const createVoucher = async (req, res) => {
         }
         const matchedVoucherType = vtRes.rows[0];
         const voucherTypeId = matchedVoucherType.voucher_type_id;
+        const sourceModule = req.body?.source_module || 'MANUAL';
 
-        // Generate voucher number using the canonical voucher type code
+        // Group-aware validation (double-entry exact balance, ancestry eligibility, reserved P&L guard, bill allocations)
+        await validateVoucherPayload(client, companyId, {
+            voucherTypeCode: matchedVoucherType.base_category || matchedVoucherType.voucher_type_code,
+            lines,
+            billAllocations: bill_allocations,
+            sourceModule,
+            originalVoucherId: original_voucher_id ? Number(original_voucher_id) : null
+        });
+
+        const shouldPost = !Boolean(is_draft);
         const fyContext = await resolveFinancialYearForDate(client, companyId, voucher_date);
         const voucherCodeForNumber = matchedVoucherType.voucher_type_code || codeWithPrefix;
         const voucherNumber = await generateVoucherNumber(client, companyId, branchId, voucherCodeForNumber);
@@ -1019,17 +1608,20 @@ export const createVoucher = async (req, res) => {
         const voucherRes = await client.query(`
             INSERT INTO vouchers (
                 company_id, branch_id, financial_year_id, voucher_type_id, voucher_number, voucher_date,
-                reference_number, reference_date, narration,
+                reference_number, reference_date, narration, source_module,
+                original_voucher_id, idempotency_key,
                 is_posted, created_by, posted_by, posted_at
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
-                $7, $8, $9,
-                TRUE, $10, $10, CURRENT_TIMESTAMP
+                $7, $8, $9, $10,
+                $11, $12,
+                $13, $14, $15, $16
             ) RETURNING *
         `, [
             companyId, branchId, fyContext.financial_year_id, voucherTypeId, voucherNumber, voucher_date,
-            reference_number || null, reference_date || null, narration || null,
-            createdBy
+            reference_number || null, reference_date || null, narration || null, sourceModule,
+            original_voucher_id ? Number(original_voucher_id) : null, idempotencyKey,
+            shouldPost, createdBy, shouldPost ? createdBy : null, shouldPost ? new Date() : null
         ]);
         const voucher = voucherRes.rows[0];
 
@@ -1056,9 +1648,11 @@ export const createVoucher = async (req, res) => {
             affectedLedgerIds.add(line.ledger_id);
         }
 
-        // Recalculate each affected ledger's balance strictly using opening balance + posted voucher lines
-        for (const ledgerId of affectedLedgerIds) {
-            await recalculateLedgerBalance(client, ledgerId, companyId);
+        // Recalculate balances strictly for posted vouchers
+        if (shouldPost) {
+            for (const ledgerId of affectedLedgerIds) {
+                await recalculateLedgerBalance(client, ledgerId, companyId);
+            }
         }
 
         // Bill Allocations if any
@@ -1087,16 +1681,29 @@ export const createVoucher = async (req, res) => {
             }
         }
 
+        await recordAccountingAudit(client, {
+            companyId,
+            entityName: 'vouchers',
+            entityId: voucher.voucher_id,
+            actionType: shouldPost ? 'POST' : 'INSERT',
+            postState: { voucher, lines },
+            performedBy: createdBy,
+            clientIp: req.ip
+        });
+
         await client.query('COMMIT');
         return res.status(201).json({
             success: true,
-            message: 'Voucher posted successfully with double-entry validation',
+            message: shouldPost ? 'Voucher posted successfully with double-entry validation' : 'Voucher saved as draft',
             data: voucher
         });
 
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error in createVoucher:', error);
+        if (error.code === '23505' && error.constraint === 'uq_vouchers_company_idempotency') {
+            return res.status(409).json({ success: false, message: 'Duplicate voucher submission prevented.' });
+        }
         return res.status(error.statusCode || 500).json({ success: false, message: error.message || 'Internal Server Error' });
     } finally {
         client.release();
@@ -1185,10 +1792,13 @@ export const getVoucherById = async (req, res) => {
                 vl.*,
                 l.ledger_name,
                 l.ledger_code,
-                ag.group_name
+                COALESCE(ag.group_name, 'Primary') AS group_name,
+                ag.group_code,
+                ag.system_group_code,
+                ag.nature
             FROM voucher_lines vl
             JOIN ledgers l ON vl.ledger_id = l.ledger_id
-            JOIN account_groups ag ON l.group_id = ag.group_id
+            LEFT JOIN account_groups ag ON l.group_id = ag.group_id
             WHERE vl.voucher_id = $1
             ORDER BY vl.line_number ASC
         `, [id]);
@@ -1226,9 +1836,13 @@ export const updateVoucher = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Company ID is required' });
         }
 
-        // Fetch existing voucher
+        // Fetch existing voucher + voucher type metadata
         const vRes = await client.query(
-            `SELECT * FROM vouchers WHERE voucher_id = $1 AND company_id = $2 FOR UPDATE`,
+            `SELECT v.*, vt.voucher_type_code, vt.base_category
+             FROM vouchers v
+             JOIN voucher_types vt ON vt.voucher_type_id = v.voucher_type_id
+             WHERE v.voucher_id = $1 AND v.company_id = $2
+             FOR UPDATE OF v`,
             [id, companyId]
         );
         if (vRes.rows.length === 0) {
@@ -1236,6 +1850,14 @@ export const updateVoucher = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Voucher not found' });
         }
         const existingVoucher = vRes.rows[0];
+
+        if (existingVoucher.is_cancelled || existingVoucher.is_reversed) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+                success: false,
+                message: 'Reversed or cancelled vouchers cannot be edited.'
+            });
+        }
 
         if (existingVoucher.source_module === 'SALES_INVOICE' || existingVoucher.source_module === 'PURCHASE_INVOICE' || existingVoucher.source_module === 'PURCHASE_BILL') {
             await client.query('ROLLBACK');
@@ -1245,39 +1867,19 @@ export const updateVoucher = async (req, res) => {
             });
         }
 
-        if (!Array.isArray(lines) || lines.length < 2) {
-            await client.query('ROLLBACK');
-            return res.status(400).json({ success: false, message: 'A valid voucher requires at least 2 lines.' });
-        }
-
-        let totalDebit = 0;
-        let totalCredit = 0;
-        for (const line of lines) {
-            const dr = parseFloat(line.debit_amount) || 0;
-            const cr = parseFloat(line.credit_amount) || 0;
-            if (dr < 0 || cr < 0 || (dr > 0 && cr > 0)) {
-                await client.query('ROLLBACK');
-                return res.status(400).json({ success: false, message: 'Each line must have either a Debit or Credit amount, not both.' });
-            }
-            if (dr === 0 && cr === 0) {
-                await client.query('ROLLBACK');
-                return res.status(400).json({ success: false, message: 'Each line must have a non-zero Debit or Credit amount.' });
-            }
-            totalDebit += dr;
-            totalCredit += cr;
-        }
-
-        if (Math.abs(totalDebit - totalCredit) > 0.01) {
-            await client.query('ROLLBACK');
-            return res.status(400).json({
-                success: false,
-                message: `Double entry mismatch! Total Debit (₹${totalDebit.toFixed(2)}) must equal Total Credit (₹${totalCredit.toFixed(2)}).`
-            });
-        }
+        // Validate updated voucher lines & group rules
+        await validateVoucherPayload(client, companyId, {
+            voucherTypeCode: existingVoucher.base_category || existingVoucher.voucher_type_code,
+            lines,
+            billAllocations: req.body.bill_allocations || [],
+            sourceModule: existingVoucher.source_module || 'MANUAL',
+            originalVoucherId: existingVoucher.original_voucher_id || null,
+            existingVoucherId: Number(id)
+        });
 
         // Collect existing ledger IDs to recalculate later
         const oldLinesRes = await client.query(
-            `SELECT DISTINCT ledger_id FROM voucher_lines WHERE voucher_id = $1`,
+            `SELECT * FROM voucher_lines WHERE voucher_id = $1 ORDER BY line_number ASC`,
             [id]
         );
         const affectedLedgerIds = new Set(oldLinesRes.rows.map(r => r.ledger_id));
@@ -1326,13 +1928,24 @@ export const updateVoucher = async (req, res) => {
             ]);
         }
 
-        // Re-post voucher to enforce balanced validation trigger
-        await client.query(`UPDATE vouchers SET is_posted = TRUE WHERE voucher_id = $1`, [id]);
+        const shouldRemainPosted = req.body.is_draft !== undefined ? !Boolean(req.body.is_draft) : Boolean(existingVoucher.is_posted);
+        await client.query(`UPDATE vouchers SET is_posted = $1 WHERE voucher_id = $2`, [shouldRemainPosted, id]);
 
         // Recalculate balances for all affected ledgers (old and new)
         for (const ledgerId of affectedLedgerIds) {
             await recalculateLedgerBalance(client, ledgerId, companyId);
         }
+
+        await recordAccountingAudit(client, {
+            companyId,
+            entityName: 'vouchers',
+            entityId: id,
+            actionType: 'ALTER',
+            preState: { voucher: existingVoucher, lines: oldLinesRes.rows },
+            postState: { voucher_date: targetVoucherDate, reference_number, narration, lines, is_posted: shouldRemainPosted },
+            performedBy: req.user?.employee_id || null,
+            clientIp: req.ip
+        });
 
         await client.query('COMMIT');
         return res.json({ success: true, message: 'Voucher updated successfully' });
@@ -1394,6 +2007,16 @@ export const deleteVoucher = async (req, res) => {
             await recalculateLedgerBalance(client, ledgerId, companyId);
         }
 
+        await recordAccountingAudit(client, {
+            companyId,
+            entityName: 'vouchers',
+            entityId: id,
+            actionType: 'DELETE',
+            preState: voucher,
+            performedBy: req.user?.employee_id || null,
+            clientIp: req.ip
+        });
+
         await client.query('COMMIT');
         return res.json({ success: true, message: `Voucher ${voucher.voucher_number} deleted successfully` });
     } catch (error) {
@@ -1410,29 +2033,15 @@ export const getTrialBalance = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
         const asOnDate = req.query.as_on_date || new Date().toISOString().split('T')[0];
+        const financialYearId = req.query.financial_year_id || null;
+        const branchId = req.query.branch_id || null;
 
-        // Query all ledgers with opening balance and aggregate posted voucher lines up to asOnDate
-        const result = await pool.query(`
-            SELECT 
-                l.ledger_id,
-                l.ledger_name,
-                l.ledger_code,
-                l.group_id,
-                ag.group_name,
-                ag.nature,
-                ag.affects_gross_profit,
-                COALESCE(l.opening_balance, 0)::NUMERIC(16,2) AS opening_balance,
-                COALESCE(l.opening_balance_type, 'DR') AS opening_balance_type,
-                COALESCE(SUM(CASE WHEN v.voucher_id IS NOT NULL THEN vl.debit_amount ELSE 0 END), 0)::NUMERIC(16,2) AS period_debit,
-                COALESCE(SUM(CASE WHEN v.voucher_id IS NOT NULL THEN vl.credit_amount ELSE 0 END), 0)::NUMERIC(16,2) AS period_credit
-            FROM ledgers l
-            JOIN account_groups ag ON l.group_id = ag.group_id
-            LEFT JOIN voucher_lines vl ON l.ledger_id = vl.ledger_id
-            LEFT JOIN vouchers v ON vl.voucher_id = v.voucher_id AND v.is_posted = TRUE AND v.voucher_date <= $2
-            WHERE l.company_id = $1
-            GROUP BY l.ledger_id, l.ledger_name, l.ledger_code, l.group_id, ag.group_name, ag.nature, ag.affects_gross_profit, l.opening_balance, l.opening_balance_type
-            ORDER BY ag.nature, l.ledger_name ASC
-        `, [companyId, asOnDate]);
+        const bundle = await getRecursiveGroupBalances(pool, companyId, {
+            asOnDate,
+            financialYearId,
+            branchId,
+            includeInactive: true
+        });
 
         let totalOpeningDebit = 0;
         let totalOpeningCredit = 0;
@@ -1447,72 +2056,57 @@ export const getTrialBalance = async (req, res) => {
         let totalLiabilities = 0;
         let totalEquity = 0;
 
-        const rows = result.rows.map(r => {
-            const opBal = parseFloat(r.opening_balance) || 0;
-            const opDr = r.opening_balance_type === 'DR' ? opBal : 0;
-            const opCr = r.opening_balance_type === 'CR' ? opBal : 0;
-
+        const rows = [];
+        for (const r of bundle.ledgers) {
+            if (r.is_reserved_system_account && Number(r.opening_balance || 0) === 0 && Number(r.period_debit || 0) === 0 && Number(r.period_credit || 0) === 0) {
+                continue;
+            }
+            const opDr = parseFloat(r.opening_debit) || 0;
+            const opCr = parseFloat(r.opening_credit) || 0;
             const pDr = parseFloat(r.period_debit) || 0;
             const pCr = parseFloat(r.period_credit) || 0;
+            const closingDebit = parseFloat(r.closing_debit) || 0;
+            const closingCredit = parseFloat(r.closing_credit) || 0;
+            const effNature = r.effective_nature || r.nature;
 
             totalOpeningDebit += opDr;
             totalOpeningCredit += opCr;
             totalPeriodDebit += pDr;
             totalPeriodCredit += pCr;
-
-            // Cumulative double-entry balance:
-            // For any account: Total Debit = opDr + pDr; Total Credit = opCr + pCr; Net = Total Debit - Total Credit
-            const cumulativeDr = opDr + pDr;
-            const cumulativeCr = opCr + pCr;
-            const net = cumulativeDr - cumulativeCr;
-
-            let closingDebit = 0;
-            let closingCredit = 0;
-            let closingBalance = 0;
-            let closingBalanceType = 'DR';
-
-            if (net > 0) {
-                closingDebit = net;
-                closingBalance = net;
-                closingBalanceType = 'DR';
-            } else if (net < 0) {
-                closingCredit = Math.abs(net);
-                closingBalance = Math.abs(net);
-                closingBalanceType = 'CR';
-            }
-
             totalClosingDebit += closingDebit;
             totalClosingCredit += closingCredit;
 
-            // Classification flows
-            if (r.nature === 'INCOME') {
-                totalIncome += (closingCredit - closingDebit);
-            } else if (r.nature === 'EXPENSE') {
-                totalExpense += (closingDebit - closingCredit);
-            } else if (r.nature === 'ASSET') {
-                totalAssets += (closingDebit - closingCredit);
-            } else if (r.nature === 'LIABILITY') {
-                totalLiabilities += (closingCredit - closingDebit);
-            } else if (r.nature === 'EQUITY') {
-                totalEquity += (closingCredit - closingDebit);
+            if (effNature === 'INCOME') {
+                totalIncome += closingCredit - closingDebit;
+            } else if (effNature === 'EXPENSE') {
+                totalExpense += closingDebit - closingCredit;
+            } else if (effNature === 'ASSET') {
+                totalAssets += closingDebit - closingCredit;
+            } else if (effNature === 'LIABILITY') {
+                if (r.is_equity_classification || (r.predefined_ancestor_codes || []).includes('CAPITAL_ACCOUNT')) {
+                    totalEquity += closingCredit - closingDebit;
+                } else {
+                    totalLiabilities += closingCredit - closingDebit;
+                }
+            } else if (effNature === 'EQUITY') {
+                totalEquity += closingCredit - closingDebit;
             }
 
-            return {
+            rows.push({
                 ...r,
+                nature: effNature,
                 opening_debit: opDr.toFixed(2),
                 opening_credit: opCr.toFixed(2),
                 period_debit: pDr.toFixed(2),
                 period_credit: pCr.toFixed(2),
                 closing_debit: closingDebit.toFixed(2),
                 closing_credit: closingCredit.toFixed(2),
-                closing_balance: closingBalance.toFixed(2),
-                closing_balance_type: closingBalanceType
-            };
-        });
+                closing_balance: (parseFloat(r.closing_balance) || 0).toFixed(2),
+                closing_balance_type: r.closing_balance_type || (closingDebit >= closingCredit ? 'DR' : 'CR')
+            });
+        }
 
-        // Tally-style Diff. in Opening Balances calculation:
-        // If total opening debit != total opening credit, Tally introduces "Diff. in Opening Balances"
-        // as a balancing figure under Equity so the Trial Balance strictly matches.
+        // Report historical opening imbalance separately (Tally-style Diff. in Opening Balances)
         const rawOpeningDiff = +(totalOpeningDebit - totalOpeningCredit).toFixed(2);
         const hasOpeningDiff = Math.abs(rawOpeningDiff) > 0.001;
         let openingDiffAmount = 0;
@@ -1523,11 +2117,12 @@ export const getTrialBalance = async (req, res) => {
             const isExcessDebit = rawOpeningDiff > 0;
             openingDiffSide = isExcessDebit ? 'CR' : 'DR';
 
-            const diffRow = {
+            rows.push({
                 ledger_id: 'tally-diff-opening',
                 ledger_name: 'Diff. in Opening Balances',
                 ledger_code: 'DIFF-OP-BAL',
                 group_name: 'Opening Balance Equity / Suspense',
+                hierarchy_path: 'Opening Balance Discrepancy',
                 nature: 'EQUITY',
                 is_system_defined: true,
                 is_balancing_account: true,
@@ -1541,7 +2136,7 @@ export const getTrialBalance = async (req, res) => {
                 closing_credit: isExcessDebit ? openingDiffAmount.toFixed(2) : '0.00',
                 closing_balance: openingDiffAmount.toFixed(2),
                 closing_balance_type: openingDiffSide
-            };
+            });
 
             if (isExcessDebit) {
                 totalClosingCredit += openingDiffAmount;
@@ -1550,8 +2145,6 @@ export const getTrialBalance = async (req, res) => {
                 totalClosingDebit += openingDiffAmount;
                 totalEquity -= openingDiffAmount;
             }
-
-            rows.push(diffRow);
         }
 
         const netProfitLoss = +(totalIncome - totalExpense).toFixed(2);
@@ -1562,6 +2155,7 @@ export const getTrialBalance = async (req, res) => {
             data: {
                 as_on_date: asOnDate,
                 rows,
+                group_summary: bundle.groups,
                 totals: {
                     total_opening_debit: totalOpeningDebit.toFixed(2),
                     total_opening_credit: totalOpeningCredit.toFixed(2),
@@ -1632,10 +2226,11 @@ export const getDayBook = async (req, res) => {
             SELECT 
                 v.voucher_id,
                 v.voucher_number,
-                v.voucher_date,
+                TO_CHAR(v.voucher_date, 'YYYY-MM-DD') AS voucher_date,
                 v.reference_number,
                 v.narration,
                 v.is_posted,
+                v.source_module,
                 vt.voucher_type_name,
                 vt.voucher_type_code,
                 vt.base_category,
@@ -1647,20 +2242,10 @@ export const getDayBook = async (req, res) => {
             LEFT JOIN employees e ON v.created_by = e.employee_id
             LEFT JOIN voucher_lines vl ON v.voucher_id = vl.voucher_id
             WHERE v.company_id = $1
+              AND v.is_posted = TRUE
+              AND COALESCE(v.is_cancelled, FALSE) = FALSE
               AND v.voucher_date >= $2
               AND v.voucher_date <= $3
-              AND v.source_module IS DISTINCT FROM 'SALES_INVOICE'
-              AND v.source_module IS DISTINCT FROM 'PURCHASE_INVOICE'
-              AND NOT (
-                  COALESCE(v.source_module, '') = ''
-                  AND vt.base_category = 'SALES'
-                  AND COALESCE(v.narration, '') LIKE 'Sales Invoice %'
-              )
-              AND NOT (
-                  COALESCE(v.source_module, '') = ''
-                  AND vt.base_category = 'PURCHASE'
-                  AND COALESCE(v.narration, '') LIKE 'Purchase from %'
-              )
         `;
         const params = [companyId, fromDate, toDate];
 
@@ -1680,34 +2265,41 @@ export const getDayBook = async (req, res) => {
 
         const vouchersRes = await pool.query(query, params);
 
-        const openingCashRes = await pool.query(`
-            SELECT COALESCE(SUM(
-                CASE WHEN l.opening_balance_type = 'CR'
-                    THEN -l.opening_balance
-                    ELSE l.opening_balance
-                END
-            ), 0)::NUMERIC(16,2) AS opening_cash
-            FROM ledgers l
-            JOIN account_groups ag ON l.group_id = ag.group_id
-            WHERE l.company_id = $1
-              AND ag.group_code IN ('GRP-CASH', 'GRP-BANK')
-              AND l.is_active = TRUE
-        `, [companyId]);
+        const cashBankGroupIds = await resolveFilterGroupIds(pool, companyId, {
+            groupCode: 'CASH_IN_HAND,BANK_ACCOUNTS'
+        });
 
-        const cashMovementParams = [companyId, toDate];
-        let cashMovementQuery = `
-            SELECT v.voucher_date,
-                   COALESCE(SUM(vl.debit_amount - vl.credit_amount), 0)::NUMERIC(16,2) AS movement
-            FROM vouchers v
-            JOIN voucher_lines vl ON vl.voucher_id = v.voucher_id
-            JOIN ledgers l ON l.ledger_id = vl.ledger_id
-            JOIN account_groups ag ON ag.group_id = l.group_id
-            WHERE v.company_id = $1
-              AND v.is_posted = TRUE
-              AND v.voucher_date <= $2
-              AND ag.group_code IN ('GRP-CASH', 'GRP-BANK')
-        `;
-        if (voucherType) {
+        const openingCashRes = cashBankGroupIds?.length
+            ? await pool.query(`
+                SELECT COALESCE(SUM(
+                    CASE WHEN l.opening_balance_type = 'CR'
+                        THEN -l.opening_balance
+                        ELSE l.opening_balance
+                    END
+                ), 0)::NUMERIC(16,2) AS opening_cash
+                FROM ledgers l
+                WHERE l.company_id = $1
+                  AND l.group_id = ANY($2::BIGINT[])
+                  AND l.is_active = TRUE
+            `, [companyId, cashBankGroupIds])
+            : { rows: [{ opening_cash: 0 }] };
+
+        const cashMovementParams = [companyId, toDate, cashBankGroupIds || []];
+        let cashMovementQuery = cashBankGroupIds?.length
+            ? `
+                SELECT TO_CHAR(v.voucher_date, 'YYYY-MM-DD') AS voucher_date,
+                       COALESCE(SUM(vl.debit_amount - vl.credit_amount), 0)::NUMERIC(16,2) AS movement
+                FROM vouchers v
+                JOIN voucher_lines vl ON vl.voucher_id = v.voucher_id
+                JOIN ledgers l ON l.ledger_id = vl.ledger_id
+                WHERE v.company_id = $1
+                  AND v.is_posted = TRUE
+                  AND COALESCE(v.is_cancelled, FALSE) = FALSE
+                  AND v.voucher_date <= $2
+                  AND l.group_id = ANY($3::BIGINT[])
+            `
+            : `SELECT NULL::text AS voucher_date, 0::NUMERIC(16,2) AS movement WHERE FALSE`;
+        if (voucherType && cashBankGroupIds?.length) {
             const cleanVT = voucherType.trim().toUpperCase();
             const vtNoPrefix = cleanVT.replace(/^VCH-/, '');
             const vtWithPrefix = `VCH-${vtNoPrefix}`;
@@ -1723,8 +2315,10 @@ export const getDayBook = async (req, res) => {
                   AND (company_id = $1 OR company_id IS NULL)
             )`;
         }
-        cashMovementQuery += ' GROUP BY v.voucher_date ORDER BY v.voucher_date ASC';
-        const cashMovementsRes = await pool.query(cashMovementQuery, cashMovementParams);
+        if (cashBankGroupIds?.length) {
+            cashMovementQuery += ' GROUP BY v.voucher_date ORDER BY v.voucher_date ASC';
+        }
+        const cashMovementsRes = await pool.query(cashMovementQuery, cashBankGroupIds?.length ? cashMovementParams : []);
 
         const openingCash = parseFloat(openingCashRes.rows[0]?.opening_cash || 0);
         const movementByDate = new Map(cashMovementsRes.rows.map((row) => {
@@ -1840,54 +2434,35 @@ export const getProfitAndLoss = async (req, res) => {
         const fromDate = req.query.from_date || `${fiscalYearStart}-04-01`;
         const toDate = req.query.to_date || today.toISOString().split('T')[0];
 
-        // 1. Calculate Real-Time Closing Stock Valuation
-        const rawStockValRes = await pool.query(`
-            SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS total_raw_val
-            FROM raw_material_inventory
-            WHERE company_id = $1 AND available_quantity > 0
-        `, [companyId]);
-        const fgStockValRes = await pool.query(`
-            SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS total_fg_val
-            FROM product_inventory
-            WHERE company_id = $1 AND available_quantity > 0
-        `, [companyId]);
+        // 1. Real-Time Physical Closing Stock Valuation + Opening Stock across Stock-in-hand ancestry
+        const [rawStockValRes, fgStockValRes, stockGroupIds, balanceBundle, taxGroupIds] = await Promise.all([
+            pool.query(`SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val FROM raw_material_inventory WHERE company_id = $1 AND available_quantity > 0`, [companyId]),
+            pool.query(`SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val FROM product_inventory WHERE company_id = $1 AND available_quantity > 0`, [companyId]),
+            resolveFilterGroupIds(pool, companyId, { groupCode: 'STOCK_IN_HAND' }),
+            getCompanyLedgerBalances(pool, companyId, {
+                fromDate,
+                toDate,
+                nominalScopeFromFyStart: false,
+                includeInactive: true,
+                includeReserved: false
+            }),
+            resolveFilterGroupIds(pool, companyId, { groupCode: 'DUTIES_TAXES' })
+        ]);
 
-        const rawClosingVal = parseFloat(rawStockValRes.rows[0]?.total_raw_val || 0);
-        const fgClosingVal = parseFloat(fgStockValRes.rows[0]?.total_fg_val || 0);
-        const totalClosingStock = +(rawClosingVal + fgClosingVal).toFixed(2);
+        const rawVal = parseFloat(rawStockValRes.rows[0]?.val || 0) || 0;
+        const fgVal = parseFloat(fgStockValRes.rows[0]?.val || 0) || 0;
+        const closingStock = +(rawVal + fgVal).toFixed(2);
 
-        // 2. Fetch Opening Stock (Stock Ledgers opening balances)
-        const opStockRes = await pool.query(`
-            SELECT COALESCE(SUM(opening_balance), 0)::NUMERIC(16,2) AS op_stock
-            FROM ledgers l
-            JOIN account_groups ag ON l.group_id = ag.group_id
-            WHERE l.company_id = $1 AND (ag.group_code = 'GRP-STOCK' OR ag.group_code = 'STOCK_IN_HAND')
-        `, [companyId]);
-        const openingStock = parseFloat(opStockRes.rows[0]?.op_stock || 0);
+        const opStockRes = stockGroupIds?.length
+            ? await pool.query(
+                `SELECT COALESCE(SUM(CASE WHEN l.opening_balance_type = 'CR' THEN -l.opening_balance ELSE l.opening_balance END), 0)::NUMERIC(16,2) AS op_stock
+                 FROM ledgers l WHERE l.company_id = $1 AND l.group_id = ANY($2::BIGINT[])`,
+                [companyId, stockGroupIds]
+            )
+            : { rows: [{ op_stock: 0 }] };
+        const openingStock = parseFloat(opStockRes.rows[0]?.op_stock || 0) || 0;
 
-        // 3. Query all Income and Expense ledger balances from posted voucher lines
-        const ledgerFlows = await pool.query(`
-            SELECT 
-                l.ledger_id,
-                l.ledger_name,
-                l.ledger_code,
-                ag.group_name,
-                ag.group_code,
-                ag.nature,
-                ag.affects_gross_profit,
-                COALESCE(l.opening_balance, 0)::NUMERIC(16,2) AS opening_balance,
-                COALESCE(l.opening_balance_type, 'DR') AS opening_balance_type,
-                COALESCE(SUM(CASE WHEN v.voucher_id IS NOT NULL THEN vl.debit_amount ELSE 0 END), 0)::NUMERIC(16,2) AS debit_sum,
-                COALESCE(SUM(CASE WHEN v.voucher_id IS NOT NULL THEN vl.credit_amount ELSE 0 END), 0)::NUMERIC(16,2) AS credit_sum
-            FROM ledgers l
-            JOIN account_groups ag ON l.group_id = ag.group_id
-            LEFT JOIN voucher_lines vl ON l.ledger_id = vl.ledger_id
-            LEFT JOIN vouchers v ON vl.voucher_id = v.voucher_id AND v.is_posted = TRUE AND v.voucher_date >= $2 AND v.voucher_date <= $3
-            WHERE l.company_id = $1 AND ag.nature IN ('INCOME', 'EXPENSE')
-            GROUP BY l.ledger_id, l.ledger_name, l.ledger_code, ag.group_name, ag.group_code, ag.nature, ag.affects_gross_profit, l.opening_balance, l.opening_balance_type
-            ORDER BY ag.nature, l.ledger_name ASC
-        `, [companyId, fromDate, toDate]);
-
+        // 2. Classify Income & Expense ledgers strictly by recursive Group Ancestry & effective_affects_gross_profit
         let totalPurchases = 0;
         const purchaseLedgers = [];
         let totalDirectExpenses = 0;
@@ -1899,30 +2474,35 @@ export const getProfitAndLoss = async (req, res) => {
         let totalIndirectExpenses = 0;
         const indirectExpenseLedgers = [];
 
-        for (const row of ledgerFlows.rows) {
-            const deb = parseFloat(row.debit_sum) || 0;
-            const cred = parseFloat(row.credit_sum) || 0;
-            const opBal = parseFloat(row.opening_balance) || 0;
+        for (const row of balanceBundle.ledgers) {
+            const effNature = row.effective_nature || row.nature;
+            if (effNature !== 'INCOME' && effNature !== 'EXPENSE') continue;
 
-            if (row.nature === 'INCOME') {
-                const opSigned = row.opening_balance_type === 'CR' ? opBal : -opBal;
-                const netIncome = opSigned + cred - deb;
+            const ancestors = row.predefined_ancestor_codes || [];
+            const deb = parseFloat(row.period_debit) || 0;
+            const cred = parseFloat(row.period_credit) || 0;
+            const opSignedDr = parseFloat(row.opening_debit || 0) - parseFloat(row.opening_credit || 0);
+
+            if (effNature === 'INCOME') {
+                const netIncome = +(cred - deb - opSignedDr).toFixed(2);
                 if (netIncome === 0) continue;
-                if (row.affects_gross_profit || row.group_code === 'GRP-SALES' || row.group_code === 'GRP-DIR-INC') {
+                const affectsGp = Boolean(row.effective_affects_gross_profit) ||
+                    ancestors.includes('SALES_ACCOUNTS') ||
+                    ancestors.includes('DIRECT_INCOMES');
+                if (affectsGp) {
                     totalSales += netIncome;
                     salesLedgers.push({ ...row, amount: netIncome.toFixed(2) });
                 } else {
                     totalIndirectIncomes += netIncome;
                     indirectIncomeLedgers.push({ ...row, amount: netIncome.toFixed(2) });
                 }
-            } else if (row.nature === 'EXPENSE') {
-                const opSigned = row.opening_balance_type === 'DR' ? opBal : -opBal;
-                const netExpense = opSigned + deb - cred;
+            } else {
+                const netExpense = +(deb - cred + opSignedDr).toFixed(2);
                 if (netExpense === 0) continue;
-                if (row.group_code === 'GRP-PURCHASE' || row.group_code === 'PURCHASE_ACCOUNTS') {
+                if (ancestors.includes('PURCHASE_ACCOUNTS') || row.group_code === 'GRP-PURCHASE') {
                     totalPurchases += netExpense;
                     purchaseLedgers.push({ ...row, amount: netExpense.toFixed(2) });
-                } else if (row.affects_gross_profit || row.group_code === 'GRP-DIR-EXP' || row.group_code === 'DIRECT_EXPENSES') {
+                } else if (Boolean(row.effective_affects_gross_profit) || ancestors.includes('DIRECT_EXPENSES')) {
                     totalDirectExpenses += netExpense;
                     directExpenseLedgers.push({ ...row, amount: netExpense.toFixed(2) });
                 } else {
@@ -1932,21 +2512,6 @@ export const getProfitAndLoss = async (req, res) => {
             }
         }
 
-        // Real-time physical inventory valuation
-        const closingRawRes = await pool.query(`
-            SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val
-            FROM raw_material_inventory
-            WHERE company_id = $1 AND available_quantity > 0
-        `, [companyId]);
-        const closingFgRes = await pool.query(`
-            SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val
-            FROM product_inventory
-            WHERE company_id = $1 AND available_quantity > 0
-        `, [companyId]);
-        const rawVal = parseFloat(closingRawRes.rows[0]?.val || 0) || 0;
-        const fgVal = parseFloat(closingFgRes.rows[0]?.val || 0) || 0;
-        const closingStock = +(rawVal + fgVal).toFixed(2);
-
         const tradingCreditTotal = +(totalSales + closingStock).toFixed(2);
         const tradingDebitTotal = +(openingStock + totalPurchases + totalDirectExpenses).toFixed(2);
         const grossProfit = +(tradingCreditTotal - tradingDebitTotal).toFixed(2);
@@ -1954,24 +2519,25 @@ export const getProfitAndLoss = async (req, res) => {
         const plCreditTotal = +(grossProfit + totalIndirectIncomes).toFixed(2);
         const netProfit = +(plCreditTotal - totalIndirectExpenses).toFixed(2);
 
-        // 4. Query Duties & Taxes summary for informational visibility (strictly excluded from Profit & Loss)
-        const taxFlowsRes = await pool.query(`
-            SELECT 
-                l.ledger_code,
-                l.ledger_name,
-                l.tax_type,
-                COALESCE(SUM(vl.debit_amount), 0)::NUMERIC(16,2) AS debit_sum,
-                COALESCE(SUM(vl.credit_amount), 0)::NUMERIC(16,2) AS credit_sum
-            FROM ledgers l
-            JOIN account_groups ag ON l.group_id = ag.group_id
-            JOIN voucher_lines vl ON l.ledger_id = vl.ledger_id
-            JOIN vouchers v ON vl.voucher_id = v.voucher_id AND v.is_posted = TRUE
-            WHERE l.company_id = $1
-              AND v.voucher_date >= $2
-              AND v.voucher_date <= $3
-              AND ag.group_code IN ('GRP-TAXES', 'DUTIES_AND_TAXES')
-            GROUP BY l.ledger_code, l.ledger_name, l.tax_type
-        `, [companyId, fromDate, toDate]);
+        // 3. Query Duties & Taxes summary across DUTIES_TAXES ancestry (strictly excluded from P&L)
+        const taxFlowsRes = taxGroupIds?.length
+            ? await pool.query(`
+                SELECT 
+                    l.ledger_code,
+                    l.ledger_name,
+                    l.tax_type,
+                    COALESCE(SUM(vl.debit_amount), 0)::NUMERIC(16,2) AS debit_sum,
+                    COALESCE(SUM(vl.credit_amount), 0)::NUMERIC(16,2) AS credit_sum
+                FROM ledgers l
+                JOIN voucher_lines vl ON l.ledger_id = vl.ledger_id
+                JOIN vouchers v ON vl.voucher_id = v.voucher_id AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
+                WHERE l.company_id = $1
+                  AND v.voucher_date >= $2
+                  AND v.voucher_date <= $3
+                  AND l.group_id = ANY($4::BIGINT[])
+                GROUP BY l.ledger_code, l.ledger_name, l.tax_type
+            `, [companyId, fromDate, toDate, taxGroupIds])
+            : { rows: [] };
 
         let outputGstCollected = 0;
         let inputGstPaid = 0;
@@ -2059,107 +2625,44 @@ export const getProfitAndLoss = async (req, res) => {
     }
 };
 
-// 13. Balance Sheet (Real Tally Double-Entry Format)
+// 13. Balance Sheet (Real Tally Double-Entry Format driven by Recursive Group Ancestry)
 export const getBalanceSheet = async (req, res) => {
     try {
         const companyId = req.query.company_id || req.user?.company_id;
         const asOnDate = req.query.as_on_date || new Date().toISOString().split('T')[0];
 
-        // 1. Calculate Net Profit up to asOnDate for Equity inclusion (including opening balances of Income & Expense)
-        const incExpRes = await pool.query(`
-            SELECT 
-                ag.nature,
-                l.opening_balance,
-                l.opening_balance_type,
-                COALESCE(SUM(CASE WHEN v.voucher_id IS NOT NULL THEN vl.debit_amount ELSE 0 END), 0)::NUMERIC(16,2) AS total_dr,
-                COALESCE(SUM(CASE WHEN v.voucher_id IS NOT NULL THEN vl.credit_amount ELSE 0 END), 0)::NUMERIC(16,2) AS total_cr
-            FROM ledgers l
-            JOIN account_groups ag ON l.group_id = ag.group_id
-            LEFT JOIN voucher_lines vl ON l.ledger_id = vl.ledger_id
-            LEFT JOIN vouchers v ON vl.voucher_id = v.voucher_id AND v.is_posted = TRUE AND v.voucher_date <= $2
-            WHERE l.company_id = $1 AND ag.nature IN ('INCOME', 'EXPENSE')
-            GROUP BY l.ledger_id, ag.nature, l.opening_balance, l.opening_balance_type
-        `, [companyId, asOnDate]);
+        const [balanceBundle, stockGroupIds, stockRawRes, stockFgRes] = await Promise.all([
+            getCompanyLedgerBalances(pool, companyId, {
+                asOnDate,
+                includeInactive: true,
+                includeReserved: true
+            }),
+            resolveFilterGroupIds(pool, companyId, { groupCode: 'STOCK_IN_HAND' }),
+            pool.query(`SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val FROM raw_material_inventory WHERE company_id = $1 AND available_quantity > 0`, [companyId]),
+            pool.query(`SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val FROM product_inventory WHERE company_id = $1 AND available_quantity > 0`, [companyId])
+        ]);
+
+        const rawStockVal = parseFloat(stockRawRes.rows[0]?.val || 0) || 0;
+        const fgStockVal = parseFloat(stockFgRes.rows[0]?.val || 0) || 0;
+        const physicalStockTotal = +(rawStockVal + fgStockVal).toFixed(2);
+
+        const openingStockRes = stockGroupIds?.length
+            ? await pool.query(
+                `SELECT COALESCE(SUM(CASE WHEN l.opening_balance_type = 'CR' THEN -l.opening_balance ELSE l.opening_balance END), 0)::NUMERIC(16,2) AS val
+                 FROM ledgers l WHERE l.company_id = $1 AND l.group_id = ANY($2::BIGINT[])`,
+                [companyId, stockGroupIds]
+            )
+            : { rows: [{ val: 0 }] };
+        const openingStock = parseFloat(openingStockRes.rows[0]?.val || 0) || 0;
 
         let netIncomeFromOps = 0;
         let netExpenseFromOps = 0;
-        for (const row of incExpRes.rows) {
-            const opBal = parseFloat(row.opening_balance) || 0;
-            const dr = parseFloat(row.total_dr) || 0;
-            const cr = parseFloat(row.total_cr) || 0;
-            if (row.nature === 'INCOME') {
-                const opSigned = row.opening_balance_type === 'CR' ? opBal : -opBal;
-                netIncomeFromOps += (opSigned + cr - dr);
-            } else if (row.nature === 'EXPENSE') {
-                const opSigned = row.opening_balance_type === 'DR' ? opBal : -opBal;
-                netExpenseFromOps += (opSigned + dr - cr);
-            }
-        }
-        // Purchases are posted to expense ledgers while stock is maintained in
-        // inventory tables, so closing stock must be brought into current P&L.
-        const closingRawRes = await pool.query(`
-            SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val
-            FROM raw_material_inventory
-            WHERE company_id = $1 AND available_quantity > 0
-        `, [companyId]);
-        const closingFgRes = await pool.query(`
-            SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val
-            FROM product_inventory
-            WHERE company_id = $1 AND available_quantity > 0
-        `, [companyId]);
-        const closingStock = (parseFloat(closingRawRes.rows[0]?.val || 0) || 0) +
-            (parseFloat(closingFgRes.rows[0]?.val || 0) || 0);
-        const openingStockRes = await pool.query(`
-            SELECT COALESCE(SUM(opening_balance), 0)::NUMERIC(16,2) AS val
-            FROM ledgers l
-            JOIN account_groups ag ON l.group_id = ag.group_id
-            WHERE l.company_id = $1
-              AND (ag.group_code = 'GRP-STOCK' OR ag.group_code = 'STOCK_IN_HAND')
-        `, [companyId]);
-        const openingStock = parseFloat(openingStockRes.rows[0]?.val || 0) || 0;
-        // Trading gross profit integrates purchases and physical inventory valuation
-        const currentPeriodNetProfit = +(netIncomeFromOps - netExpenseFromOps + (closingStock - openingStock)).toFixed(2);
-
-        // 2. Fetch Assets & Liabilities Ledgers with running balances
-        const balLedgersRes = await pool.query(`
-            SELECT 
-                l.ledger_id,
-                l.ledger_name,
-                l.ledger_code,
-                ag.group_name,
-                ag.group_code,
-                ag.nature,
-                l.opening_balance,
-                l.opening_balance_type,
-                l.current_balance,
-                l.current_balance_type,
-                ba.account_type,
-                COALESCE(SUM(CASE WHEN v.voucher_id IS NOT NULL THEN vl.debit_amount ELSE 0 END), 0)::NUMERIC(16,2) AS period_debit,
-                COALESCE(SUM(CASE WHEN v.voucher_id IS NOT NULL THEN vl.credit_amount ELSE 0 END), 0)::NUMERIC(16,2) AS period_credit
-            FROM ledgers l
-            JOIN account_groups ag ON l.group_id = ag.group_id
-            LEFT JOIN bank_accounts ba ON ba.ledger_id = l.ledger_id AND ba.company_id = l.company_id
-            LEFT JOIN voucher_lines vl ON l.ledger_id = vl.ledger_id
-            LEFT JOIN vouchers v ON vl.voucher_id = v.voucher_id AND v.is_posted = TRUE AND v.voucher_date <= $2
-            WHERE l.company_id = $1 AND ag.nature IN ('ASSET', 'LIABILITY', 'EQUITY')
-            GROUP BY l.ledger_id, l.ledger_name, l.ledger_code, ag.group_name, ag.group_code, ag.nature, l.opening_balance, l.opening_balance_type, l.current_balance, l.current_balance_type, ba.account_type
-            ORDER BY ag.nature, ag.group_name, l.ledger_name ASC
-        `, [companyId, asOnDate]);
-
-        // Physical Stock Valuation
-        const stockRawRes = await pool.query(`
-            SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val
-            FROM raw_material_inventory WHERE company_id = $1 AND available_quantity > 0
-        `, [companyId]);
-        const stockFgRes = await pool.query(`
-            SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val
-            FROM product_inventory WHERE company_id = $1 AND available_quantity > 0
-        `, [companyId]);
-        const physicalStockTotal = +(parseFloat(stockRawRes.rows[0]?.val || 0) + parseFloat(stockFgRes.rows[0]?.val || 0)).toFixed(2);
+        let openingDebit = 0;
+        let openingCredit = 0;
 
         const liabilities = {
             capital_and_reserves: { total: 0, ledgers: [] },
-            profit_and_loss: { total: currentPeriodNetProfit, is_profit: currentPeriodNetProfit >= 0 },
+            profit_and_loss: { total: 0, is_profit: true },
             loans_and_borrowings: { total: 0, ledgers: [] },
             current_liabilities: {
                 total: 0,
@@ -2177,8 +2680,8 @@ export const getBalanceSheet = async (req, res) => {
                 total: 0,
                 stock_in_hand: {
                     total: physicalStockTotal,
-                    raw_material_valuation: parseFloat(stockRawRes.rows[0]?.val || 0).toFixed(2),
-                    finished_goods_valuation: parseFloat(stockFgRes.rows[0]?.val || 0).toFixed(2)
+                    raw_material_valuation: rawStockVal.toFixed(2),
+                    finished_goods_valuation: fgStockVal.toFixed(2)
                 },
                 sundry_debtors: { total: 0, ledgers: [] },
                 cash_in_hand: { total: 0, ledgers: [] },
@@ -2188,192 +2691,146 @@ export const getBalanceSheet = async (req, res) => {
             total: 0
         };
 
-        let openingDebit = 0;
-        let openingCredit = 0;
-        for (const l of balLedgersRes.rows) {
-            const opBal = (l.opening_balance_type === 'CR' ? -1 : 1) * (parseFloat(l.opening_balance) || 0);
-            const dr = parseFloat(l.period_debit) || 0;
-            const cr = parseFloat(l.period_credit) || 0;
-            const isBankOrCashControl =
-                l.group_code === 'GRP-CASH' ||
-                l.group_code === 'CASH_IN_HAND' ||
-                l.group_code === 'GRP-BANK' ||
-                l.group_code === 'BANK_ACCOUNTS';
-            const isOverdraftAccount =
-                l.account_type === 'OVERDRAFT' ||
-                l.account_type === 'CASH_CREDIT';
-
-            // A normal Cash/Bank account can have a legacy or incorrectly entered
-            // positive opening balance marked CR. In that case it is still an
-            // asset. CREDIT means overdraft only for an overdraft/cash-credit
-            // account (or a genuinely negative running balance).
-            const openingAmount = parseFloat(l.opening_balance) || 0;
-            const normalizeLegacyPositiveAsset =
-                isBankOrCashControl &&
-                !isOverdraftAccount &&
-                l.opening_balance_type === 'CR' &&
-                openingAmount > 0;
-            const normalizedOpBal = normalizeLegacyPositiveAsset ? openingAmount : opBal;
-            const netDr = normalizedOpBal + dr - cr;
-            const netCr = -netDr;
-            const taxInputLedger = l.ledger_code?.startsWith('LED-TAX-IN-');
-            const normalizedInputTaxDebit = Math.abs(netDr);
-
-            const isNormalOpeningAsset =
-                ['GRP-CASH', 'CASH_IN_HAND', 'GRP-BANK', 'BANK_ACCOUNTS'].includes(l.group_code);
-            if (l.nature === 'ASSET') {
-                openingDebit += isNormalOpeningAsset ? openingAmount : (l.opening_balance_type === 'CR' ? 0 : openingAmount);
-                openingCredit += isNormalOpeningAsset
-                    ? 0
-                    : (l.opening_balance_type === 'CR' ? openingAmount : 0);
-            } else if (l.nature === 'LIABILITY' || l.nature === 'EQUITY') {
-                openingCredit += l.opening_balance_type === 'CR' ? openingAmount : 0;
-                openingDebit += l.opening_balance_type === 'DR' ? openingAmount : 0;
+        for (const l of balanceBundle.ledgers) {
+            if (l.is_reserved_system_account) {
+                const opBal = parseFloat(l.opening_balance || 0);
+                if (l.opening_balance_type === 'CR') openingCredit += opBal;
+                else openingDebit += opBal;
+                if (opBal !== 0) {
+                    const signedResCr = l.opening_balance_type === 'CR' ? opBal : -opBal;
+                    liabilities.capital_and_reserves.total += signedResCr;
+                    liabilities.capital_and_reserves.ledgers.push({
+                        ...l,
+                        amount: signedResCr.toFixed(2),
+                        classification: 'RETAINED_PNL'
+                    });
+                }
+                continue;
             }
 
-            // Account-group codes are authoritative for balance-sheet placement.
-            // This also repairs ledgers that belong to a valid Cash/Bank/Debtors
-            // control group but have an incorrect or legacy group nature.
-            const sundryCreditorGroup =
-                l.group_code === 'GRP-CREDITORS' ||
-                l.group_code === 'SUNDRY_CREDITORS';
-            if (sundryCreditorGroup) {
-                const authoritativeNetCr =
-                    (l.opening_balance_type === 'CR' ? openingAmount : -openingAmount) + cr - dr;
-                if (authoritativeNetCr >= 0) {
-                    liabilities.current_liabilities.sundry_creditors.total += authoritativeNetCr;
-                    liabilities.current_liabilities.sundry_creditors.ledgers.push({
-                        ...l,
-                        amount: authoritativeNetCr.toFixed(2)
-                    });
-                } else {
-                    assets.current_assets.other_assets.total += Math.abs(authoritativeNetCr);
-                    assets.current_assets.other_assets.ledgers.push({
-                        ...l,
-                        amount: Math.abs(authoritativeNetCr).toFixed(2),
-                        classification: 'ADVANCE_TO_SUPPLIERS'
-                    });
-                }
-            } else {
-                const balanceAssetGroupCode =
-                l.group_code === 'GRP-FA' ||
-                l.group_code === 'GRP-INV' ||
-                l.group_code === 'GRP-DEBTORS' ||
-                l.group_code === 'SUNDRY_DEBTORS' ||
-                l.group_code === 'GRP-CASH' ||
-                l.group_code === 'CASH_IN_HAND' ||
-                l.group_code === 'GRP-BANK' ||
-                l.group_code === 'BANK_ACCOUNTS' ||
-                l.group_code === 'GRP-STOCK';
+            const effNature = l.effective_nature || l.nature;
+            const ancestors = l.predefined_ancestor_codes || [];
+            const opDr = parseFloat(l.opening_debit) || 0;
+            const opCr = parseFloat(l.opening_credit) || 0;
+            const netDr = parseFloat(l.signed_closing ?? l.signed_closing_balance) || 0;
+            const netCr = -netDr;
 
-            if (balanceAssetGroupCode) {
-                if (netDr >= 0) {
-                    if (l.group_code === 'GRP-FA') {
-                        assets.fixed_assets.total += netDr;
-                        assets.fixed_assets.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                    } else if (l.group_code === 'GRP-INV') {
-                        assets.investments.total += netDr;
-                        assets.investments.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                    } else if (l.group_code === 'GRP-DEBTORS' || l.group_code === 'SUNDRY_DEBTORS') {
-                        assets.current_assets.sundry_debtors.total += netDr;
-                        assets.current_assets.sundry_debtors.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                    } else if (l.group_code === 'GRP-CASH' || l.group_code === 'CASH_IN_HAND') {
-                        assets.current_assets.cash_in_hand.total += netDr;
-                        assets.current_assets.cash_in_hand.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                    } else if (l.group_code === 'GRP-BANK' || l.group_code === 'BANK_ACCOUNTS') {
-                        assets.current_assets.bank_accounts.total += netDr;
-                        assets.current_assets.bank_accounts.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                    } else if (l.group_code === 'GRP-STOCK') {
-                        // Physical stock valuation is taken from inventory tables.
-                    }
+            openingDebit += opDr;
+            openingCredit += opCr;
+
+            if (effNature === 'INCOME') {
+                netIncomeFromOps += netCr;
+                continue;
+            }
+            if (effNature === 'EXPENSE') {
+                netExpenseFromOps += netDr;
+                continue;
+            }
+
+            // Stock-in-hand physical valuation sits in stock_in_hand
+            if (ancestors.includes('STOCK_IN_HAND') || l.group_code === 'GRP-STOCK') {
+                continue;
+            }
+
+            if (ancestors.includes('CAPITAL_ACCOUNT') || ancestors.includes('RESERVES_SURPLUS') || l.is_equity_classification || effNature === 'EQUITY') {
+                liabilities.capital_and_reserves.total += netCr;
+                liabilities.capital_and_reserves.ledgers.push({ ...l, amount: netCr.toFixed(2) });
+            } else if (ancestors.includes('BANK_OD')) {
+                if (netCr >= 0) {
+                    liabilities.loans_and_borrowings.total += netCr;
+                    liabilities.loans_and_borrowings.ledgers.push({ ...l, amount: netCr.toFixed(2), classification: 'BANK_OVERDRAFT' });
                 } else {
-                    if (l.group_code === 'GRP-STOCK' || l.group_code === 'STOCK_IN_HAND') {
-                        continue;
-                    }
-                    const contraBalance = Math.abs(netDr);
-                    if (l.group_code === 'GRP-BANK' || l.group_code === 'BANK_ACCOUNTS') {
-                        liabilities.loans_and_borrowings.total += contraBalance;
-                        liabilities.loans_and_borrowings.ledgers.push({
-                            ...l,
-                            amount: contraBalance.toFixed(2),
-                            classification: 'BANK_OVERDRAFT'
-                        });
-                    } else {
-                        liabilities.current_liabilities.other_liabilities.total += contraBalance;
-                        liabilities.current_liabilities.other_liabilities.ledgers.push({
-                            ...l,
-                            amount: contraBalance.toFixed(2),
-                            classification: 'CREDIT_BALANCE'
-                        });
-                    }
+                    assets.current_assets.bank_accounts.total += netDr;
+                    assets.current_assets.bank_accounts.ledgers.push({ ...l, amount: netDr.toFixed(2) });
                 }
-            } else if (l.nature === 'EQUITY') {
-                const amt = netCr;
-                liabilities.capital_and_reserves.total += amt;
-                liabilities.capital_and_reserves.ledgers.push({ ...l, amount: amt.toFixed(2) });
-            } else if (l.nature === 'LIABILITY') {
-                if (netCr < 0 && taxInputLedger) {
-                    const inputTaxAsset = normalizedInputTaxDebit;
-                    assets.current_assets.other_assets.total += inputTaxAsset;
-                    assets.current_assets.other_assets.ledgers.push({ ...l, amount: inputTaxAsset.toFixed(2), classification: 'DEBIT_BALANCE' });
-                    continue;
-                }
-                if (netCr < 0) {
-                    const debitBalance = Math.abs(netCr);
-                    assets.current_assets.other_assets.total += debitBalance;
-                    assets.current_assets.other_assets.ledgers.push({ ...l, amount: debitBalance.toFixed(2), classification: 'DEBIT_BALANCE' });
-                    continue;
-                }
-                if (l.group_code === 'GRP-LOAN') {
+            } else if (ancestors.includes('LOANS_LIABILITY') || ancestors.includes('SECURED_LOANS') || ancestors.includes('UNSECURED_LOANS') || l.group_code === 'GRP-LOAN') {
+                if (netCr >= 0) {
                     liabilities.loans_and_borrowings.total += netCr;
                     liabilities.loans_and_borrowings.ledgers.push({ ...l, amount: netCr.toFixed(2) });
-                } else if (l.group_code === 'GRP-CREDITORS' || l.group_code === 'SUNDRY_CREDITORS') {
+                } else {
+                    assets.current_assets.other_assets.total += netDr;
+                    assets.current_assets.other_assets.ledgers.push({ ...l, amount: netDr.toFixed(2), classification: 'DEBIT_BALANCE' });
+                }
+            } else if (ancestors.includes('SUNDRY_CREDITORS') || l.group_code === 'GRP-CREDITORS') {
+                if (netCr >= 0) {
                     liabilities.current_liabilities.sundry_creditors.total += netCr;
                     liabilities.current_liabilities.sundry_creditors.ledgers.push({ ...l, amount: netCr.toFixed(2) });
-                } else if (l.group_code === 'GRP-TAXES' || l.group_code === 'DUTIES_AND_TAXES') {
+                } else {
+                    assets.current_assets.other_assets.total += netDr;
+                    assets.current_assets.other_assets.ledgers.push({ ...l, amount: netDr.toFixed(2), classification: 'ADVANCE_TO_SUPPLIERS' });
+                }
+            } else if (ancestors.includes('DUTIES_TAXES') || l.group_code === 'GRP-TAXES') {
+                if (netCr >= 0) {
                     liabilities.current_liabilities.duties_and_taxes.total += netCr;
                     liabilities.current_liabilities.duties_and_taxes.ledgers.push({ ...l, amount: netCr.toFixed(2) });
                 } else {
-                    liabilities.current_liabilities.other_liabilities.total += netCr;
-                    liabilities.current_liabilities.other_liabilities.ledgers.push({ ...l, amount: netCr.toFixed(2) });
+                    assets.current_assets.other_assets.total += netDr;
+                    assets.current_assets.other_assets.ledgers.push({ ...l, amount: netDr.toFixed(2), classification: 'INPUT_TAX_CREDIT' });
                 }
-            } else if (l.nature === 'ASSET') {
-                if (l.group_code === 'GRP-STOCK' || l.group_code === 'STOCK_IN_HAND') {
-                    continue;
-                }
-                if (netDr < 0) {
-                    const overdraft = Math.abs(netDr);
-                    liabilities.current_liabilities.other_liabilities.total += overdraft;
-                    liabilities.current_liabilities.other_liabilities.ledgers.push({ ...l, amount: overdraft.toFixed(2), classification: 'CREDIT_BALANCE' });
-                    continue;
-                }
-                if (l.group_code === 'GRP-FA') {
+            } else if (ancestors.includes('FIXED_ASSETS') || l.group_code === 'GRP-FA') {
+                if (netDr >= 0) {
                     assets.fixed_assets.total += netDr;
                     assets.fixed_assets.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                } else if (l.group_code === 'GRP-INV') {
+                } else {
+                    liabilities.current_liabilities.other_liabilities.total += netCr;
+                    liabilities.current_liabilities.other_liabilities.ledgers.push({ ...l, amount: netCr.toFixed(2), classification: 'CREDIT_BALANCE' });
+                }
+            } else if (ancestors.includes('INVESTMENTS') || l.group_code === 'GRP-INV') {
+                if (netDr >= 0) {
                     assets.investments.total += netDr;
                     assets.investments.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                } else if (l.group_code === 'GRP-DEBTORS' || l.group_code === 'SUNDRY_DEBTORS') {
+                } else {
+                    liabilities.current_liabilities.other_liabilities.total += netCr;
+                    liabilities.current_liabilities.other_liabilities.ledgers.push({ ...l, amount: netCr.toFixed(2), classification: 'CREDIT_BALANCE' });
+                }
+            } else if (ancestors.includes('SUNDRY_DEBTORS') || l.group_code === 'GRP-DEBTORS') {
+                if (netDr >= 0) {
                     assets.current_assets.sundry_debtors.total += netDr;
                     assets.current_assets.sundry_debtors.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                } else if (l.group_code === 'GRP-CASH' || l.group_code === 'CASH_IN_HAND') {
+                } else {
+                    liabilities.current_liabilities.other_liabilities.total += netCr;
+                    liabilities.current_liabilities.other_liabilities.ledgers.push({ ...l, amount: netCr.toFixed(2), classification: 'ADVANCE_FROM_CUSTOMERS' });
+                }
+            } else if (ancestors.includes('CASH_IN_HAND') || l.group_code === 'GRP-CASH') {
+                if (netDr >= 0) {
                     assets.current_assets.cash_in_hand.total += netDr;
                     assets.current_assets.cash_in_hand.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                } else if (l.group_code === 'GRP-BANK' || l.group_code === 'BANK_ACCOUNTS') {
+                } else {
+                    liabilities.current_liabilities.other_liabilities.total += netCr;
+                    liabilities.current_liabilities.other_liabilities.ledgers.push({ ...l, amount: netCr.toFixed(2), classification: 'OVERDRAWN_CASH_CR' });
+                }
+            } else if (ancestors.includes('BANK_ACCOUNTS') || l.group_code === 'GRP-BANK') {
+                if (netDr >= 0) {
                     assets.current_assets.bank_accounts.total += netDr;
                     assets.current_assets.bank_accounts.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                } else if (l.group_code === 'GRP-STOCK') {
-                    // Physical stock valuation reflects real-time stock
-                } else if (taxInputLedger) {
-                    assets.current_assets.other_assets.total += normalizedInputTaxDebit;
-                    assets.current_assets.other_assets.ledgers.push({ ...l, amount: normalizedInputTaxDebit.toFixed(2) });
                 } else {
+                    liabilities.loans_and_borrowings.total += netCr;
+                    liabilities.loans_and_borrowings.ledgers.push({ ...l, amount: netCr.toFixed(2), classification: 'BANK_OVERDRAFT' });
+                }
+            } else if (effNature === 'ASSET') {
+                if (netDr >= 0) {
                     assets.current_assets.other_assets.total += netDr;
                     assets.current_assets.other_assets.ledgers.push({ ...l, amount: netDr.toFixed(2) });
+                } else {
+                    liabilities.current_liabilities.other_liabilities.total += netCr;
+                    liabilities.current_liabilities.other_liabilities.ledgers.push({ ...l, amount: netCr.toFixed(2), classification: 'CREDIT_BALANCE' });
+                }
+            } else {
+                if (netCr >= 0) {
+                    liabilities.current_liabilities.other_liabilities.total += netCr;
+                    liabilities.current_liabilities.other_liabilities.ledgers.push({ ...l, amount: netCr.toFixed(2) });
+                } else {
+                    assets.current_assets.other_assets.total += netDr;
+                    assets.current_assets.other_assets.ledgers.push({ ...l, amount: netDr.toFixed(2), classification: 'DEBIT_BALANCE' });
                 }
             }
-            }
         }
+
+        const currentPeriodNetProfit = +(netIncomeFromOps - netExpenseFromOps + (physicalStockTotal - openingStock)).toFixed(2);
+        liabilities.profit_and_loss = {
+            total: currentPeriodNetProfit,
+            is_profit: currentPeriodNetProfit >= 0
+        };
 
         const openingDifference = +(openingDebit - openingCredit).toFixed(2);
         if (openingDifference > 0.001) {
@@ -2450,6 +2907,8 @@ export const getBalanceSheet = async (req, res) => {
                     total_assets: assets.total.toFixed(2),
                     difference: diff.toFixed(2),
                     is_balanced: diff < 0.05,
+                    opening_difference: Math.abs(openingDifference).toFixed(2),
+                    has_opening_difference: Math.abs(openingDifference) > 0.001,
                     working_capital: workingCapital.toFixed(2)
                 }
             }
@@ -2604,20 +3063,22 @@ export const getDayBookMonthlySummary = async (req, res) => {
         const fyFrom = fyRow.start_date_str;
         const fyTo = fyRow.end_date_str;
 
-        // Fetch monthly Income & Expense from all posted voucher lines in the FY (strictly excluding Tax Liability ledgers)
-        const monthFlowParams = [companyId, fyFrom, fyTo];
+        // Resolve Cash & Bank group IDs across nested subgroups + Duties & Taxes ancestry
+        const [cashBankIds, taxGroupIds] = await Promise.all([
+            resolveFilterGroupIds(pool, companyId, { groupCode: 'CASH_IN_HAND,BANK_ACCOUNTS' }),
+            resolveFilterGroupIds(pool, companyId, { groupCode: 'DUTIES_TAXES' })
+        ]);
+        const cashBankIdArr = cashBankIds || [];
+
+        // Fetch monthly Income & Expense from all posted voucher lines in the FY
+        const monthFlowParams = [companyId, fyFrom, fyTo, cashBankIdArr];
         let monthFlowQuery = `
             SELECT
                 TO_CHAR(DATE_TRUNC('month', v.voucher_date), 'YYYY-MM') AS month_key,
-                COUNT(DISTINCT v.voucher_id) FILTER (
-                    WHERE v.source_module IS DISTINCT FROM 'SALES_INVOICE'
-                      AND v.source_module IS DISTINCT FROM 'PURCHASE_INVOICE'
-                      AND NOT (COALESCE(v.source_module, '') = '' AND vt.base_category = 'SALES' AND COALESCE(v.narration, '') LIKE 'Sales Invoice %')
-                      AND NOT (COALESCE(v.source_module, '') = '' AND vt.base_category = 'PURCHASE' AND COALESCE(v.narration, '') LIKE 'Purchase from %')
-                )::INT AS voucher_count,
+                COUNT(DISTINCT v.voucher_id)::INT AS voucher_count,
                 COALESCE(SUM(CASE WHEN ag.nature = 'INCOME' THEN (vl.credit_amount - vl.debit_amount) ELSE 0 END), 0)::NUMERIC(16,2) AS income_amount,
                 COALESCE(SUM(CASE WHEN ag.nature = 'EXPENSE' THEN (vl.debit_amount - vl.credit_amount) ELSE 0 END), 0)::NUMERIC(16,2) AS expense_amount,
-                COALESCE(SUM(CASE WHEN ag.group_code IN ('GRP-CASH', 'CASH_IN_HAND', 'GRP-BANK', 'BANK_ACCOUNTS') THEN (vl.debit_amount - vl.credit_amount) ELSE 0 END), 0)::NUMERIC(16,2) AS cash_bank_movement
+                COALESCE(SUM(CASE WHEN l.group_id = ANY($4::BIGINT[]) THEN (vl.debit_amount - vl.credit_amount) ELSE 0 END), 0)::NUMERIC(16,2) AS cash_bank_movement
             FROM vouchers v
             JOIN voucher_types vt ON v.voucher_type_id = vt.voucher_type_id
             LEFT JOIN voucher_lines vl ON vl.voucher_id = v.voucher_id
@@ -2625,6 +3086,7 @@ export const getDayBookMonthlySummary = async (req, res) => {
             LEFT JOIN account_groups ag ON ag.group_id = l.group_id
             WHERE v.company_id = $1
               AND v.is_posted = TRUE
+              AND COALESCE(v.is_cancelled, FALSE) = FALSE
               AND v.voucher_date >= $2
               AND v.voucher_date <= $3
         `;
@@ -2653,24 +3115,26 @@ export const getDayBookMonthlySummary = async (req, res) => {
         );
 
         // Compute Cash/Bank opening balance at start of FY (master opening + pre-FY cash/bank movements)
-        const baseCashRes = await pool.query(`
-            SELECT COALESCE(SUM(
-                CASE WHEN l.opening_balance_type = 'CR' THEN -l.opening_balance ELSE l.opening_balance END
-            ), 0)::NUMERIC(16,2) AS base_cash
-            FROM ledgers l
-            JOIN account_groups ag ON ag.group_id = l.group_id
-            WHERE l.company_id = $1 AND ag.group_code IN ('GRP-CASH', 'CASH_IN_HAND', 'GRP-BANK', 'BANK_ACCOUNTS') AND l.is_active = TRUE
-        `, [companyId]);
+        const baseCashRes = cashBankIdArr.length
+            ? await pool.query(`
+                SELECT COALESCE(SUM(
+                    CASE WHEN l.opening_balance_type = 'CR' THEN -l.opening_balance ELSE l.opening_balance END
+                ), 0)::NUMERIC(16,2) AS base_cash
+                FROM ledgers l
+                WHERE l.company_id = $1 AND l.group_id = ANY($2::BIGINT[]) AND l.is_active = TRUE
+            `, [companyId, cashBankIdArr])
+            : { rows: [{ base_cash: 0 }] };
 
-        const priorCashRes = await pool.query(`
-            SELECT COALESCE(SUM(vl.debit_amount - vl.credit_amount), 0)::NUMERIC(16,2) AS prior_mov
-            FROM vouchers v
-            JOIN voucher_lines vl ON vl.voucher_id = v.voucher_id
-            JOIN ledgers l ON l.ledger_id = vl.ledger_id
-            JOIN account_groups ag ON ag.group_id = l.group_id
-            WHERE v.company_id = $1 AND v.is_posted = TRUE AND v.voucher_date < $2
-              AND ag.group_code IN ('GRP-CASH', 'CASH_IN_HAND', 'GRP-BANK', 'BANK_ACCOUNTS')
-        `, [companyId, fyFrom]);
+        const priorCashRes = cashBankIdArr.length
+            ? await pool.query(`
+                SELECT COALESCE(SUM(vl.debit_amount - vl.credit_amount), 0)::NUMERIC(16,2) AS prior_mov
+                FROM vouchers v
+                JOIN voucher_lines vl ON vl.voucher_id = v.voucher_id
+                JOIN ledgers l ON l.ledger_id = vl.ledger_id
+                WHERE v.company_id = $1 AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
+                  AND v.voucher_date < $2 AND l.group_id = ANY($3::BIGINT[])
+            `, [companyId, fyFrom, cashBankIdArr])
+            : { rows: [{ prior_mov: 0 }] };
 
         let runningCash = (parseFloat(baseCashRes.rows[0]?.base_cash || 0) || 0) + (parseFloat(priorCashRes.rows[0]?.prior_mov || 0) || 0);
         let fyTotalIncome = 0;
@@ -2708,18 +3172,19 @@ export const getDayBookMonthlySummary = async (req, res) => {
         });
 
         // Also include Duties & Taxes summary & physical stock valuation for FY P&L Overview
-        const taxFlowsRes = await pool.query(`
-            SELECT l.ledger_code,
-                   COALESCE(SUM(vl.debit_amount), 0)::NUMERIC(16,2) AS debit_sum,
-                   COALESCE(SUM(vl.credit_amount), 0)::NUMERIC(16,2) AS credit_sum
-            FROM ledgers l
-            JOIN account_groups ag ON l.group_id = ag.group_id
-            JOIN voucher_lines vl ON l.ledger_id = vl.ledger_id
-            JOIN vouchers v ON vl.voucher_id = v.voucher_id AND v.is_posted = TRUE
-            WHERE l.company_id = $1 AND v.voucher_date >= $2 AND v.voucher_date <= $3
-              AND ag.group_code IN ('GRP-TAXES', 'DUTIES_AND_TAXES')
-            GROUP BY l.ledger_code
-        `, [companyId, fyFrom, fyTo]);
+        const taxFlowsRes = taxGroupIds?.length
+            ? await pool.query(`
+                SELECT l.ledger_code,
+                       COALESCE(SUM(vl.debit_amount), 0)::NUMERIC(16,2) AS debit_sum,
+                       COALESCE(SUM(vl.credit_amount), 0)::NUMERIC(16,2) AS credit_sum
+                FROM ledgers l
+                JOIN voucher_lines vl ON l.ledger_id = vl.ledger_id
+                JOIN vouchers v ON vl.voucher_id = v.voucher_id AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
+                WHERE l.company_id = $1 AND v.voucher_date >= $2 AND v.voucher_date <= $3
+                  AND l.group_id = ANY($4::BIGINT[])
+                GROUP BY l.ledger_code
+            `, [companyId, fyFrom, fyTo, taxGroupIds])
+            : { rows: [] };
 
         let outputGstCollected = 0;
         let inputGstCredit = 0;
@@ -3048,6 +3513,154 @@ export const setPeriodLock = async (req, res) => {
     }
 };
 
+// 9c. Post Draft Voucher Atomically
+export const postVoucherDraft = async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const voucherId = req.params.id;
+        await client.query('BEGIN');
+
+        const vRes = await client.query(
+            `SELECT v.*, vt.voucher_type_code, vt.base_category
+             FROM vouchers v
+             JOIN voucher_types vt ON vt.voucher_type_id = v.voucher_type_id
+             WHERE v.voucher_id = $1 AND v.company_id = $2 FOR UPDATE OF v`,
+            [voucherId, companyId]
+        );
+        if (vRes.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, message: 'Voucher not found.' });
+        }
+        const v = vRes.rows[0];
+        if (v.is_cancelled || v.is_reversed) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ success: false, message: 'Cancelled or reversed voucher cannot be posted.' });
+        }
+        if (v.is_posted) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, message: `Voucher "${v.voucher_number}" is already posted.` });
+        }
+
+        const linesRes = await client.query(`SELECT * FROM voucher_lines WHERE voucher_id = $1 ORDER BY line_number`, [voucherId]);
+        await validateVoucherPayload(client, companyId, {
+            voucherTypeCode: v.base_category || v.voucher_type_code,
+            lines: linesRes.rows,
+            sourceModule: v.source_module || 'MANUAL',
+            originalVoucherId: v.original_voucher_id || null,
+            existingVoucherId: Number(voucherId)
+        });
+
+        await resolveFinancialYearForDate(client, companyId, v.voucher_date);
+
+        let postedBy = req.user?.employee_id || null;
+        if (postedBy) {
+            const emp = await client.query('SELECT employee_id FROM employees WHERE employee_id = $1 LIMIT 1', [postedBy]);
+            if (emp.rows.length === 0) postedBy = null;
+        }
+
+        const updRes = await client.query(
+            `UPDATE vouchers SET is_posted = TRUE, posted_by = $1, posted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE voucher_id = $2 RETURNING *`,
+            [postedBy, voucherId]
+        );
+
+        const uniqueLedgers = new Set(linesRes.rows.map((r) => r.ledger_id));
+        for (const lid of uniqueLedgers) {
+            await recalculateLedgerBalance(client, lid, companyId);
+        }
+
+        await recordAccountingAudit(client, {
+            companyId,
+            entityName: 'vouchers',
+            entityId: voucherId,
+            actionType: 'POST',
+            preState: { is_posted: false },
+            postState: updRes.rows[0],
+            performedBy: postedBy,
+            clientIp: req.ip
+        });
+
+        await client.query('COMMIT');
+        return res.json({ success: true, message: `Voucher "${v.voucher_number}" posted.`, data: updRes.rows[0] });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        return res.status(error.statusCode || 400).json({ success: false, message: error.message });
+    } finally {
+        client.release();
+    }
+};
+
+// 9d. Cancel Posted/Draft Voucher (Preserves Voucher Record & Reverses Ledger Effect Auditably)
+export const cancelVoucher = async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const voucherId = req.params.id;
+        const reason = String(req.body?.reason || '').trim() || 'Cancelled via accounting lifecycle control';
+        await client.query('BEGIN');
+
+        const vRes = await client.query(
+            `SELECT * FROM vouchers WHERE voucher_id = $1 AND company_id = $2 FOR UPDATE`,
+            [voucherId, companyId]
+        );
+        if (vRes.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, message: 'Voucher not found.' });
+        }
+        const v = vRes.rows[0];
+        if (v.is_cancelled) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, message: `Voucher "${v.voucher_number}" is already cancelled.` });
+        }
+        if (v.is_reversed) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ success: false, message: `Voucher "${v.voucher_number}" was already reversed and cannot be cancelled again.` });
+        }
+
+        let cancelledBy = req.user?.employee_id || null;
+        if (cancelledBy) {
+            const emp = await client.query('SELECT employee_id FROM employees WHERE employee_id = $1 LIMIT 1', [cancelledBy]);
+            if (emp.rows.length === 0) cancelledBy = null;
+        }
+
+        const updRes = await client.query(`
+            UPDATE vouchers
+            SET is_posted = FALSE,
+                is_cancelled = TRUE,
+                cancelled_at = CURRENT_TIMESTAMP,
+                cancelled_by = $1,
+                cancellation_reason = $2,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE voucher_id = $3
+            RETURNING *
+        `, [cancelledBy, reason, voucherId]);
+
+        const linesRes = await client.query(`SELECT DISTINCT ledger_id FROM voucher_lines WHERE voucher_id = $1`, [voucherId]);
+        for (const r of linesRes.rows) {
+            await recalculateLedgerBalance(client, r.ledger_id, companyId);
+        }
+
+        await recordAccountingAudit(client, {
+            companyId,
+            entityName: 'vouchers',
+            entityId: voucherId,
+            actionType: 'CANCEL',
+            preState: v,
+            postState: updRes.rows[0],
+            performedBy: cancelledBy,
+            clientIp: req.ip
+        });
+
+        await client.query('COMMIT');
+        return res.json({ success: true, message: `Voucher "${v.voucher_number}" cancelled safely.`, data: updRes.rows[0] });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        return res.status(error.statusCode || 400).json({ success: false, message: error.message });
+    } finally {
+        client.release();
+    }
+};
+
 export const reverseVoucher = async (req, res) => {
     const client = await pool.connect();
     try {
@@ -3055,16 +3668,24 @@ export const reverseVoucher = async (req, res) => {
         const voucherId = req.params.id;
         await client.query('BEGIN');
         const originalRes = await client.query(`
-            SELECT v.* FROM vouchers v
+            SELECT v.*, vt.base_category FROM vouchers v
+            JOIN voucher_types vt ON vt.voucher_type_id = v.voucher_type_id
             WHERE v.voucher_id = $1 AND v.company_id = $2
-            FOR UPDATE
+            FOR UPDATE OF v
         `, [voucherId, companyId]);
         const original = originalRes.rows[0];
         if (!original) throw new Error('Voucher not found.');
-        if (!original.is_posted || original.is_reversed) throw new Error('Only a posted, unreversed voucher can be reversed.');
+        if (!original.is_posted || original.is_reversed || original.is_cancelled) {
+            throw new Error('Only a posted, unreversed, active voucher can be reversed.');
+        }
 
         const linesRes = await client.query(`SELECT * FROM voucher_lines WHERE voucher_id = $1 ORDER BY line_number`, [voucherId]);
-        const voucherNumber = await generateVoucherNumber(client, companyId, original.voucher_number.slice(0, 8) + '-REV');
+        const voucherNumber = await generateVoucherNumber(
+            client,
+            companyId,
+            original.branch_id,
+            `${String(original.voucher_number || 'VCH').slice(0, 12)}-REV`
+        );
         let reversalCreatedBy = req.user?.employee_id || null;
         if (reversalCreatedBy) {
             const empCheck = await client.query('SELECT employee_id FROM employees WHERE employee_id = $1 LIMIT 1', [reversalCreatedBy]);
@@ -3073,9 +3694,9 @@ export const reverseVoucher = async (req, res) => {
         const reversalRes = await client.query(`
             INSERT INTO vouchers (
                 company_id, branch_id, financial_year_id, voucher_type_id, voucher_number, voucher_date,
-                narration, reference_number, source_module, source_document_id, is_posted, is_reversed,
+                narration, reference_number, source_module, source_document_id, original_voucher_id, is_posted, is_reversed,
                 created_by, posted_by, posted_at
-            ) VALUES ($1, $2, $3, $4, $5, CURRENT_DATE, $6, $7, 'MANUAL', $8, TRUE, FALSE, $9, $9, CURRENT_TIMESTAMP)
+            ) VALUES ($1, $2, $3, $4, $5, CURRENT_DATE, $6, $7, 'MANUAL', $8, $8, TRUE, FALSE, $9, $9, CURRENT_TIMESTAMP)
             RETURNING *
         `, [companyId, original.branch_id, original.financial_year_id, original.voucher_type_id, voucherNumber,
             `Reversal of ${original.voucher_number}: ${original.narration || ''}`, original.voucher_number, voucherId,
@@ -3094,6 +3715,18 @@ export const reverseVoucher = async (req, res) => {
             await recalculateLedgerBalance(client, ledgerId, companyId);
         }
         await client.query(`UPDATE vouchers SET is_reversed = TRUE, reversed_by_voucher_id = $1 WHERE voucher_id = $2`, [reversal.voucher_id, voucherId]);
+
+        await recordAccountingAudit(client, {
+            companyId,
+            entityName: 'vouchers',
+            entityId: voucherId,
+            actionType: 'REVERSE',
+            preState: original,
+            postState: { reversal_voucher_id: reversal.voucher_id, reversal_voucher_number: reversal.voucher_number },
+            performedBy: reversalCreatedBy,
+            clientIp: req.ip
+        });
+
         await client.query('COMMIT');
         return res.status(201).json({ success: true, data: reversal });
     } catch (error) {
@@ -3154,13 +3787,17 @@ export const bulkImportLedgers = async (req, res) => {
             const taxType = (row.tax_type || 'NONE').toUpperCase().trim();
             const maintainBill = Boolean(row.maintain_bill_by_bill);
 
-            const existing = await client.query(
-                `SELECT ledger_id FROM ledgers WHERE company_id = $1 AND (ledger_code = $2 OR ledger_name ILIKE $3)`,
-                [companyId, ledgerCode, ledgerName]
-            );
+        const existing = await client.query(
+            `SELECT ledger_id, is_reserved_system_account FROM ledgers WHERE company_id = $1 AND (ledger_code = $2 OR ledger_name ILIKE $3)`,
+            [companyId, ledgerCode, ledgerName]
+        );
 
-            if (existing.rows.length > 0) {
-                await client.query(`
+        if (existing.rows.length > 0) {
+            if (existing.rows[0].is_reserved_system_account) {
+                errors.push(`Row ${rowNum}: Reserved system ledger "${ledgerName}" cannot be modified via bulk import.`);
+                continue;
+            }
+            await client.query(`
                     UPDATE ledgers SET
                         ledger_name = $1, group_id = $2, notes = COALESCE($3, notes),
                         credit_limit = $4, default_credit_period_days = $5,
@@ -3215,5 +3852,79 @@ export const bulkImportLedgers = async (req, res) => {
         return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     } finally {
         client.release();
+    }
+};
+
+// 14. Pre-Migration Read-Only Ledger Classification Assessment
+export const getLedgerMigrationAssessment = async (req, res) => {
+    try {
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        if (!companyId) {
+            return res.status(400).json({ success: false, message: 'Company ID is required.' });
+        }
+        const assessment = await generateLedgerMigrationAssessment(pool, companyId);
+        return res.json({ success: true, data: assessment });
+    } catch (error) {
+        console.error('Error in getLedgerMigrationAssessment:', error);
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    }
+};
+
+// 15. Centralized Accounting Balance Engine Endpoints (Stage 7)
+export const getCentralizedLedgerBalances = async (req, res) => {
+    try {
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const {
+            financial_year_id,
+            from_date,
+            to_date,
+            as_on_date,
+            branch_id,
+            cost_centre_id,
+            include_inactive,
+            include_reserved
+        } = req.query;
+        const bundle = await getCompanyLedgerBalances(pool, companyId, {
+            financialYearId: financial_year_id || null,
+            fromDate: from_date || null,
+            toDate: to_date || null,
+            asOnDate: as_on_date || null,
+            branchId: branch_id || null,
+            costCentreId: cost_centre_id || null,
+            includeInactive: include_inactive !== 'false',
+            includeReserved: include_reserved !== 'false'
+        });
+        return res.json({ success: true, data: bundle });
+    } catch (error) {
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    }
+};
+
+export const getCentralizedGroupBalances = async (req, res) => {
+    try {
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const { financial_year_id, from_date, to_date, as_on_date, branch_id, cost_centre_id } = req.query;
+        const summary = await getRecursiveGroupBalances(pool, companyId, {
+            financialYearId: financial_year_id || null,
+            fromDate: from_date || null,
+            toDate: to_date || null,
+            asOnDate: as_on_date || null,
+            branchId: branch_id || null,
+            costCentreId: cost_centre_id || null
+        });
+        return res.json({ success: true, data: summary });
+    } catch (error) {
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    }
+};
+
+export const reconcileLedgerBalances = async (req, res) => {
+    try {
+        const companyId = req.scopeCompanyId || req.body?.company_id || req.query?.company_id || req.user?.company_id;
+        const repair = Boolean(req.body?.repair);
+        const report = await reconcileCompanyLedgerBalances(pool, companyId, { repair });
+        return res.json({ success: true, data: report });
+    } catch (error) {
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
     }
 };

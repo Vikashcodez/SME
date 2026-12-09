@@ -635,7 +635,7 @@ const VoucherEntry = () => {
       let banks = bankRes.status === 'fulfilled' ? (bankRes.value.data?.data || []) : [];
       if (banks.length === 0 && allLedgers.length > 0) {
         banks = allLedgers
-          .filter(l => ['GRP-BANK', 'BANK_ACCOUNTS'].includes(l.group_code))
+          .filter(l => !l.is_reserved_system_account && (l.capabilities?.is_bank || ['GRP-BANK', 'BANK_ACCOUNTS', 'BANK_OD'].includes(l.group_code)))
           .map(l => ({
             bank_account_id: l.ledger_id,
             ledger_id: l.ledger_id,
@@ -649,7 +649,7 @@ const VoucherEntry = () => {
 
       let cashList = cashRes.status === 'fulfilled' ? (cashRes.value.data?.data || []) : [];
       if (cashList.length === 0 && allLedgers.length > 0) {
-        cashList = allLedgers.filter(l => ['GRP-CASH', 'CASH_IN_HAND'].includes(l.group_code));
+        cashList = allLedgers.filter(l => !l.is_reserved_system_account && (l.capabilities?.is_cash || ['GRP-CASH', 'CASH_IN_HAND'].includes(l.group_code)));
       }
       setCashLedgers(cashList);
 
@@ -817,8 +817,28 @@ const VoucherEntry = () => {
   const acctTotals = useMemo(() => {
     const dr = acctVoucherForm.lines.reduce((s, l) => s + (parseFloat(l.debit_amount) || 0), 0);
     const cr = acctVoucherForm.lines.reduce((s, l) => s + (parseFloat(l.credit_amount) || 0), 0);
-    return { dr: round2(dr), cr: round2(cr), balanced: dr > 0 && Math.abs(dr - cr) < 0.01 };
+    return { dr: round2(dr), cr: round2(cr), balanced: dr > 0 && Math.abs(dr - cr) < 0.0001 };
   }, [acctVoucherForm.lines]);
+
+  // Group-ancestry eligible ledger options for Journal / Contra / Payment / Receipt / Credit Note / Debit Note
+  const eligibleAcctLedgers = useMemo(() => {
+    const vt = (acctVoucherForm.voucher_type_code || 'JOURNAL').toUpperCase();
+    return ledgersList.filter((l) => {
+      if (l.is_reserved_system_account || l.system_role === 'PROFIT_AND_LOSS' || l.is_active === false) return false;
+      const caps = l.capabilities || {};
+      if (vt === 'CONTRA') {
+        return Boolean(
+          caps.eligible_for_contra ||
+          caps.is_cash ||
+          caps.is_bank ||
+          ['GRP-CASH', 'CASH_IN_HAND', 'GRP-BANK', 'BANK_ACCOUNTS', 'BANK_OD'].includes(l.group_code)
+        );
+      }
+      if (vt === 'PAYMENT') return !caps.is_sales;
+      if (vt === 'RECEIPT') return !caps.is_purchase;
+      return true;
+    });
+  }, [ledgersList, acctVoucherForm.voucher_type_code]);
 
   const activeBranchLabel = useMemo(() => {
     const found = branchesList.find((b) => String(b.branch_id) === String(selectedBranchId));
@@ -891,6 +911,8 @@ const VoucherEntry = () => {
   // Submit F9: GRN Inward or Direct Purchase Bill
   const handleSubmitPurchase = async (e) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       if (purchaseSubMode === 'GRN_INWARD') {
@@ -963,6 +985,7 @@ const VoucherEntry = () => {
     } catch (err) {
       toast.error(err.response?.data?.message || err.message || 'Failed to record purchase voucher');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -1136,6 +1159,8 @@ const VoucherEntry = () => {
   // Submit Alt+F7: Stock Inward / Outward or Mfg Conversion Journal
   const handleSubmitStock = async (e) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       if (stockSubMode === 'MFG_JOURNAL') {
@@ -1184,6 +1209,7 @@ const VoucherEntry = () => {
     } catch (err) {
       toast.error(err.response?.data?.message || 'Failed to post stock voucher');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -1191,6 +1217,7 @@ const VoucherEntry = () => {
   // Submit F7 / F4: Double-Entry Journal / Contra
   const handleSubmitAccountingVoucher = async (e) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     const parsedLines = acctVoucherForm.lines
       .filter(l => l.ledger_id && (parseFloat(l.debit_amount) > 0 || parseFloat(l.credit_amount) > 0))
       .map(l => ({
@@ -1209,12 +1236,15 @@ const VoucherEntry = () => {
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
+      const idemKey = `${acctVoucherForm.voucher_type_code}-${companyId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       await accountingApi.createVoucher({
         ...acctVoucherForm,
         company_id: companyId,
         branch_id: selectedBranchId || user?.branch_id || null,
+        idempotency_key: idemKey,
         lines: parsedLines
       });
       toast.success(`${acctVoucherForm.voucher_type_code} voucher posted!`);
@@ -1231,6 +1261,7 @@ const VoucherEntry = () => {
     } catch (err) {
       toast.error(err.response?.data?.message || 'Failed to post voucher');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -2976,8 +3007,10 @@ const VoucherEntry = () => {
                           className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"
                         >
                           <option value="">Select Ledger...</option>
-                          {ledgersList.map(led => (
-                            <option key={led.ledger_id} value={led.ledger_id}>{led.ledger_name} ({led.group_name})</option>
+                          {eligibleAcctLedgers.map(led => (
+                            <option key={led.ledger_id} value={led.ledger_id}>
+                              {led.ledger_name} ({led.hierarchy_path || led.group_name})
+                            </option>
                           ))}
                         </select>
                       </td>

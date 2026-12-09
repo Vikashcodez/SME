@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { accounting as accountingApi } from '../../services/api';
 import toast from 'react-hot-toast';
@@ -9,20 +10,24 @@ import {
   Scale,
   RefreshCw,
   Search,
-  ChevronRight,
   Eye,
   Edit2,
   Trash2,
   X,
   Calendar,
-  FileText,
-  Filter,
-  ArrowUpRight,
-  ArrowDownLeft,
   Info,
-  FileSpreadsheet
+  FileSpreadsheet,
+  FolderTree,
+  ArrowLeft,
+  CheckCircle2
 } from 'lucide-react';
 import ExcelImportModal from '../../components/ExcelImportModal';
+import LedgerFormFields from '../../components/accounting/LedgerFormFields';
+import {
+  createEmptyLedgerForm,
+  mapLedgerToForm,
+  buildLedgerPayload
+} from '../../components/accounting/ledgerFormHelpers';
 
 const LEDGER_IMPORT_COLUMNS = [
   { key: 'ledger_name', label: 'Ledger Name', required: true, example: 'Electricity & Utilities Expense' },
@@ -76,15 +81,7 @@ const LEDGER_IMPORT_SAMPLES = [
   }
 ];
 
-const emptyLedger = {
-  group_id: '',
-  ledger_name: '',
-  ledger_code: '',
-  opening_balance: '',
-  opening_balance_type: 'DR',
-  opening_balance_date: new Date().toISOString().split('T')[0],
-  notes: ''
-};
+const emptyLedger = createEmptyLedgerForm();
 
 const emptyBank = {
   bank_name: '',
@@ -119,6 +116,15 @@ const money = (value) => `₹${Number(value || 0).toLocaleString('en-IN', { mini
 const LedgerManagement = () => {
   const { user } = useAuth();
   const companyId = user?.company_id;
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const isBranchRoute = location.pathname.startsWith('/branch');
+  const routePrefix = isBranchRoute ? '/branch' : '';
+
+  const searchInputRef = useRef(null);
+  const ledgerTableRef = useRef(null);
+  const ledgerFormRef = useRef(null);
 
   const [groups, setGroups] = useState([]);
   const [ledgers, setLedgers] = useState([]);
@@ -128,6 +134,7 @@ const LedgerManagement = () => {
   const [search, setSearch] = useState('');
   const [activeNature, setActiveNature] = useState('ALL');
   const [activeGroup, setActiveGroup] = useState('ALL');
+  const [selectedLedgerIdx, setSelectedLedgerIdx] = useState(0);
 
   // Modals state
   const [showLedgerForm, setShowLedgerForm] = useState(false);
@@ -135,6 +142,8 @@ const LedgerManagement = () => {
   const [showBankForm, setShowBankForm] = useState(false);
   const [editingLedger, setEditingLedger] = useState(null);
   const [ledgerForm, setLedgerForm] = useState(emptyLedger);
+  const [alterWarning, setAlterWarning] = useState(null);
+  const [confirmImpact, setConfirmImpact] = useState(false);
   const [bankForm, setBankForm] = useState(emptyBank);
 
   const handleBulkImportLedgers = async (rows) => {
@@ -168,7 +177,6 @@ const LedgerManagement = () => {
 
   // Voucher Detail Modal state
   const [selectedVoucher, setSelectedVoucher] = useState(null);
-  const [voucherLoading, setVoucherLoading] = useState(false);
 
   // Delete Confirm Modal
   const [deletingLedger, setDeletingLedger] = useState(null);
@@ -177,11 +185,12 @@ const LedgerManagement = () => {
     if (!companyId) return;
     setLoading(true);
     try {
-      const [coa, banks] = await Promise.all([
+      const [coa, grpRes, banks] = await Promise.all([
         accountingApi.getChartOfAccounts({ company_id: companyId }),
+        accountingApi.getGroups({ company_id: companyId }),
         accountingApi.getBankAccounts({ company_id: companyId })
       ]);
-      setGroups(coa.data.data?.groups || []);
+      setGroups(grpRes.data?.data || coa.data.data?.groups || []);
       setLedgers(coa.data.data?.ledgers || []);
       setBankAccounts(banks.data.data || []);
     } catch (error) {
@@ -197,7 +206,7 @@ const LedgerManagement = () => {
   }, [loadData]);
 
   // Load Statement for selected ledger
-  const loadStatement = useCallback(async (ledgerId, filters = statementFilters) => {
+  const loadStatement = async (ledgerId, filters = statementFilters) => {
     if (!ledgerId) return;
     setStatementLoading(true);
     try {
@@ -214,7 +223,7 @@ const LedgerManagement = () => {
     } finally {
       setStatementLoading(false);
     }
-  }, [statementFilters]);
+  };
 
   const openStatement = (ledger) => {
     setStatementLedger(ledger);
@@ -231,38 +240,193 @@ const LedgerManagement = () => {
 
   const openVoucherDetail = async (voucherId) => {
     if (!voucherId) return;
-    setVoucherLoading(true);
     try {
       const res = await accountingApi.getVoucherById(voucherId);
       setSelectedVoucher(res.data?.data || null);
     } catch (error) {
       console.error('Error loading voucher:', error);
       toast.error('Unable to fetch voucher details');
-    } finally {
-      setVoucherLoading(false);
     }
   };
 
-  const categoryLedgers = (groupCode) => ledgers.filter((ledger) => ledger.group_code === groupCode);
   const totals = {
-    assets: ledgers.filter(l => l.nature === 'ASSET').reduce((sum, l) => sum + Number(l.current_balance || 0), 0),
-    liabilities: ledgers.filter(l => l.nature === 'LIABILITY').reduce((sum, l) => sum + Number(l.current_balance || 0), 0),
-    cash: categoryLedgers('GRP-CASH').reduce((sum, l) => sum + Number(l.current_balance || 0), 0),
+    assets: ledgers.filter(l => (l.effective_nature || l.nature) === 'ASSET').reduce((sum, l) => sum + Number(l.current_balance || 0), 0),
+    liabilities: ledgers.filter(l => (l.effective_nature || l.nature) === 'LIABILITY').reduce((sum, l) => sum + Number(l.current_balance || 0), 0),
+    cash: ledgers.filter(l => l.capabilities?.is_cash || ['GRP-CASH', 'CASH_IN_HAND'].includes(l.group_code)).reduce((sum, l) => sum + Number(l.current_balance || 0), 0),
     banks: bankAccounts.reduce((sum, account) => sum + Number(account.current_balance || 0), 0)
   };
 
   const visibleLedgers = useMemo(() => {
     return ledgers.filter((ledger) => {
-      const matchesNature = activeNature === 'ALL' || ledger.nature === activeNature;
-      const matchesGroup = activeGroup === 'ALL' || ledger.group_id === activeGroup;
+      const matchesNature = activeNature === 'ALL' || (ledger.effective_nature || ledger.nature) === activeNature;
+      const matchesGroup =
+        activeGroup === 'ALL' ||
+        String(ledger.group_id) === String(activeGroup) ||
+        (ledger.ancestor_ids || []).map(String).includes(String(activeGroup));
       const query = search.trim().toLowerCase();
       const matchesSearch = !query ||
         ledger.ledger_name?.toLowerCase().includes(query) ||
+        ledger.alias?.toLowerCase().includes(query) ||
         ledger.ledger_code?.toLowerCase().includes(query) ||
-        ledger.group_name?.toLowerCase().includes(query);
+        ledger.group_name?.toLowerCase().includes(query) ||
+        ledger.hierarchy_path?.toLowerCase().includes(query);
       return matchesNature && matchesGroup && matchesSearch;
     });
   }, [activeNature, activeGroup, ledgers, search]);
+
+  const activeLedgerIndex = useMemo(() => {
+    if (visibleLedgers.length === 0) return 0;
+    return Math.min(Math.max(selectedLedgerIdx, 0), visibleLedgers.length - 1);
+  }, [selectedLedgerIdx, visibleLedgers.length]);
+
+  const selectedMasterGroup = useMemo(() => {
+    if (!ledgerForm.group_id) return null;
+    return groups.find((g) => String(g.group_id) === String(ledgerForm.group_id)) || null;
+  }, [groups, ledgerForm.group_id]);
+
+  // URL parameter integration (?action=create)
+  useEffect(() => {
+    const actionParam = searchParams.get('action');
+    if (actionParam !== 'create') return undefined;
+
+    const timer = setTimeout(() => {
+      setEditingLedger(null);
+      setAlterWarning(null);
+      setConfirmImpact(false);
+      setLedgerForm(emptyLedger);
+      setShowLedgerForm(true);
+      const next = new URLSearchParams(searchParams);
+      next.delete('action');
+      setSearchParams(next, { replace: true });
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [searchParams, setSearchParams]);
+
+  // Scroll highlighted row into view
+  useEffect(() => {
+    const activeEl = ledgerTableRef.current?.querySelector('[data-ledger-active="true"]');
+    if (activeEl) {
+      activeEl.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeLedgerIndex]);
+
+  // Tally Keyboard navigation & shortcuts (Ctrl+S Save, Esc Back, Up/Down, Enter Statement, A Alter, Alt+C New Ledger, Alt+G Create Group)
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      const target = e.target;
+      const inInput = Boolean(target?.closest?.('input, textarea, select') || target?.isContentEditable);
+      const isMasterOpen = Boolean(showLedgerForm || editingLedger);
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && isMasterOpen) {
+        e.preventDefault();
+        ledgerFormRef.current?.requestSubmit?.();
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (selectedVoucher) {
+          e.preventDefault();
+          setSelectedVoucher(null);
+          return;
+        }
+        if (statementLedger) {
+          e.preventDefault();
+          setStatementLedger(null);
+          return;
+        }
+        if (deletingLedger) {
+          e.preventDefault();
+          setDeletingLedger(null);
+          return;
+        }
+        if (showBankForm) {
+          e.preventDefault();
+          setShowBankForm(false);
+          return;
+        }
+        if (isMasterOpen) {
+          e.preventDefault();
+          setShowLedgerForm(false);
+          setEditingLedger(null);
+          setAlterWarning(null);
+          setConfirmImpact(false);
+          return;
+        }
+        if (inInput && target === searchInputRef.current) {
+          setSearch('');
+          target.blur();
+          return;
+        }
+      }
+
+      const anyOverlayOpen = Boolean(
+        isMasterOpen ||
+          selectedVoucher ||
+          statementLedger ||
+          deletingLedger ||
+          showBankForm ||
+          showImportModal ||
+          document.querySelector('[data-tectum-open-overlay="true"]')
+      );
+      if (anyOverlayOpen) return;
+
+      if (e.altKey && e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        setEditingLedger(null);
+        setAlterWarning(null);
+        setConfirmImpact(false);
+        setLedgerForm(emptyLedger);
+        setShowLedgerForm(true);
+        return;
+      }
+
+      if (e.altKey && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        navigate(`${routePrefix}/chart-of-accounts?action=create-group`);
+        return;
+      }
+
+      if (inInput) return;
+
+      if (e.key === '/') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
+
+      if (e.key === 'ArrowDown' && visibleLedgers.length > 0) {
+        e.preventDefault();
+        setSelectedLedgerIdx((prev) => Math.min(visibleLedgers.length - 1, prev + 1));
+        return;
+      }
+
+      if (e.key === 'ArrowUp' && visibleLedgers.length > 0) {
+        e.preventDefault();
+        setSelectedLedgerIdx((prev) => Math.max(0, prev - 1));
+        return;
+      }
+
+      const currentLedger = visibleLedgers[activeLedgerIndex];
+      if (!currentLedger) return;
+
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        openStatement(currentLedger);
+        return;
+      }
+
+      if (e.key.toLowerCase() === 'a' && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        setEditingLedger(currentLedger);
+        setAlterWarning(null);
+        setConfirmImpact(false);
+        setLedgerForm(mapLedgerToForm(currentLedger));
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  });
 
   const update = (setter) => (event) => setter((current) => ({ ...current, [event.target.name]: event.target.value }));
 
@@ -275,18 +439,9 @@ const LedgerManagement = () => {
     }
     try {
       setSaving(true);
-      await accountingApi.createLedger({
-        company_id: companyId,
-        group_id: ledgerForm.group_id,
-        ledger_name: ledgerForm.ledger_name,
-        ledger_code: ledgerForm.ledger_code,
-        opening_balance: Number(ledgerForm.opening_balance || 0),
-        opening_balance_type: ledgerForm.opening_balance_type,
-        opening_balance_date: ledgerForm.opening_balance_date,
-        notes: ledgerForm.notes
-      });
+      await accountingApi.createLedger(buildLedgerPayload(ledgerForm, companyId, false));
       toast.success('Ledger created successfully');
-      setLedgerForm(emptyLedger);
+      setLedgerForm(createEmptyLedgerForm());
       setShowLedgerForm(false);
       await loadData();
     } catch (error) {
@@ -300,38 +455,29 @@ const LedgerManagement = () => {
   // Edit Ledger
   const openEditLedger = (ledger) => {
     setEditingLedger(ledger);
-    setLedgerForm({
-      group_id: ledger.group_id || '',
-      ledger_name: ledger.ledger_name || '',
-      ledger_code: ledger.ledger_code || '',
-      opening_balance: ledger.opening_balance ?? '',
-      opening_balance_type: ledger.opening_balance_type || 'DR',
-      opening_balance_date: ledger.opening_balance_date ? ledger.opening_balance_date.split('T')[0] : '',
-      notes: ledger.notes || ''
-    });
+    setAlterWarning(null);
+    setConfirmImpact(false);
+    setLedgerForm(mapLedgerToForm(ledger));
   };
 
   const handleUpdateLedger = async (event) => {
     event.preventDefault();
-    if (!ledgerForm.ledger_name.trim() || !ledgerForm.group_id) {
+    const isReserved = Boolean(editingLedger?.is_reserved_system_account) || editingLedger?.system_role === 'PROFIT_AND_LOSS';
+    if (!ledgerForm.ledger_name.trim() || (!isReserved && !ledgerForm.group_id)) {
       toast.error('Ledger name and account group are required');
       return;
     }
     try {
       setSaving(true);
-      await accountingApi.updateLedger(editingLedger.ledger_id, {
-        company_id: companyId,
-        group_id: ledgerForm.group_id,
-        ledger_name: ledgerForm.ledger_name,
-        ledger_code: ledgerForm.ledger_code,
-        opening_balance: Number(ledgerForm.opening_balance || 0),
-        opening_balance_type: ledgerForm.opening_balance_type,
-        opening_balance_date: ledgerForm.opening_balance_date,
-        notes: ledgerForm.notes
-      });
+      await accountingApi.updateLedger(
+        editingLedger.ledger_id,
+        buildLedgerPayload(ledgerForm, companyId, confirmImpact)
+      );
       toast.success(`Ledger "${ledgerForm.ledger_name}" updated successfully`);
       setEditingLedger(null);
-      setLedgerForm(emptyLedger);
+      setAlterWarning(null);
+      setConfirmImpact(false);
+      setLedgerForm(createEmptyLedgerForm());
       await loadData();
       if (statementLedger && statementLedger.ledger_id === editingLedger.ledger_id) {
         setStatementLedger(prev => ({
@@ -346,7 +492,12 @@ const LedgerManagement = () => {
       }
     } catch (error) {
       console.error(error);
-      toast.error(error.response?.data?.message || 'Unable to update ledger');
+      if (error.response?.status === 409 && error.response?.data?.requires_confirmation) {
+        setAlterWarning(error.response.data.data);
+        toast.error('Review accounting reclassification impact and check confirmation box to save.');
+      } else {
+        toast.error(error.response?.data?.message || 'Unable to update ledger');
+      }
     } finally {
       setSaving(false);
     }
@@ -415,7 +566,15 @@ const LedgerManagement = () => {
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => navigate(`${routePrefix}/chart-of-accounts?action=create-group`)}
+            className="px-3.5 py-2 rounded-xl bg-white hover:bg-[#f0f7ff] text-slate-700 border border-slate-200 text-xs font-semibold flex items-center gap-1.5 shadow-xs transition cursor-pointer"
+            title="Create Accounting Group (Alt+G)"
+          >
+            <FolderTree className="w-3.5 h-3.5 text-[#1d6ce0]" /> Create Group
+          </button>
           <button
             type="button"
             onClick={() => setShowImportModal(true)}
@@ -424,13 +583,17 @@ const LedgerManagement = () => {
             <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" /> Import Data
           </button>
           <button
+            type="button"
             onClick={() => {
+              setEditingLedger(null);
+              setAlterWarning(null);
+              setConfirmImpact(false);
               setLedgerForm(emptyLedger);
               setShowLedgerForm(true);
             }}
-            className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"
+            className="px-3.5 py-2 rounded-xl bg-[#1d6ce0] hover:bg-[#1558bc] text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"
           >
-            <Plus className="w-3.5 h-3.5" /> New Ledger
+            <Plus className="w-3.5 h-3.5" /> New Ledger (Alt+C)
           </button>
           <button
             onClick={() => {
@@ -508,17 +671,162 @@ const LedgerManagement = () => {
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
+                ref={searchInputRef}
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search ledger or code..."
-                className="w-52 pl-8 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setSelectedLedgerIdx(0);
+                }}
+                placeholder="Search ledger or code (/)..."
+                className="w-52 pl-8 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#1d6ce0]/25 focus:border-[#1d6ce0]"
               />
             </div>
           </div>
         </div>
 
-        {/* Ledgers Table */}
-        <div className="overflow-x-auto">
+        {/* Tally-Style Inline Two-Column Ledger Master Creation / Alteration Sheet */}
+        {(showLedgerForm || editingLedger) ? (
+          <form
+            ref={ledgerFormRef}
+            onSubmit={editingLedger ? handleUpdateLedger : saveLedger}
+            className="p-5 sm:p-6 bg-[#f8fbff] space-y-5 animate-in fade-in duration-150"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#dce7f5]">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#1d6ce0]">
+                  {editingLedger ? 'Ledger Alteration · Master' : 'Ledger Creation · Master'}
+                </p>
+                <h2 className="text-lg font-bold text-[#0f2544]">
+                  {editingLedger ? `Alter Ledger: ${editingLedger.ledger_name}` : 'Create New Ledger Account'}
+                </h2>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowLedgerForm(false);
+                    setEditingLedger(null);
+                    setAlterWarning(null);
+                    setConfirmImpact(false);
+                  }}
+                  className="px-3.5 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" /> Back to List (Esc)
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              {/* Left Column: Main Tally Ledger Fields */}
+              <div className="lg:col-span-8 bg-white rounded-2xl border border-[#dce7f5] p-5 shadow-xs">
+                <LedgerFormFields
+                  form={ledgerForm}
+                  setForm={setLedgerForm}
+                  groups={groups}
+                  companyId={companyId}
+                  editingLedger={editingLedger}
+                  alterWarning={alterWarning}
+                  confirmImpact={confirmImpact}
+                  onToggleConfirmImpact={setConfirmImpact}
+                  unconstrained
+                  onGroupCreated={async () => {
+                    const grpRes = await accountingApi.getGroups({ company_id: companyId });
+                    setGroups(grpRes.data?.data || []);
+                  }}
+                />
+              </div>
+
+              {/* Right Column: Live Group Classification & Double-Entry Inheritance Summary */}
+              <div className="lg:col-span-4 space-y-4">
+                <div className="bg-white rounded-2xl border border-[#dce7f5] p-5 shadow-xs space-y-3">
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-[#0f2544]">
+                      Group Inheritance &amp; Behaviour
+                    </h3>
+                    <FolderTree className="w-4 h-4 text-[#1d6ce0]" />
+                  </div>
+
+                  {selectedMasterGroup ? (
+                    <div className="space-y-2.5 text-xs">
+                      <div className="p-2.5 rounded-xl bg-[#f0f7ff] border border-[#bae6fd]">
+                        <p className="text-[10px] font-bold uppercase text-[#0369a1]">Group Path</p>
+                        <p className="font-semibold text-[#0f2544] mt-0.5">
+                          {selectedMasterGroup.hierarchy_path || selectedMasterGroup.group_name}
+                        </p>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
+                          <span className="text-[10px] uppercase font-bold text-slate-500 block">Nature</span>
+                          <span className="font-bold text-slate-900">
+                            {selectedMasterGroup.effective_nature || selectedMasterGroup.nature}
+                          </span>
+                        </div>
+                        <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
+                          <span className="text-[10px] uppercase font-bold text-slate-500 block">Report</span>
+                          <span className="font-bold text-slate-900">
+                            {selectedMasterGroup.report_type === 'PROFIT_AND_LOSS' ? 'Profit & Loss' : 'Balance Sheet'}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-500">Primary Group</span>
+                          <span className="font-semibold text-slate-800">{selectedMasterGroup.primary_group_name || selectedMasterGroup.group_name}</span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-500">Affects Gross Profit</span>
+                          <span className="font-semibold text-slate-800">
+                            {selectedMasterGroup.effective_affects_gross_profit ? 'Yes' : 'No'}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-500">Opening Balance</span>
+                          <span className="font-bold font-mono text-[#1d6ce0] tabular-nums">
+                            {money(ledgerForm.opening_balance || 0)} {ledgerForm.opening_balance_type}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="p-3 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-xs text-slate-500">
+                      Select an accounting group in <strong>Under</strong> to inherit accounting nature, financial report placement, and voucher rules automatically.
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
+                    <span>Inline group create</span>
+                    <kbd className="px-1.5 py-0.5 rounded bg-[#f0f7ff] border border-[#dce7f5] font-mono text-[10px] text-[#0f2544]">Alt+C</kbd>
+                  </div>
+                </div>
+
+                <div className="bg-white rounded-2xl border border-[#dce7f5] p-4 shadow-xs flex flex-col gap-2">
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="w-full py-2.5 px-4 bg-[#1d6ce0] hover:bg-[#1558bc] text-white rounded-xl text-xs font-bold shadow-sm transition flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>{saving ? 'Saving...' : editingLedger ? 'Accept & Update Ledger (Ctrl+S)' : 'Accept & Save Ledger (Ctrl+S)'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowLedgerForm(false);
+                      setEditingLedger(null);
+                      setAlterWarning(null);
+                      setConfirmImpact(false);
+                    }}
+                    className="w-full py-2 px-4 border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold transition"
+                  >
+                    Cancel / Back to List (Esc)
+                  </button>
+                </div>
+              </div>
+            </div>
+          </form>
+        ) : (
+        /* Ledgers Table */
+        <div ref={ledgerTableRef} className="overflow-x-auto">
           <table className="w-full text-xs text-left">
             <thead className="bg-slate-50/80 text-[10px] uppercase font-bold text-slate-500 tracking-wider border-b border-slate-200/80">
               <tr>
@@ -544,10 +852,22 @@ const LedgerManagement = () => {
                   </td>
                 </tr>
               ) : (
-                visibleLedgers.map((ledger) => {
+                visibleLedgers.map((ledger, idx) => {
                   const isSystem = ledger.is_system_defined;
+                  const isRowSelected = idx === activeLedgerIndex;
+                  const isOppositeCash = Boolean(ledger.capabilities?.is_cash) && ledger.current_balance_type === 'CR' && Number(ledger.current_balance || 0) > 0;
                   return (
-                    <tr key={ledger.ledger_id} className="hover:bg-slate-50/70 transition group">
+                    <tr
+                      key={ledger.ledger_id}
+                      data-ledger-active={isRowSelected ? 'true' : undefined}
+                      onClick={() => setSelectedLedgerIdx(idx)}
+                      onDoubleClick={() => openStatement(ledger)}
+                      className={`cursor-pointer transition group border-l-3 ${
+                        isRowSelected
+                          ? 'bg-[#e8f2ff] border-l-[#1d6ce0]'
+                          : 'border-l-transparent hover:bg-[#f0f7ff]'
+                      }`}
+                    >
                       <td className="px-5 py-3">
                         <div className="font-semibold text-slate-900 flex items-center gap-1.5">
                           {ledger.ledger_name}
@@ -556,42 +876,50 @@ const LedgerManagement = () => {
                               SYSTEM
                             </span>
                           )}
+                          {isOppositeCash && (
+                            <span className="px-1.5 py-0.5 bg-rose-50 text-rose-700 border border-rose-200 rounded text-[9px] font-semibold">
+                              Negative Cash (CR)
+                            </span>
+                          )}
                         </div>
                         <span className="text-[10px] text-slate-400 font-mono">{ledger.ledger_code}</span>
                       </td>
-                      <td className="px-5 py-3 text-slate-600 font-medium">{ledger.group_name}</td>
+                      <td className="px-5 py-3 text-slate-600 font-medium">{ledger.hierarchy_path || ledger.group_name}</td>
                       <td className="px-5 py-3">
-                        <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${NATURE_COLORS[ledger.nature] || 'bg-slate-100 text-slate-600'}`}>
-                          {ledger.nature}
+                        <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${NATURE_COLORS[ledger.effective_nature || ledger.nature] || 'bg-slate-100 text-slate-600'}`}>
+                          {ledger.effective_nature || ledger.nature}
                         </span>
                       </td>
-                      <td className="px-5 py-3 text-right font-mono text-slate-500">
+                      <td className="px-5 py-3 text-right font-mono text-slate-500 tabular-nums">
                         {money(ledger.opening_balance)}{' '}
                         <span className="text-[10px] font-bold">{ledger.opening_balance_type}</span>
                       </td>
-                      <td className="px-5 py-3 text-right font-mono font-bold text-slate-900">
+                      <td className="px-5 py-3 text-right font-mono font-bold text-slate-900 tabular-nums">
                         {money(ledger.current_balance)}{' '}
                         <span className={`text-[10px] font-bold ${ledger.current_balance_type === 'DR' ? 'text-indigo-600' : 'text-emerald-600'}`}>
                           {ledger.current_balance_type}
                         </span>
                       </td>
-                      <td className="px-5 py-3">
+                      <td className="px-5 py-3" onClick={(e) => e.stopPropagation()}>
                         <div className="flex items-center justify-center gap-1.5">
                           <button
+                            type="button"
                             onClick={() => openStatement(ledger)}
                             className="px-2.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold text-[11px] flex items-center gap-1 transition"
-                            title="View Statement"
+                            title="View Statement (Enter)"
                           >
                             <Eye className="w-3.5 h-3.5" /> Statement
                           </button>
                           <button
+                            type="button"
                             onClick={() => openEditLedger(ledger)}
                             className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 transition"
-                            title="Edit Ledger Details"
+                            title="Alter Ledger (A)"
                           >
                             <Edit2 className="w-3.5 h-3.5" />
                           </button>
                           <button
+                            type="button"
                             onClick={() => setDeletingLedger(ledger)}
                             disabled={isSystem}
                             className={`p-1.5 rounded-lg transition ${
@@ -612,6 +940,7 @@ const LedgerManagement = () => {
             </tbody>
           </table>
         </div>
+        )}
       </section>
 
       {/* Bank Accounts Master List */}
@@ -956,150 +1285,6 @@ const LedgerManagement = () => {
         </div>
       )}
 
-      {/* Create / Edit Ledger Modal */}
-      {(showLedgerForm || editingLedger) && (
-        <div className="fixed inset-0 bg-slate-950/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <form
-            onSubmit={editingLedger ? handleUpdateLedger : saveLedger}
-            className="bg-white rounded-2xl shadow-2xl w-full max-w-xl overflow-hidden animate-in zoom-in-95 duration-150"
-          >
-            <div className="px-5 py-3 bg-linear-to-r from-[#f0f7ff] to-[#f8fbff] border-b border-[#bae6fd] text-slate-900 flex items-center justify-between">
-              <div>
-                <p className="text-[10px] font-bold uppercase tracking-wider text-[#0369a1]">
-                  {editingLedger ? 'Update Master' : 'New Account'}
-                </p>
-                <h2 className="text-base font-bold text-slate-900">
-                  {editingLedger ? `Edit Ledger: ${editingLedger.ledger_name}` : 'Create New Ledger'}
-                </h2>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowLedgerForm(false);
-                  setEditingLedger(null);
-                }}
-                className="text-slate-400 hover:text-white text-xl"
-              >
-                ×
-              </button>
-            </div>
-
-            <div className="p-5 grid grid-cols-2 gap-3 text-xs">
-              <label className="col-span-2 font-semibold text-slate-700">
-                Parent Account Group *
-                <select
-                  required
-                  name="group_id"
-                  value={ledgerForm.group_id}
-                  onChange={update(setLedgerForm)}
-                  className="mt-1 w-full border border-slate-200 rounded-xl p-2.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-                >
-                  <option value="">Select the parent group</option>
-                  {groups.map((group) => (
-                    <option key={group.group_id} value={group.group_id}>
-                      {group.group_name} · {group.nature}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="col-span-2 font-semibold text-slate-700">
-                Ledger Name *
-                <input
-                  required
-                  name="ledger_name"
-                  value={ledgerForm.ledger_name}
-                  onChange={update(setLedgerForm)}
-                  placeholder="e.g. Office Rent Expense, HDFC Bank, etc."
-                  className="mt-1 w-full border border-slate-200 rounded-xl p-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-                />
-              </label>
-
-              <label className="font-semibold text-slate-700">
-                Ledger Code
-                <input
-                  name="ledger_code"
-                  value={ledgerForm.ledger_code}
-                  onChange={update(setLedgerForm)}
-                  placeholder="e.g. LED-RENT-01"
-                  className="mt-1 w-full border border-slate-200 rounded-xl p-2.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-                />
-              </label>
-
-              <label className="font-semibold text-slate-700">
-                Opening Balance Date
-                <input
-                  type="date"
-                  name="opening_balance_date"
-                  value={ledgerForm.opening_balance_date}
-                  onChange={update(setLedgerForm)}
-                  className="mt-1 w-full border border-slate-200 rounded-xl p-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-                />
-              </label>
-
-              <label className="col-span-2 font-semibold text-slate-700">
-                Opening Balance & Nature
-                <div className="flex mt-1">
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    name="opening_balance"
-                    value={ledgerForm.opening_balance}
-                    onChange={update(setLedgerForm)}
-                    placeholder="0.00"
-                    className="w-full border border-slate-200 rounded-l-xl p-2.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-                  />
-                  <select
-                    name="opening_balance_type"
-                    value={ledgerForm.opening_balance_type}
-                    onChange={update(setLedgerForm)}
-                    className="border border-l-0 border-slate-200 rounded-r-xl px-3 text-sm font-bold bg-slate-50 focus:outline-none"
-                  >
-                    <option value="DR">DR</option>
-                    <option value="CR">CR</option>
-                  </select>
-                </div>
-                <span className="text-[10px] text-slate-400 mt-1 block">
-                  Assets & Expenses normally have DR opening balances. Liabilities, Capital & Incomes have CR.
-                </span>
-              </label>
-
-              <label className="col-span-2 font-semibold text-slate-700">
-                Notes / Particulars
-                <textarea
-                  name="notes"
-                  rows={2}
-                  value={ledgerForm.notes}
-                  onChange={update(setLedgerForm)}
-                  placeholder="Optional details or instructions..."
-                  className="mt-1 w-full border border-slate-200 rounded-xl p-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-                />
-              </label>
-            </div>
-
-            <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowLedgerForm(false);
-                  setEditingLedger(null);
-                }}
-                className="px-4 py-2 border border-slate-200 rounded-xl text-xs font-semibold hover:bg-slate-100 transition"
-              >
-                Cancel
-              </button>
-              <button
-                disabled={saving}
-                className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold shadow-sm transition"
-              >
-                {saving ? 'Saving...' : editingLedger ? 'Update Ledger' : 'Create Ledger'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
       {/* Delete Confirm Modal */}
       {deletingLedger && (
         <div className="fixed inset-0 bg-slate-950/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
@@ -1245,6 +1430,19 @@ const LedgerManagement = () => {
         sampleData={LEDGER_IMPORT_SAMPLES}
         onImport={handleBulkImportLedgers}
       />
+
+      {/* Slim Keyboard Shortcut Footer */}
+      <div className="bg-white/90 border border-[#dce7f5] rounded-xl px-4 py-2 text-[11px] text-slate-600 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <span><kbd className="px-1.5 py-0.5 rounded bg-[#f0f7ff] border border-[#dce7f5] font-mono text-[10px] text-[#0f2544]">↑</kbd> <kbd className="px-1.5 py-0.5 rounded bg-[#f0f7ff] border border-[#dce7f5] font-mono text-[10px] text-[#0f2544]">↓</kbd> Select ledger</span>
+          <span><kbd className="px-1.5 py-0.5 rounded bg-[#f0f7ff] border border-[#dce7f5] font-mono text-[10px] text-[#0f2544]">Enter</kbd> Ledger Statement</span>
+          <span><kbd className="px-1.5 py-0.5 rounded bg-[#f0f7ff] border border-[#dce7f5] font-mono text-[10px] text-[#0f2544]">A</kbd> Alter Ledger</span>
+          <span><kbd className="px-1.5 py-0.5 rounded bg-[#f0f7ff] border border-[#dce7f5] font-mono text-[10px] text-[#0f2544]">Alt+C</kbd> New Ledger</span>
+          <span><kbd className="px-1.5 py-0.5 rounded bg-[#f0f7ff] border border-[#dce7f5] font-mono text-[10px] text-[#0f2544]">Alt+G</kbd> New Group</span>
+          <span><kbd className="px-1.5 py-0.5 rounded bg-[#f0f7ff] border border-[#dce7f5] font-mono text-[10px] text-[#0f2544]">/</kbd> Search</span>
+        </div>
+        <span className="text-slate-400">Ctrl+S Saves · Esc Closes</span>
+      </div>
 
     </div>
   );

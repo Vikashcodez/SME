@@ -3,17 +3,26 @@ import pool from '../config/database.js';
 const companyIdOf = (req) => req.scopeCompanyId || req.query.company_id || req.body.company_id || req.user?.company_id;
 
 const resolveGroup = async (client, companyId, code, name, nature) => {
+    const sysMap = {
+        'GRP-DEBTORS': 'SUNDRY_DEBTORS',
+        'GRP-CREDITORS': 'SUNDRY_CREDITORS'
+    };
+    const sysCode = sysMap[code] || code;
     const existing = await client.query(
-        `SELECT group_id FROM account_groups WHERE company_id = $1 AND group_code = $2 LIMIT 1`,
-        [companyId, code]
+        `SELECT group_id FROM account_groups
+         WHERE company_id = $1 AND COALESCE(is_active, TRUE) = TRUE
+           AND (system_group_code = $2 OR group_code = $3 OR group_code = $2)
+         ORDER BY (system_group_code = $2) DESC
+         LIMIT 1`,
+        [companyId, sysCode, code]
     );
     if (existing.rows.length) return existing.rows[0].group_id;
     const created = await client.query(`
-        INSERT INTO account_groups (company_id, group_name, group_code, nature, affects_gross_profit, is_system_group)
-        VALUES ($1, $2, $3, $4, FALSE, TRUE)
+        INSERT INTO account_groups (company_id, group_name, group_code, system_group_code, nature, affects_gross_profit, is_system_group, is_system_protected, is_active)
+        VALUES ($1, $2, $3, $3, $4, FALSE, TRUE, TRUE, TRUE)
         ON CONFLICT (company_id, group_code) DO UPDATE SET group_name = EXCLUDED.group_name
         RETURNING group_id
-    `, [companyId, name, code, nature]);
+    `, [companyId, name, sysCode, nature]);
     return created.rows[0].group_id;
 };
 
