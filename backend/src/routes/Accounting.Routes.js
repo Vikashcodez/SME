@@ -1,4 +1,13 @@
 import express from 'express';
+import multer from 'multer';
+import {
+    getTallySchemaInfo,
+    getTallyImportHistory,
+    getTallyImportById,
+    previewTallyImport,
+    executeTallyImport,
+    exportTallyXmlFile
+} from '../controllers/TallyImport.Controller.js';
 import {
     getChartOfAccounts,
     getAccountGroups,
@@ -52,6 +61,10 @@ import {
 import { authenticate } from '../middleware/auth.js';
 
 const router = express.Router();
+const tallyUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 50 * 1024 * 1024 }
+});
 
 router.use(authenticate);
 
@@ -116,5 +129,13 @@ router.get('/reports/daybook-monthly-summary', getDayBookMonthlySummary);
 router.get('/reports/profit-loss', getProfitAndLoss);
 router.get('/reports/balance-sheet', getBalanceSheet);
 router.get('/reports/expenses', getExpenseStatement);
+
+// Tally XML Interchange (Schema Inspection, Preview, Execute Import, History & Export)
+router.get('/tally-imports/schema', getTallySchemaInfo);
+router.get('/tally-imports/history', getTallyImportHistory);
+router.get('/tally-imports/history/:import_id', getTallyImportById);
+router.post('/tally-imports/preview', tallyUpload.single('file'), previewTallyImport);
+router.post('/tally-imports/execute', tallyUpload.single('file'), executeTallyImport);
+router.get('/tally-imports/export', exportTallyXmlFile);
 
 export default router;

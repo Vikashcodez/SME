@@ -336,6 +336,27 @@ export const accounting = {
   setCurrentFinancialYear: (fyId, data) => api.patch(`/accounting/financial-years/${fyId}/set-current`, data),
   toggleFinancialYearClose: (fyId, data) => api.post(`/accounting/financial-years/${fyId}/close`, data),
   setPeriodLock: (periodId, data) => api.post(`/accounting/periods/${periodId}/lock`, data),
+  getTallyImportSchema: (params) => api.get('/accounting/tally-imports/schema', { params }),
+  getTallyImportHistory: (params) => api.get('/accounting/tally-imports/history', { params }),
+  getTallyImportById: (importId, params) => api.get(`/accounting/tally-imports/history/${importId}`, { params }),
+  previewTallyXml: (payload) => {
+    if (payload instanceof FormData) {
+      return api.post('/accounting/tally-imports/preview', payload, {
+        headers: { 'Content-Type': 'multipart/form-data' }
+      });
+    }
+    return api.post('/accounting/tally-imports/preview', payload);
+  },
+  executeTallyXml: (payload) => {
+    if (payload instanceof FormData) {
+      return api.post('/accounting/tally-imports/execute', payload, {
+        headers: { 'Content-Type': 'multipart/form-data' }
+      });
+    }
+    return api.post('/accounting/tally-imports/execute', payload);
+  },
+  exportTallyXml: (params) =>
+    api.get('/accounting/tally-imports/export', { params, responseType: 'blob' }),
 };
 
 export const sales = {

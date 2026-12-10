@@ -43,6 +43,7 @@ import PurchaseInvoiceManagement from './pages/Commercial/PurchaseInvoiceManagem
 import ManufacturingJournal from './pages/Commercial/ManufacturingJournal';
 import VoucherEntry from './pages/Commercial/VoucherEntry';
 import FinancialYearSettings from './pages/Commercial/FinancialYearSettings';
+import TallyImports from './pages/Commercial/TallyImports';
 import Compliance from './pages/Commercial/Compliance';
 import LedgerManagement from './pages/Commercial/LedgerManagement';
 import TaxMaster from './pages/Master Data/TaxMaster';
@@ -467,6 +468,17 @@ const AppContent = () => {
         }
       />
 
+      <Route
+        path="/tally-imports"
+        element={
+          <ProtectedRoute requiredRole="company_admin">
+            <CompanyAdminLayout>
+              <TallyImports />
+            </CompanyAdminLayout>
+          </ProtectedRoute>
+        }
+      />
+
       {/* Branch Admin Routes - Each with its own BranchAdminLayout */}
       <Route
         path="/branch-dashboard"
@@ -826,6 +838,17 @@ const AppContent = () => {
           <ProtectedRoute requiredRole="branch_admin">
             <BranchAdminLayout>
               <ManufacturingJournal />
+            </BranchAdminLayout>
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
+        path="/branch/tally-imports"
+        element={
+          <ProtectedRoute requiredRole="branch_admin">
+            <BranchAdminLayout>
+              <TallyImports />
             </BranchAdminLayout>
           </ProtectedRoute>
         }

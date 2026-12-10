@@ -32,7 +32,8 @@ import {
   ArrowLeft,
   ChevronRight,
   PlusCircle,
-  FolderTree
+  FolderTree,
+  FileCode2
 } from 'lucide-react';
 import { buildGatewaySections, getQuickAccessItems } from '../../config/gatewayMenu';
 
@@ -65,7 +66,8 @@ const ICON_MAP = {
   Layers,
   FileSpreadsheet,
   PlusCircle,
-  FolderTree
+  FolderTree,
+  FileCode2
 };
 
 const renderShortcutBadges = (keyStr, isSelected) => {

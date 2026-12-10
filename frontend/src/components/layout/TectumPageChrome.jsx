@@ -47,7 +47,8 @@ const ROUTE_META = {
   '/product-inventory': { section: 'Reports', current: 'Finished Goods Stock' },
   '/assets-inventory': { section: 'Reports', current: 'Fixed Assets' },
   '/compliance': { section: 'Reports', current: 'Statutory & GST/TDS' },
-  '/data-import-export': { section: 'Reports', current: 'Excel Import / Export' }
+  '/data-import-export': { section: 'Reports', current: 'Excel Import / Export' },
+  '/tally-imports': { section: 'Organization', current: 'Tally Imports (XML Interchange)' }
 };
 
 const getRouteMeta = (pathname) => {

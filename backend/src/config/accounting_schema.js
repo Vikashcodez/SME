@@ -1269,6 +1269,26 @@ export const initAccountingSchema = async (dbPool) => {
                 generated_at TIMESTAMP WITH TIME ZONE,
                 UNIQUE (company_id, employee_id, financial_year)
             );
+
+            CREATE TABLE IF NOT EXISTS tally_xml_imports (
+                import_id BIGSERIAL PRIMARY KEY,
+                company_id BIGINT NOT NULL REFERENCES companies(company_id) ON DELETE CASCADE,
+                branch_id BIGINT REFERENCES branches(branch_id) ON DELETE SET NULL,
+                module_type VARCHAR(40) NOT NULL CHECK (module_type IN (
+                    'AUTO_DETECT', 'MASTER_DATA', 'DAY_BOOK', 'TRIAL_BALANCE', 'BALANCE_SHEET', 'PROFIT_AND_LOSS'
+                )),
+                file_name VARCHAR(255) NOT NULL DEFAULT 'tally-export.xml',
+                period_month VARCHAR(20),
+                from_date DATE,
+                to_date DATE,
+                target_tables JSONB NOT NULL DEFAULT '[]'::jsonb,
+                summary_counts JSONB NOT NULL DEFAULT '{}'::jsonb,
+                snapshot_payload JSONB,
+                status VARCHAR(20) NOT NULL DEFAULT 'COMPLETED' CHECK (status IN ('COMPLETED', 'PARTIAL', 'FAILED')),
+                imported_by BIGINT REFERENCES employees(employee_id) ON DELETE SET NULL,
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_tally_xml_imports_company ON tally_xml_imports(company_id, created_at DESC);
         `);
 
         // =========================================================================

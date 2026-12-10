@@ -554,6 +554,17 @@ export const getAuthorizedCommands = (roleKey) => {
       primary: false,
       icon: 'FileSpreadsheet',
       keywords: 'excel import export hub'
+    },
+    {
+      id: 'tally-imports',
+      key: 'Alt+X',
+      label: 'Tally Imports (XML Interchange)',
+      path: `${prefix}/tally-imports`,
+      group: 'Reports',
+      gatewayGroup: 'Reports',
+      primary: false,
+      icon: 'FileCode2',
+      keywords: 'tally xml import export interchange schema table groups ledgers vouchers march trial balance balance sheet'
     }
   ];
 
@@ -721,7 +732,8 @@ export const buildGatewaySections = (commands = []) => {
     'departments',
     'roles',
     'compliance',
-    'data-import-export'
+    'data-import-export',
+    'tally-imports'
   ]);
 
   return [
