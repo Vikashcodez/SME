@@ -660,19 +660,10 @@ export const buildGatewaySections = (commands = []) => {
   }
 
   // Company Admin & Branch Admin: Tally-style top-level Parent Menus with unique shortcuts
-  const createChildren = [
-    override('create-group', 'Accounting Group (Ledger Group)'),
-    override('create-ledger', 'Ledger Account'),
-    override('multi-group', 'Multi-Group (Bulk)'),
-    override('party-master', 'Party Master'),
-    override('product-master', 'Item Master (Products)'),
-    override('raw-material-master', 'Raw Material Master'),
-    override('service-master', 'Service Master'),
-    override('tax-master', 'GST & Tax Master'),
-    override('production-masters', 'BOM & Production Masters')
-  ].filter(Boolean);
-
   const masterDataChildren = [
+    override('create-group', 'Create Accounting Group (Ledger Group)'),
+    override('create-ledger', 'Create Ledger Account'),
+    override('multi-group', 'Multi-Group Creation (Bulk)'),
     override('account-groups', 'Accounting Groups (List / Alter)'),
     override('ledger-management', 'Ledgers & Banking (List / Alter)'),
     override('product-master', 'Item Master (Products)'),
@@ -742,30 +733,20 @@ export const buildGatewaySections = (commands = []) => {
       entries: [
         {
           type: 'parent',
-          id: 'parent-create',
-          label: 'Create',
-          digit: '1',
-          key: 'Alt+1',
-          icon: 'PlusCircle',
-          keywords: 'create new accounting group ledger group primary subgroup party item tax bom',
-          children: createChildren
-        },
-        {
-          type: 'parent',
           id: 'parent-master-data',
           label: 'Master Data',
-          digit: '2',
-          key: 'Alt+2',
+          digit: '1',
+          key: 'Alt+1',
           icon: 'Database',
-          keywords: 'master groups accounting groups ledger item product raw material party tax bom',
+          keywords: 'create master groups accounting groups ledger item product raw material party tax bom',
           children: masterDataChildren
         },
         {
           type: 'parent',
           id: 'parent-accounting',
           label: 'Accounting',
-          digit: '3',
-          key: 'Alt+3',
+          digit: '2',
+          key: 'Alt+2',
           icon: 'BookOpen',
           keywords: 'chart of accounts coa vouchers sales purchase receipt payment journal contra',
           children: accountingChildren
@@ -779,8 +760,8 @@ export const buildGatewaySections = (commands = []) => {
           type: 'parent',
           id: 'parent-sales-purchase',
           label: 'Sales & Purchase',
-          digit: '4',
-          key: 'Alt+4',
+          digit: '3',
+          key: 'Alt+3',
           icon: 'ShoppingCart',
           keywords: 'invoices quotations orders purchase bills settlements',
           children: salesPurchaseChildren
@@ -789,8 +770,8 @@ export const buildGatewaySections = (commands = []) => {
           type: 'parent',
           id: 'parent-inventory-mfg',
           label: 'Inventory & Mfg',
-          digit: '5',
-          key: 'Alt+5',
+          digit: '4',
+          key: 'Alt+4',
           icon: 'Boxes',
           keywords: 'grn stock production manufacturing qc rework fixed assets',
           children: inventoryMfgChildren
@@ -804,8 +785,8 @@ export const buildGatewaySections = (commands = []) => {
           type: 'parent',
           id: 'parent-reports',
           label: 'Reports',
-          digit: '6',
-          key: 'Alt+6',
+          digit: '5',
+          key: 'Alt+5',
           icon: 'BarChart3',
           keywords: 'trial balance profit loss balance sheet day book overview',
           children: reportChildren
@@ -814,10 +795,10 @@ export const buildGatewaySections = (commands = []) => {
           type: 'parent',
           id: 'parent-org-compliance',
           label: 'Organization & Compliance',
-          digit: '7',
-          key: 'Alt+7',
+          digit: '6',
+          key: 'Alt+6',
           icon: 'Building2',
-          keywords: 'financial year fy config branches employees departments roles compliance gst tds excel',
+          keywords: 'financial year fy config branches employees departments roles compliance gst tds excel tally xml imports',
           children: orgComplianceChildren
         }
       ].filter((p) => p.children.length > 0)
