@@ -280,6 +280,157 @@ test('Tally XML Interchange: UTF-16LE decode, March period filter, dry-run previ
             const exportedMastersXml = await exportTallyXml(client, companyId, { moduleType: 'AUTO_DETECT' });
             assert.ok(exportedMastersXml.includes('Sharma Hardware Pvt Ltd'));
             assert.ok(exportedMastersXml.includes('INV-MAR-01'));
+
+            // 8. Stage 8: Reserved P&L A/c, GUID preservation, & strict missing parent/ledger errors
+            const guidStage8Xml = `<ENVELOPE>
+  <HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDATA>
+        <TALLYMESSAGE>
+          <GROUP NAME="Employee Advances Guid" ACTION="Create">
+            <GUID>guid-grp-emp-adv-001</GUID>
+            <PARENT>Current Assets</PARENT>
+          </GROUP>
+          <GROUP NAME="Orphan Bad Group" ACTION="Create">
+            <PARENT>Non Existent Parent Group 999</PARENT>
+          </GROUP>
+          <LEDGER NAME="Profit &amp; Loss A/c" RESERVEDNAME="Profit &amp; Loss A/c">
+            <GUID>guid-reserved-pl-001</GUID>
+            <PARENT/>
+            <OPENINGBALANCE>5000.00</OPENINGBALANCE>
+          </LEDGER>
+          <LEDGER NAME="Guid Tracked Debtor" ACTION="Create">
+            <GUID>guid-led-debtor-001</GUID>
+            <PARENT>Employee Advances Guid</PARENT>
+            <OPENINGBALANCE>-1200.00</OPENINGBALANCE>
+          </LEDGER>
+          <LEDGER NAME="Orphan Bad Ledger" ACTION="Create">
+            <PARENT>Missing Parent Group 999</PARENT>
+            <OPENINGBALANCE>100.00</OPENINGBALANCE>
+          </LEDGER>
+        </TALLYMESSAGE>
+      </REQUESTDATA>
+    </IMPORTDATA>
+  </BODY>
+</ENVELOPE>`;
+
+            const s8Preview = await previewTallyXmlImport(client, companyId, {
+                xmlContent: guidStage8Xml,
+                moduleType: 'MASTER_DATA'
+            });
+            const plRow = s8Preview.preview.ledgers.find((l) => l.ledger_name === 'Profit & Loss A/c');
+            assert.equal(plRow?.action, 'SKIP_RESERVED');
+            const badGrp = s8Preview.preview.groups.find((g) => g.group_name === 'Orphan Bad Group');
+            assert.equal(badGrp?.action, 'ERROR_MISSING_PARENT');
+            const badLed = s8Preview.preview.ledgers.find((l) => l.ledger_name === 'Orphan Bad Ledger');
+            assert.equal(badLed?.action, 'ERROR_MISSING_GROUP');
+
+            const s8Exec = await executeTallyXmlImport(client, companyId, null, {
+                xmlContent: guidStage8Xml,
+                fileName: 'stage8_strict.xml',
+                moduleType: 'MASTER_DATA'
+            });
+            assert.ok(s8Exec.summary.groups_created >= 1);
+            assert.ok(s8Exec.summary.ledgers_created >= 1);
+            assert.ok(s8Exec.summary.errors.some((e) => String(e).includes('Orphan Bad Group')));
+            assert.ok(s8Exec.summary.errors.some((e) => String(e).includes('Orphan Bad Ledger')));
+
+            const guidGrpRes = await client.query(
+                `SELECT group_id, group_name, tally_guid FROM account_groups WHERE company_id = $1 AND tally_guid = 'guid-grp-emp-adv-001'`,
+                [companyId]
+            );
+            assert.equal(guidGrpRes.rows.length, 1);
+            const guidLedRes = await client.query(
+                `SELECT ledger_id, ledger_name, tally_guid, group_id FROM ledgers WHERE company_id = $1 AND tally_guid = 'guid-led-debtor-001'`,
+                [companyId]
+            );
+            assert.equal(guidLedRes.rows.length, 1);
+            assert.equal(Number(guidLedRes.rows[0].group_id), Number(guidGrpRes.rows[0].group_id));
+
+            // Voucher with missing ledger must error by default (no silent dummy ledger creation)
+            const badVchXml = `<ENVELOPE>
+  <BODY><IMPORTDATA><REQUESTDATA><TALLYMESSAGE>
+    <VOUCHER VCHTYPE="Journal" ACTION="Create">
+      <DATE>20270320</DATE>
+      <VOUCHERNUMBER>JRN-MISSING-01</VOUCHERNUMBER>
+      <ALLLEDGERENTRIES.LIST>
+        <LEDGERNAME>Unmapped Missing Expense Ledger</LEDGERNAME>
+        <AMOUNT>-500.00</AMOUNT>
+      </ALLLEDGERENTRIES.LIST>
+      <ALLLEDGERENTRIES.LIST>
+        <LEDGERNAME>Cash</LEDGERNAME>
+        <AMOUNT>500.00</AMOUNT>
+      </ALLLEDGERENTRIES.LIST>
+    </VOUCHER>
+  </TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY>
+</ENVELOPE>`;
+            const badVchExec = await executeTallyXmlImport(client, companyId, null, {
+                xmlContent: badVchXml,
+                fileName: 'missing_ledger_vch.xml',
+                moduleType: 'DAY_BOOK'
+            });
+            assert.equal(badVchExec.summary.vouchers_created, 0);
+            assert.ok(badVchExec.summary.errors.some((e) => String(e).includes('Unmapped Missing Expense Ledger')));
+
+            // 9. Previous-year transaction XML auto-provisions historical FY (FY 2024-2025), stores vouchers.tally_guid,
+            // compares against Master ledgers, and posts date-wise!
+            const prevYearVchXml = `<ENVELOPE>
+  <HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDATA>
+        <TALLYMESSAGE>
+          <VOUCHER REMOTEID="guid-vch-prevfy-20250312" VCHTYPE="Receipt" ACTION="Create">
+            <DATE>20250312</DATE>
+            <GUID>guid-vch-prevfy-20250312</GUID>
+            <VOUCHERTYPENAME>Receipt</VOUCHERTYPENAME>
+            <VOUCHERNUMBER>RCT-2425-099</VOUCHERNUMBER>
+            <NARRATION>Previous FY collection against Master ledger</NARRATION>
+            <ALLLEDGERENTRIES.LIST>
+              <LEDGERNAME>Cash</LEDGERNAME>
+              <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
+              <AMOUNT>-2500.00</AMOUNT>
+            </ALLLEDGERENTRIES.LIST>
+            <ALLLEDGERENTRIES.LIST>
+              <LEDGERNAME>Guid Tracked Debtor</LEDGERNAME>
+              <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
+              <AMOUNT>2500.00</AMOUNT>
+            </ALLLEDGERENTRIES.LIST>
+          </VOUCHER>
+        </TALLYMESSAGE>
+      </REQUESTDATA>
+    </IMPORTDATA>
+  </BODY>
+</ENVELOPE>`;
+
+            const prevFyPreview = await previewTallyXmlImport(client, companyId, {
+                xmlContent: prevYearVchXml,
+                moduleType: 'DAY_BOOK'
+            });
+            assert.equal(prevFyPreview.preview.vouchers.length, 1);
+            assert.equal(prevFyPreview.preview.vouchers[0].guid, 'guid-vch-prevfy-20250312');
+            assert.equal(prevFyPreview.preview.vouchers[0].financial_year_label, 'FY 2024-2025');
+            assert.equal(prevFyPreview.preview.vouchers[0].action, 'CREATE');
+
+            const prevFyExec = await executeTallyXmlImport(client, companyId, null, {
+                xmlContent: prevYearVchXml,
+                fileName: 'daybook_fy2425.xml',
+                moduleType: 'DAY_BOOK'
+            });
+            assert.equal(prevFyExec.summary.vouchers_created, 1);
+            assert.ok(prevFyExec.summary.auto_created_financial_years.includes('FY 2024-2025'));
+
+            const vRowRes = await client.query(
+                `SELECT v.voucher_id, v.tally_guid, TO_CHAR(v.voucher_date, 'YYYY-MM-DD') AS vdate, fy.year_label
+                 FROM vouchers v
+                 JOIN financial_years fy ON fy.financial_year_id = v.financial_year_id
+                 WHERE v.company_id = $1 AND v.tally_guid = 'guid-vch-prevfy-20250312'`,
+                [companyId]
+            );
+            assert.equal(vRowRes.rows.length, 1);
+            assert.equal(vRowRes.rows[0].vdate, '2025-03-12');
+            assert.equal(vRowRes.rows[0].year_label, 'FY 2024-2025');
         });
     } finally {
         await pool.end();

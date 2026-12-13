@@ -24,7 +24,7 @@ const formatFyText = (fy) => {
 
 const TectumGatewayLanding = ({ subtitle }) => {
   const navigate = useNavigate();
-  const { user, isSuperAdmin } = useAuth();
+  const { user, isSuperAdmin, isCompanyAdmin, isBranchAdmin } = useAuth();
   const { activeFY } = useFinancialYear();
   const tallyKb = useTallyKeyboard();
 
@@ -87,7 +87,9 @@ const TectumGatewayLanding = ({ subtitle }) => {
 
   const branchDisplayName = isSuperAdmin
     ? 'Platform Console'
-    : activeBranchObj?.branch_name || user?.branch_name || user?.department || '';
+    : activeBranchObj?.branch_name
+    ? `${isCompanyAdmin && !isBranchAdmin ? 'Company Admin · ' : ''}Branch #${activeBranchObj.branch_id}: ${activeBranchObj.branch_name}`
+    : user?.branch_name || user?.department || '';
 
   const fyDisplay = formatFyText(activeFY) || subtitle || '';
 

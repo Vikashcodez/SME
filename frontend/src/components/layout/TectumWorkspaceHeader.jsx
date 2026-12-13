@@ -197,6 +197,10 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
       ? 'Platform Console'
       : effectiveMode === 'employee'
       ? user?.department || user?.company_name || 'Staff Desk'
+      : effectiveMode === 'company'
+      ? (activeBranchObj
+          ? `Company Admin · #${activeBranchObj.branch_id} ${activeBranchObj.branch_name}`
+          : user?.company_name || 'Company Admin')
       : activeBranchObj?.branch_name ||
         user?.branch_name ||
         user?.company_name ||
@@ -304,8 +308,33 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
         )}
       </div>
 
-      {/* RIGHT: Active Branch + User Avatar */}
+      {/* RIGHT: Financial Year Switcher + Active Branch + User Avatar */}
       <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+        {effectiveMode !== 'super_admin' && financialYears.length > 0 && activeFY && (
+          <>
+            <div
+              className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#f4f8fe] border border-[#d6e2f0] hover:border-[#1d6ce0] text-[12.5px] font-semibold text-[#0f2544] transition"
+              title="Switch Financial Year (including previous imported years)"
+            >
+              <CalendarRange className="w-3.5 h-3.5 text-[#1d6ce0] shrink-0" />
+              <select
+                data-native-select="true"
+                aria-label="Switch Financial Year"
+                value={String(activeFY.financial_year_id)}
+                onChange={(e) => switchFinancialYear(e.target.value, true)}
+                className="bg-transparent text-[#0f2544] font-semibold focus:outline-none cursor-pointer pr-1"
+              >
+                {financialYears.map((fy) => (
+                  <option key={fy.financial_year_id} value={fy.financial_year_id}>
+                    {fy.year_label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <span className="h-5 w-px bg-[#dce6f2] shrink-0" aria-hidden="true" />
+          </>
+        )}
+
         {/* Branch Indicator / Switcher */}
         <div ref={branchWrapRef} className="relative">
           {canSwitchBranch ? (
@@ -325,7 +354,7 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
               title={user?.company_name ? `${user.company_name} · ${activeBranchName}` : activeBranchName}
             >
               <Building2 className="w-4 h-4 text-[#475d79] shrink-0" />
-              <span className="max-w-[120px] sm:max-w-[200px] truncate">{activeBranchName}</span>
+              <span className="max-w-[140px] sm:max-w-[280px] truncate">{activeBranchName}</span>
             </div>
           )}
 

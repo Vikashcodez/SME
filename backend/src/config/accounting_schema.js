@@ -45,7 +45,9 @@ export const initAccountingSchema = async (dbPool) => {
             ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS is_system_protected BOOLEAN NOT NULL DEFAULT FALSE;
             ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
             ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS created_by BIGINT REFERENCES employees(employee_id) ON DELETE SET NULL;
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS branch_id BIGINT REFERENCES branches(branch_id) ON DELETE CASCADE;
             ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS updated_by BIGINT REFERENCES employees(employee_id) ON DELETE SET NULL;
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS tally_guid VARCHAR(120);
 
             UPDATE account_groups
             SET report_type = CASE WHEN nature IN ('INCOME', 'EXPENSE') THEN 'PROFIT_AND_LOSS' ELSE 'BALANCE_SHEET' END,
@@ -75,21 +77,32 @@ export const initAccountingSchema = async (dbPool) => {
                 END IF;
             END $block$;
 
+            ALTER TABLE account_groups DROP CONSTRAINT IF EXISTS uq_company_group_code;
+            ALTER TABLE account_groups DROP CONSTRAINT IF EXISTS uq_company_group_name;
+            DROP INDEX IF EXISTS uq_account_groups_company_lower_name;
+            DROP INDEX IF EXISTS uq_account_groups_company_tally_guid;
+
             CREATE INDEX IF NOT EXISTS idx_account_groups_parent ON account_groups(parent_group_id);
             CREATE INDEX IF NOT EXISTS idx_account_groups_nature ON account_groups(company_id, nature);
+            CREATE INDEX IF NOT EXISTS idx_account_groups_company_branch ON account_groups(company_id, branch_id);
             CREATE INDEX IF NOT EXISTS idx_account_groups_company_parent_active ON account_groups(company_id, parent_group_id, is_active);
-            CREATE UNIQUE INDEX IF NOT EXISTS uq_account_groups_company_lower_name ON account_groups(company_id, LOWER(TRIM(group_name)));
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_account_groups_company_branch_code ON account_groups(company_id, (COALESCE(branch_id, 0::BIGINT)), group_code);
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_account_groups_company_branch_name ON account_groups(company_id, (COALESCE(branch_id, 0::BIGINT)), group_name);
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_account_groups_company_branch_lower_name ON account_groups(company_id, (COALESCE(branch_id, 0::BIGINT)), LOWER(TRIM(group_name)));
             CREATE UNIQUE INDEX IF NOT EXISTS uq_account_groups_company_system_code ON account_groups(company_id, system_group_code) WHERE system_group_code IS NOT NULL;
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_account_groups_company_branch_tally_guid ON account_groups(company_id, (COALESCE(branch_id, 0::BIGINT)), tally_guid) WHERE tally_guid IS NOT NULL;
 
             CREATE OR REPLACE FUNCTION validate_account_group_hierarchy()
             RETURNS TRIGGER AS $body$
             DECLARE
                 parent_row RECORD;
+                br_company_id BIGINT;
                 has_cycle BOOLEAN := FALSE;
             BEGIN
                 IF TG_OP = 'DELETE' THEN
                     IF current_setting('app.allow_system_group_migration', true) IS DISTINCT FROM 'on' THEN
-                        IF COALESCE(OLD.is_system_group, FALSE) = TRUE OR COALESCE(OLD.is_system_protected, FALSE) = TRUE THEN
+                        IF (OLD.company_id IS NULL OR EXISTS (SELECT 1 FROM companies WHERE company_id = OLD.company_id))
+                           AND (COALESCE(OLD.is_system_group, FALSE) = TRUE OR COALESCE(OLD.is_system_protected, FALSE) = TRUE) THEN
                             RAISE EXCEPTION 'Predefined accounting group "%" cannot be deleted.', OLD.group_name;
                         END IF;
                     END IF;
@@ -115,12 +128,19 @@ export const initAccountingSchema = async (dbPool) => {
                     END IF;
                 END IF;
 
+                IF NEW.branch_id IS NOT NULL THEN
+                    SELECT company_id INTO br_company_id FROM branches WHERE branch_id = NEW.branch_id;
+                    IF NOT FOUND OR (NEW.company_id IS NOT NULL AND br_company_id IS DISTINCT FROM NEW.company_id) THEN
+                        RAISE EXCEPTION 'Cross-company branch assignment is prohibited for accounting group "%".', NEW.group_name;
+                    END IF;
+                END IF;
+
                 IF NEW.parent_group_id IS NOT NULL THEN
                     IF NEW.group_id IS NOT NULL AND NEW.parent_group_id = NEW.group_id THEN
                         RAISE EXCEPTION 'Account group cannot be its own parent.';
                     END IF;
 
-                    SELECT group_id, company_id, nature, is_equity_classification, report_type, normal_balance, affects_gross_profit, is_active
+                    SELECT group_id, company_id, branch_id, nature, is_equity_classification, report_type, normal_balance, affects_gross_profit, is_active
                     INTO parent_row
                     FROM account_groups
                     WHERE group_id = NEW.parent_group_id;
@@ -135,6 +155,10 @@ export const initAccountingSchema = async (dbPool) => {
 
                     IF parent_row.company_id IS NOT NULL AND NEW.company_id IS DISTINCT FROM parent_row.company_id THEN
                         RAISE EXCEPTION 'Parent and child accounting groups must belong to the same company.';
+                    END IF;
+
+                    IF parent_row.branch_id IS NOT NULL AND parent_row.branch_id IS DISTINCT FROM NEW.branch_id THEN
+                        RAISE EXCEPTION 'Cross-branch parent group linkage is prohibited for "%".', NEW.group_name;
                     END IF;
 
                     IF NEW.group_id IS NOT NULL THEN
@@ -222,18 +246,35 @@ export const initAccountingSchema = async (dbPool) => {
             ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS mailing_details JSONB;
             ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS banking_details JSONB;
             ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS tax_details JSONB;
+            ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS branch_id BIGINT REFERENCES branches(branch_id) ON DELETE CASCADE;
             ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS created_by BIGINT REFERENCES employees(employee_id);
             ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS updated_by BIGINT REFERENCES employees(employee_id);
+            ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS tally_guid VARCHAR(120);
+
+            ALTER TABLE ledgers DROP CONSTRAINT IF EXISTS uq_company_ledger_code;
+            ALTER TABLE ledgers DROP CONSTRAINT IF EXISTS uq_company_ledger_name;
+            DROP INDEX IF EXISTS uq_ledgers_company_reserved_pnl;
+            DROP INDEX IF EXISTS uq_ledgers_company_system_cash;
+            DROP INDEX IF EXISTS uq_ledgers_company_tally_guid;
 
             ALTER TABLE ledgers DROP CONSTRAINT IF EXISTS ck_ledgers_ordinary_requires_group;
             ALTER TABLE ledgers ADD CONSTRAINT ck_ledgers_ordinary_requires_group CHECK (
                 COALESCE(is_reserved_system_account, FALSE) = TRUE OR group_id IS NOT NULL
             );
 
-            CREATE UNIQUE INDEX IF NOT EXISTS uq_ledgers_company_reserved_pnl
-                ON ledgers(company_id) WHERE system_role = 'PROFIT_AND_LOSS';
-            CREATE UNIQUE INDEX IF NOT EXISTS uq_ledgers_company_system_cash
-                ON ledgers(company_id) WHERE system_role = 'CASH';
+            CREATE INDEX IF NOT EXISTS idx_ledgers_company_branch ON ledgers(company_id, branch_id, is_active);
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_ledgers_company_branch_code
+                ON ledgers(company_id, (COALESCE(branch_id, 0::BIGINT)), ledger_code);
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_ledgers_company_branch_name
+                ON ledgers(company_id, (COALESCE(branch_id, 0::BIGINT)), ledger_name);
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_ledgers_company_branch_lower_name
+                ON ledgers(company_id, (COALESCE(branch_id, 0::BIGINT)), LOWER(TRIM(ledger_name)));
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_ledgers_company_branch_reserved_pnl
+                ON ledgers(company_id, (COALESCE(branch_id, 0::BIGINT))) WHERE system_role = 'PROFIT_AND_LOSS';
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_ledgers_company_branch_system_cash
+                ON ledgers(company_id, (COALESCE(branch_id, 0::BIGINT))) WHERE system_role = 'CASH';
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_ledgers_company_branch_tally_guid
+                ON ledgers(company_id, (COALESCE(branch_id, 0::BIGINT)), tally_guid) WHERE tally_guid IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_ledgers_system_role
                 ON ledgers(company_id, system_role) WHERE system_role IS NOT NULL;
 
@@ -241,8 +282,17 @@ export const initAccountingSchema = async (dbPool) => {
             RETURNS TRIGGER AS $body$
             DECLARE
                 grp_company_id BIGINT;
+                grp_branch_id BIGINT;
                 grp_active BOOLEAN;
+                br_company_id BIGINT;
             BEGIN
+                IF NEW.branch_id IS NOT NULL THEN
+                    SELECT company_id INTO br_company_id FROM branches WHERE branch_id = NEW.branch_id;
+                    IF NOT FOUND OR (NEW.company_id IS NOT NULL AND br_company_id IS DISTINCT FROM NEW.company_id) THEN
+                        RAISE EXCEPTION 'Cross-company branch assignment is prohibited for ledger "%".', NEW.ledger_name;
+                    END IF;
+                END IF;
+
                 IF COALESCE(NEW.is_reserved_system_account, FALSE) = TRUE THEN
                     IF NEW.system_role = 'PROFIT_AND_LOSS' AND NEW.group_id IS NOT NULL THEN
                         RAISE EXCEPTION 'Reserved system ledger Profit & Loss A/c must remain directly under Primary (group_id must be NULL).';
@@ -251,8 +301,8 @@ export const initAccountingSchema = async (dbPool) => {
                     IF NEW.group_id IS NULL THEN
                         RAISE EXCEPTION 'Ordinary ledger "%" must belong to an accounting group.', NEW.ledger_name;
                     END IF;
-                    SELECT company_id, COALESCE(is_active, TRUE)
-                    INTO grp_company_id, grp_active
+                    SELECT company_id, branch_id, COALESCE(is_active, TRUE)
+                    INTO grp_company_id, grp_branch_id, grp_active
                     FROM account_groups
                     WHERE group_id = NEW.group_id;
 
@@ -261,6 +311,9 @@ export const initAccountingSchema = async (dbPool) => {
                     END IF;
                     IF grp_company_id IS NOT NULL AND NEW.company_id IS NOT NULL AND grp_company_id <> NEW.company_id THEN
                         RAISE EXCEPTION 'Cross-company group assignment is prohibited for ledger "%".', NEW.ledger_name;
+                    END IF;
+                    IF grp_branch_id IS NOT NULL AND grp_branch_id IS DISTINCT FROM NEW.branch_id THEN
+                        RAISE EXCEPTION 'Cross-branch group assignment is prohibited for ledger "%".', NEW.ledger_name;
                     END IF;
                     IF TG_OP = 'INSERT' AND NOT grp_active THEN
                         RAISE EXCEPTION 'Cannot create ledger "%" under inactive accounting group %.', NEW.ledger_name, NEW.group_id;
@@ -450,6 +503,7 @@ export const initAccountingSchema = async (dbPool) => {
                 CONSTRAINT uq_branch_voucher_number UNIQUE (branch_id, voucher_type_id, voucher_number)
             );
             ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(120);
+            ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS tally_guid VARCHAR(120);
             ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;
             ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS is_cancelled BOOLEAN NOT NULL DEFAULT FALSE;
             ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP WITH TIME ZONE;
@@ -468,8 +522,41 @@ export const initAccountingSchema = async (dbPool) => {
                     'FIXED_ASSETS', 'MANUFACTURING', 'YEAR_END_CLOSING'
                 ));
             END $vch_src_ck$;
-            CREATE UNIQUE INDEX IF NOT EXISTS uq_vouchers_company_idempotency
-                ON vouchers(company_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+            DROP INDEX IF EXISTS uq_vouchers_company_idempotency;
+            DROP INDEX IF EXISTS uq_vouchers_company_tally_guid;
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_vouchers_company_branch_idempotency
+                ON vouchers(company_id, (COALESCE(branch_id, 0::BIGINT)), idempotency_key) WHERE idempotency_key IS NOT NULL;
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_vouchers_company_branch_tally_guid
+                ON vouchers(company_id, (COALESCE(branch_id, 0::BIGINT)), tally_guid) WHERE tally_guid IS NOT NULL;
+
+            CREATE OR REPLACE FUNCTION validate_voucher_branch_constraints()
+            RETURNS TRIGGER AS $body$
+            DECLARE
+                br_company_id BIGINT;
+            BEGIN
+                IF NEW.branch_id IS NOT NULL THEN
+                    SELECT company_id INTO br_company_id FROM branches WHERE branch_id = NEW.branch_id;
+                    IF NOT FOUND OR (NEW.company_id IS NOT NULL AND br_company_id IS DISTINCT FROM NEW.company_id) THEN
+                        RAISE EXCEPTION 'Cross-company branch assignment is prohibited for voucher %.', NEW.voucher_number;
+                    END IF;
+                END IF;
+                RETURN NEW;
+            END;
+            $body$ LANGUAGE plpgsql;
+
+            DROP TRIGGER IF EXISTS trg_validate_voucher_branch_constraints ON vouchers;
+            CREATE TRIGGER trg_validate_voucher_branch_constraints
+            BEFORE INSERT OR UPDATE OF company_id, branch_id ON vouchers
+            FOR EACH ROW EXECUTE FUNCTION validate_voucher_branch_constraints();
+            DO $add_inv_guid$
+            BEGIN
+                IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'products') THEN
+                    ALTER TABLE products ADD COLUMN IF NOT EXISTS tally_guid VARCHAR(120);
+                END IF;
+                IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'raw_materials') THEN
+                    ALTER TABLE raw_materials ADD COLUMN IF NOT EXISTS tally_guid VARCHAR(120);
+                END IF;
+            END $add_inv_guid$;
             CREATE INDEX IF NOT EXISTS idx_vouchers_date ON vouchers(branch_id, voucher_date);
             CREATE INDEX IF NOT EXISTS idx_vouchers_company_posted_date
                 ON vouchers(company_id, is_posted, voucher_date)
@@ -529,15 +616,31 @@ export const initAccountingSchema = async (dbPool) => {
             DECLARE
                 v_is_reserved BOOLEAN;
                 v_ledger_name VARCHAR(200);
+                v_ledger_company BIGINT;
+                v_ledger_branch BIGINT;
+                v_voucher_company BIGINT;
+                v_voucher_branch BIGINT;
                 v_source_module VARCHAR(30);
             BEGIN
-                SELECT COALESCE(l.is_reserved_system_account, FALSE), l.ledger_name
-                INTO v_is_reserved, v_ledger_name
+                SELECT COALESCE(l.is_reserved_system_account, FALSE), l.ledger_name, l.company_id, l.branch_id
+                INTO v_is_reserved, v_ledger_name, v_ledger_company, v_ledger_branch
                 FROM ledgers l
                 WHERE l.ledger_id = NEW.ledger_id;
 
+                SELECT company_id, branch_id, source_module
+                INTO v_voucher_company, v_voucher_branch, v_source_module
+                FROM vouchers
+                WHERE voucher_id = NEW.voucher_id;
+
+                IF v_ledger_company IS NOT NULL AND v_voucher_company IS NOT NULL AND v_ledger_company <> v_voucher_company THEN
+                    RAISE EXCEPTION 'Cross-company ledger posting is prohibited on "%".', v_ledger_name;
+                END IF;
+
+                IF v_ledger_branch IS NOT NULL AND v_voucher_branch IS NOT NULL AND v_ledger_branch <> v_voucher_branch THEN
+                    RAISE EXCEPTION 'Cross-branch ledger posting is prohibited: ledger "%" belongs to a different branch.', v_ledger_name;
+                END IF;
+
                 IF COALESCE(v_is_reserved, FALSE) = TRUE THEN
-                    SELECT source_module INTO v_source_module FROM vouchers WHERE voucher_id = NEW.voucher_id;
                     IF COALESCE(v_source_module, 'MANUAL') <> 'YEAR_END_CLOSING' THEN
                         RAISE EXCEPTION 'Routine voucher posting is prohibited on reserved system ledger "%".', v_ledger_name;
                     END IF;
@@ -1275,7 +1378,8 @@ export const initAccountingSchema = async (dbPool) => {
                 company_id BIGINT NOT NULL REFERENCES companies(company_id) ON DELETE CASCADE,
                 branch_id BIGINT REFERENCES branches(branch_id) ON DELETE SET NULL,
                 module_type VARCHAR(40) NOT NULL CHECK (module_type IN (
-                    'AUTO_DETECT', 'MASTER_DATA', 'DAY_BOOK', 'TRIAL_BALANCE', 'BALANCE_SHEET', 'PROFIT_AND_LOSS'
+                    'AUTO_DETECT', 'MASTER_DATA', 'DAY_BOOK', 'TRIAL_BALANCE', 'BALANCE_SHEET', 'PROFIT_AND_LOSS',
+                    'UNIVERSAL_XML', 'COMBINED', 'OPENING_BALANCES', 'CLOSING_VALUATIONS', 'INVENTORY', 'CUSTOM_XML'
                 )),
                 file_name VARCHAR(255) NOT NULL DEFAULT 'tally-export.xml',
                 period_month VARCHAR(20),
@@ -1288,13 +1392,179 @@ export const initAccountingSchema = async (dbPool) => {
                 imported_by BIGINT REFERENCES employees(employee_id) ON DELETE SET NULL,
                 created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            DO $txi_mod_ck$
+            BEGIN
+                IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'tally_xml_imports_module_type_check') THEN
+                    ALTER TABLE tally_xml_imports DROP CONSTRAINT tally_xml_imports_module_type_check;
+                END IF;
+                ALTER TABLE tally_xml_imports
+                ADD CONSTRAINT tally_xml_imports_module_type_check
+                CHECK (module_type IN (
+                    'AUTO_DETECT', 'MASTER_DATA', 'DAY_BOOK', 'TRIAL_BALANCE', 'BALANCE_SHEET', 'PROFIT_AND_LOSS',
+                    'UNIVERSAL_XML', 'COMBINED', 'OPENING_BALANCES', 'CLOSING_VALUATIONS', 'INVENTORY', 'CUSTOM_XML'
+                ));
+            END $txi_mod_ck$;
+            ALTER TABLE tally_xml_imports ADD COLUMN IF NOT EXISTS source_format VARCHAR(60);
+            ALTER TABLE tally_xml_imports ADD COLUMN IF NOT EXISTS mapping_profile_id BIGINT;
+            ALTER TABLE tally_xml_imports ADD COLUMN IF NOT EXISTS validation_summary JSONB;
+            ALTER TABLE tally_xml_imports ADD COLUMN IF NOT EXISTS reconciliation_summary JSONB;
+            ALTER TABLE tally_xml_imports ADD COLUMN IF NOT EXISTS file_hash VARCHAR(64);
             CREATE INDEX IF NOT EXISTS idx_tally_xml_imports_company ON tally_xml_imports(company_id, created_at DESC);
+
+            -- =========================================================================
+            -- 12B. UNIVERSAL XML ENGINE, DATED STOCK VALUATIONS & FY OPENING BALANCES
+            -- =========================================================================
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS master_id VARCHAR(100);
+            ALTER TABLE account_groups ADD COLUMN IF NOT EXISTS remote_id VARCHAR(160);
+            ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS master_id VARCHAR(100);
+            ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS remote_id VARCHAR(160);
+            ALTER TABLE ledgers ADD COLUMN IF NOT EXISTS starting_from DATE;
+            ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS effective_date DATE;
+            ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS master_id VARCHAR(100);
+            ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS alter_id VARCHAR(100);
+            ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS remote_id VARCHAR(160);
+            ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS source_format VARCHAR(60);
+            ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS external_status VARCHAR(30);
+            ALTER TABLE voucher_lines ADD COLUMN IF NOT EXISTS effective_date DATE;
+            ALTER TABLE voucher_lines ADD COLUMN IF NOT EXISTS cost_centre_allocations JSONB;
+            ALTER TABLE voucher_lines ADD COLUMN IF NOT EXISTS bank_allocations JSONB;
+            ALTER TABLE voucher_lines ADD COLUMN IF NOT EXISTS tax_allocations JSONB;
+            ALTER TABLE voucher_lines ADD COLUMN IF NOT EXISTS inventory_allocations JSONB;
+
+            -- Scope voucher_number uniqueness per branch + financial_year + voucher_type (prevents cross-FY number collisions)
+            ALTER TABLE vouchers DROP CONSTRAINT IF EXISTS uq_branch_voucher_number;
+            DROP INDEX IF EXISTS uq_branch_voucher_number;
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_branch_fy_voucher_number
+                ON vouchers(branch_id, (COALESCE(financial_year_id, 0::BIGINT)), voucher_type_id, voucher_number);
+
+            CREATE TABLE IF NOT EXISTS ledger_closing_valuations (
+                valuation_id BIGSERIAL PRIMARY KEY,
+                company_id BIGINT NOT NULL REFERENCES companies(company_id) ON DELETE CASCADE,
+                branch_id BIGINT REFERENCES branches(branch_id) ON DELETE CASCADE,
+                financial_year_id BIGINT REFERENCES financial_years(financial_year_id) ON DELETE SET NULL,
+                ledger_id BIGINT NOT NULL REFERENCES ledgers(ledger_id) ON DELETE CASCADE,
+                valuation_type VARCHAR(40) NOT NULL DEFAULT 'CLOSING_STOCK'
+                    CHECK (valuation_type IN ('CLOSING_STOCK', 'OPENING_STOCK', 'MANUAL_VALUATION', 'INVENTORY_VALUATION')),
+                valuation_date DATE NOT NULL,
+                amount NUMERIC(18, 4) NOT NULL,
+                balance_type VARCHAR(2) NOT NULL DEFAULT 'DR' CHECK (balance_type IN ('DR', 'CR')),
+                source_format VARCHAR(60),
+                source_guid VARCHAR(160),
+                import_id BIGINT,
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_ledger_closing_val_scope
+                ON ledger_closing_valuations(company_id, (COALESCE(branch_id, 0::BIGINT)), ledger_id, valuation_type, valuation_date);
+            CREATE INDEX IF NOT EXISTS idx_ledger_closing_val_lookup
+                ON ledger_closing_valuations(company_id, ledger_id, valuation_date DESC) WHERE is_active = TRUE;
+
+            CREATE TABLE IF NOT EXISTS ledger_opening_balances (
+                opening_balance_id BIGSERIAL PRIMARY KEY,
+                company_id BIGINT NOT NULL REFERENCES companies(company_id) ON DELETE CASCADE,
+                branch_id BIGINT REFERENCES branches(branch_id) ON DELETE CASCADE,
+                financial_year_id BIGINT NOT NULL REFERENCES financial_years(financial_year_id) ON DELETE CASCADE,
+                ledger_id BIGINT NOT NULL REFERENCES ledgers(ledger_id) ON DELETE CASCADE,
+                opening_balance NUMERIC(18, 4) NOT NULL DEFAULT 0.0000,
+                opening_balance_type VARCHAR(2) NOT NULL DEFAULT 'DR' CHECK (opening_balance_type IN ('DR', 'CR')),
+                effective_date DATE,
+                source_type VARCHAR(30) NOT NULL DEFAULT 'MIGRATION'
+                    CHECK (source_type IN ('MIGRATION', 'CARRY_FORWARD', 'MANUAL')),
+                is_locked BOOLEAN NOT NULL DEFAULT FALSE,
+                import_id BIGINT,
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_ledger_opening_bal_fy
+                ON ledger_opening_balances(company_id, (COALESCE(branch_id, 0::BIGINT)), financial_year_id, ledger_id);
+
+            CREATE TABLE IF NOT EXISTS xml_mapping_profiles (
+                profile_id BIGSERIAL PRIMARY KEY,
+                company_id BIGINT NOT NULL REFERENCES companies(company_id) ON DELETE CASCADE,
+                profile_name VARCHAR(150) NOT NULL,
+                source_format VARCHAR(60) NOT NULL DEFAULT 'CUSTOM_XML',
+                root_signature VARCHAR(255),
+                field_mappings JSONB NOT NULL,
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                created_by BIGINT REFERENCES employees(employee_id) ON DELETE SET NULL,
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_xml_mapping_profile_name
+                ON xml_mapping_profiles(company_id, LOWER(TRIM(profile_name)));
+
+            CREATE TABLE IF NOT EXISTS xml_external_identifiers (
+                ext_id BIGSERIAL PRIMARY KEY,
+                company_id BIGINT NOT NULL REFERENCES companies(company_id) ON DELETE CASCADE,
+                branch_id BIGINT REFERENCES branches(branch_id) ON DELETE CASCADE,
+                entity_type VARCHAR(40) NOT NULL,
+                internal_id BIGINT NOT NULL,
+                source_system VARCHAR(60) NOT NULL DEFAULT 'TALLY',
+                external_guid VARCHAR(160),
+                external_master_id VARCHAR(100),
+                external_remote_id VARCHAR(160),
+                composite_hash VARCHAR(128),
+                last_import_id BIGINT,
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_xml_ext_guid
+                ON xml_external_identifiers(company_id, entity_type, external_guid) WHERE external_guid IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_xml_ext_remote
+                ON xml_external_identifiers(company_id, entity_type, external_remote_id) WHERE external_remote_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_xml_ext_composite
+                ON xml_external_identifiers(company_id, entity_type, composite_hash) WHERE composite_hash IS NOT NULL;
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_xml_ext_entity_internal
+                ON xml_external_identifiers(company_id, (COALESCE(branch_id, 0::BIGINT)), entity_type, internal_id, source_system);
         `);
 
         // =========================================================================
         // 13. SEEDING STANDARD CHART OF ACCOUNTS & SYSTEM VOUCHER TYPES
         // =========================================================================
         await seedStandardAccountingMasters(client);
+
+        // One-time safe branch backfill for existing branch-created custom groups & ledgers
+        await client.query(`
+            UPDATE account_groups ag
+            SET branch_id = e.branch_id
+            FROM employees e
+            WHERE ag.created_by = e.employee_id
+              AND ag.branch_id IS NULL
+              AND COALESCE(ag.is_system_group, FALSE) = FALSE
+              AND e.branch_id IS NOT NULL
+              AND e.company_id = ag.company_id
+              AND NOT EXISTS (
+                  SELECT 1 FROM account_groups dup
+                  WHERE dup.company_id = ag.company_id
+                    AND dup.branch_id = e.branch_id
+                    AND dup.group_id <> ag.group_id
+                    AND (UPPER(dup.group_code) = UPPER(ag.group_code) OR LOWER(TRIM(dup.group_name)) = LOWER(TRIM(ag.group_name)))
+              );
+        `);
+
+        await client.query(`
+            UPDATE ledgers l
+            SET branch_id = e.branch_id
+            FROM employees e
+            WHERE l.created_by = e.employee_id
+              AND l.branch_id IS NULL
+              AND COALESCE(l.is_reserved_system_account, FALSE) = FALSE
+              AND l.system_role IS NULL
+              AND e.branch_id IS NOT NULL
+              AND e.company_id = l.company_id
+              AND NOT EXISTS (
+                  SELECT 1 FROM ledgers dup
+                  WHERE dup.company_id = l.company_id
+                    AND dup.branch_id = e.branch_id
+                    AND dup.ledger_id <> l.ledger_id
+                    AND (
+                        UPPER(dup.ledger_code) = UPPER(l.ledger_code)
+                        OR LOWER(TRIM(dup.ledger_name)) = LOWER(TRIM(l.ledger_name))
+                        OR (l.tally_guid IS NOT NULL AND dup.tally_guid = l.tally_guid)
+                    )
+              );
+        `);
 
         await client.query('COMMIT');
         console.log('✅ Accounting, Billing & Commercial relational schema successfully verified & initialized.');
@@ -1363,7 +1633,7 @@ export const seedStandardAccountingMasters = async (client, targetCompanyId = nu
                     await client.query(`
                         INSERT INTO ledgers (company_id, group_id, ledger_name, ledger_code, tax_type, is_active, is_system_defined)
                         VALUES ($1, $2, $3, $4, $5, TRUE, $6)
-                        ON CONFLICT (company_id, ledger_code) DO NOTHING
+                        ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), ledger_code) DO NOTHING
                     `, [cId, dl.groupId, dl.name, dl.code, dl.taxType, dl.sys]);
                 }
             }

@@ -56,8 +56,8 @@ export const getAuthorizedCommands = (roleKey) => {
     {
       id: 'create-group',
       key: 'Alt+G',
-      label: 'Accounting Group',
-      path: `${prefix}/chart-of-accounts?action=create-group`,
+      label: 'Create Group',
+      path: `${prefix}/groups?action=create`,
       group: 'Masters',
       gatewayGroup: 'Masters',
       primary: true,
@@ -67,13 +67,13 @@ export const getAuthorizedCommands = (roleKey) => {
     {
       id: 'account-groups',
       key: 'G',
-      label: 'Accounting Groups (List / Alter)',
-      path: `${prefix}/chart-of-accounts?tab=summary`,
-      group: 'Masters',
-      gatewayGroup: 'Masters',
+      label: 'Groups',
+      path: `${prefix}/groups`,
+      group: 'Accounting',
+      gatewayGroup: 'Accounting',
       primary: true,
       icon: 'FolderTree',
-      keywords: 'view list display alter group summary predefined subgroups hierarchy'
+      keywords: 'groups create alter view list display group summary predefined subgroups hierarchy'
     },
     {
       id: 'multi-group',
@@ -572,13 +572,13 @@ export const getAuthorizedCommands = (roleKey) => {
     items.push({
       id: 'branches-master',
       key: 'A',
-      label: 'Branches Master',
+      label: 'Branches (Branch IDs)',
       path: '/branch',
-      group: 'Masters',
-      gatewayGroup: 'Masters',
-      primary: false,
+      group: 'Company Admin',
+      gatewayGroup: 'Company Admin',
+      primary: true,
       icon: 'Building2',
-      keywords: 'branches organization'
+      keywords: 'branches branch id organization company admin'
     });
   }
 
@@ -674,17 +674,22 @@ export const buildGatewaySections = (commands = []) => {
     override('production-masters', 'BOM & Production Masters')
   ].filter(Boolean);
 
-  const accountingChildren = pick([
-    'chart-of-accounts',
-    'sales-voucher',
-    'purchase-voucher',
-    'receipt-voucher',
-    'payment-voucher',
-    'journal-voucher',
-    'contra-voucher',
-    'stock-movement-voucher',
-    'all-voucher-entry'
-  ]);
+  const accountingChildren = [
+    override('account-groups', 'Groups'),
+    override('ledger-management', 'Ledgers'),
+    override('chart-of-accounts', 'Chart of Accounts'),
+    override('trial-balance', 'Trial Balance'),
+    ...pick([
+      'sales-voucher',
+      'purchase-voucher',
+      'receipt-voucher',
+      'payment-voucher',
+      'journal-voucher',
+      'contra-voucher',
+      'stock-movement-voucher',
+      'all-voucher-entry'
+    ])
+  ].filter(Boolean);
 
   const salesPurchaseChildren = pick([
     // Standalone individual entry pages hidden from menu bar (handled in unified Voucher Entry):
@@ -727,7 +732,25 @@ export const buildGatewaySections = (commands = []) => {
     'tally-imports'
   ]);
 
+  const isCompanyAdminMenu = byId.has('branches-master');
+  const companyAdminEntries = isCompanyAdminMenu
+    ? [
+        override('finance-overview', 'Company Dashboard'),
+        override('branches-master', 'Branches (Branch IDs)')
+      ]
+        .filter(Boolean)
+        .map((item) => ({ type: 'item', item }))
+    : [];
+
   return [
+    ...(companyAdminEntries.length > 0
+      ? [
+          {
+            groupName: 'Company Admin',
+            entries: companyAdminEntries
+          }
+        ]
+      : []),
     {
       groupName: 'Masters & Accounting',
       entries: [
@@ -821,6 +844,12 @@ export const getQuickAccessItems = (commands = []) => {
   }
 
   const quickSpecs = [
+    ...(byId.has('branches-master')
+      ? [
+          { id: 'finance-overview', label: 'Company Dashboard' },
+          { id: 'branches-master', label: 'Branches (Branch IDs)' }
+        ]
+      : []),
     { id: 'create-group', label: 'Create Group' },
     { id: 'create-ledger', label: 'Create Ledger' },
     { id: 'account-groups', label: 'Groups List' },

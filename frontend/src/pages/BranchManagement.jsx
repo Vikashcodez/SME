@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '../context/AuthContext';
 import axios from 'axios';
 import { 
@@ -83,6 +83,30 @@ const BranchManagement = () => {
   const [selectedBranch, setSelectedBranch] = useState(null);
   const [toast, setToast] = useState(null);
 
+  const showToast = useCallback((type, message) => {
+    setToast({ type, message });
+    setTimeout(() => setToast(null), 5000);
+  }, []);
+
+  const fetchBranches = useCallback(async () => {
+    if (!companyId) {
+      showToast('error', 'No company found. Please login again.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const response = await api.get('/branches/company', {
+        params: { company_id: companyId }
+      });
+      setBranches(response.data.data || []);
+    } catch (error) {
+      showToast('error', error.response?.data?.message || 'Failed to fetch branches');
+    } finally {
+      setLoading(false);
+    }
+  }, [companyId, showToast]);
+
   const handleBulkImportBranches = async (rows) => {
     try {
       const payload = {
@@ -131,34 +155,15 @@ const BranchManagement = () => {
   });
 
   useEffect(() => {
-    if (companyId) {
-      fetchBranches();
-    }
-  }, [companyId]);
-
-  const fetchBranches = async () => {
-    if (!companyId) {
-      showToast('error', 'No company found. Please login again.');
-      return;
-    }
-
-    setLoading(true);
-    try {
-      const response = await api.get('/branches/company', {
-        params: { company_id: companyId }
-      });
-      setBranches(response.data.data || []);
-    } catch (error) {
-      showToast('error', error.response?.data?.message || 'Failed to fetch branches');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const showToast = (type, message) => {
-    setToast({ type, message });
-    setTimeout(() => setToast(null), 5000);
-  };
+    if (!companyId) return undefined;
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) fetchBranches();
+    });
+    return () => {
+      active = false;
+    };
+  }, [companyId, fetchBranches]);
 
   const handleCreateBranch = async (e) => {
     e.preventDefault();
@@ -254,6 +259,7 @@ const BranchManagement = () => {
   };
 
   const filteredBranches = branches.filter(branch =>
+    String(branch.branch_id || '').includes(searchTerm.trim()) ||
     branch.branch_name.toLowerCase().includes(searchTerm.toLowerCase()) ||
     branch.branch_code.toLowerCase().includes(searchTerm.toLowerCase()) ||
     branch.email_id.toLowerCase().includes(searchTerm.toLowerCase())
@@ -261,107 +267,114 @@ const BranchManagement = () => {
 
   if (!companyId) {
     return (
-      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#fafbfc', fontFamily: 'Inter, sans-serif' }}>
-        <div className="text-center p-8 bg-white border border-[#f0f0f0] rounded-xl shadow-sm max-w-sm w-full">
-          <div className="w-12 h-12 bg-red-50 rounded-full flex items-center justify-center mx-auto">
-            <AlertCircle className="text-red-500" size={24} />
+      <div className="py-12 flex items-center justify-center">
+        <div className="text-center p-8 bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] max-w-sm w-full">
+          <div className="w-12 h-12 bg-rose-50 border border-rose-200 rounded-full flex items-center justify-center mx-auto">
+            <AlertCircle className="text-rose-600" size={24} />
           </div>
-          <h2 className="mt-4 text-lg font-semibold text-gray-900">No Company Found</h2>
-          <p className="mt-1 text-sm text-gray-500">Please login again to access your branches.</p>
+          <h2 className="mt-4 text-base font-bold text-[#0f2544]">No Company Found</h2>
+          <p className="mt-1 text-xs text-[#5e7491]">Please login again to access your branches.</p>
         </div>
       </div>
     );
   }
 
   return (
-    <div style={{ fontFamily: 'Inter, sans-serif', padding: '28px 32px', background: '#fafbfc', minHeight: '100vh' }}>
+    <div className="space-y-4">
       {/* Toast Notification */}
       {toast && (
-        <div className={`fixed top-6 right-6 z-[100] p-3.5 rounded-lg shadow-lg flex items-center gap-3 max-w-md border bg-white border-[#e5e7eb]`}>
-          <div className={`p-1 rounded-full ${toast.type === 'success' ? 'text-[#10b981] bg-[#ecfdf5]' : 'text-[#ef4444] bg-[#fef2f2]'}`}>
+        <div className="fixed top-6 right-6 z-[100] p-3.5 rounded-xl shadow-lg flex items-center gap-3 max-w-md border bg-white border-[#d6e2f0]">
+          <div className={`p-1 rounded-full ${toast.type === 'success' ? 'text-emerald-600 bg-emerald-50' : 'text-rose-600 bg-rose-50'}`}>
             {toast.type === 'success' ? <Check size={16} /> : <AlertCircle size={16} />}
           </div>
-          <span className="text-sm font-medium text-[#111827]">
+          <span className="text-xs font-semibold text-[#0f2544]">
             {toast.message}
           </span>
-          <button onClick={() => setToast(null)} className="ml-4 text-gray-400 hover:text-gray-600">
+          <button onClick={() => setToast(null)} className="ml-4 text-slate-400 hover:text-[#0f2544]">
             <X size={16} />
           </button>
         </div>
       )}
 
       {/* Header */}
-      <div className="mb-6">
-        <h1 style={{ fontSize: '20px', fontWeight: 700, color: '#111827', letterSpacing: '-0.02em', margin: 0 }}>
-          Branch Management
-        </h1>
-        <p style={{ fontSize: '12.5px', color: '#9ca3af', margin: '3px 0 0', fontWeight: 400 }}>
-          Company: {user?.company_name || `ID: ${companyId}`} • {branches.length} total branches
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-[24px] font-bold text-[#0f2544] tracking-tight leading-tight">
+            Branches &amp; Branch IDs
+          </h1>
+          <p className="text-xs text-[#5e7491] mt-0.5">
+            Company: <strong className="text-[#0f2544]">{user?.company_name || `ID #${companyId}`}</strong> · {branches.length} {branches.length === 1 ? 'branch' : 'branches'} configured
+          </p>
+        </div>
       </div>
 
       {/* Toolbar */}
-      <div className="bg-white border border-[#f0f0f0] rounded-lg p-4 mb-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="bg-white border border-[#d6e2f0] rounded-xl p-3.5 shadow-[0_2px_10px_rgba(15,37,68,0.03)] flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="relative w-full md:max-w-xs">
-          <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" size={16} />
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={15} />
           <input
             type="text"
-            placeholder="Search branches..."
+            placeholder="Search branch ID, name or code..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            className="w-full pl-9 pr-4 py-2 bg-[#f9fafb] border border-[#f3f4f6] rounded-md text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500/10 focus:border-blue-300 focus:bg-white transition-all"
+            className="w-full h-9 pl-9 pr-3 bg-[#f8fbff] border border-[#cfddef] rounded-lg text-[13px] text-[#0f2544] placeholder:text-slate-400 focus:outline-none focus:border-[#1d6ce0] focus:bg-white transition"
           />
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
             onClick={() => setShowImportModal(true)}
-            className="px-3 py-2 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 text-emerald-700 rounded-md font-semibold flex items-center gap-1.5 transition-all text-sm cursor-pointer shadow-xs"
+            className="h-9 px-3 bg-[#eef6ff] border border-[#bfd7f2] hover:bg-[#e1effe] text-[#0b5ed7] rounded-lg font-semibold flex items-center gap-1.5 transition text-xs cursor-pointer"
           >
-            <FileSpreadsheet size={15} className="text-emerald-600" />
-            Import Data
+            <FileSpreadsheet size={14} />
+            Import Excel
           </button>
           <button
+            type="button"
             onClick={fetchBranches}
-            className="px-3 py-2 bg-white border border-[#f0f0f0] hover:bg-gray-50 text-gray-600 rounded-md font-medium flex items-center gap-2 transition-all text-sm"
+            className="h-9 px-3 bg-white border border-[#cfddef] hover:bg-[#f4f9ff] text-[#334e6f] rounded-lg font-semibold flex items-center gap-1.5 transition text-xs"
             disabled={loading}
           >
-            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+            <RefreshCw size={14} className={loading ? 'animate-spin text-[#1d6ce0]' : ''} />
             Refresh
           </button>
           <button
+            type="button"
             onClick={() => {
               resetForm();
               setShowCreateModal(true);
             }}
-            className="px-3 py-2 bg-[#2563eb] hover:bg-[#1d4ed8] text-white rounded-md font-medium flex items-center gap-2 transition-all text-sm shadow-sm shadow-blue-100"
+            className="h-9 px-3.5 bg-[#1d6ce0] hover:bg-[#1458c2] text-white rounded-lg font-semibold flex items-center gap-1.5 transition text-xs shadow-xs"
           >
-            <Plus size={16} />
+            <Plus size={15} />
             Add Branch
           </button>
         </div>
       </div>
 
       {/* Branch Table */}
-      <div className="bg-white border border-[#f0f0f0] rounded-lg overflow-hidden">
+      <div className="bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] overflow-hidden">
         {loading && branches.length === 0 ? (
-          <div className="flex justify-center items-center h-64">
-            <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-[#2563eb]"></div>
+          <div className="py-16 text-center text-sm text-slate-400">
+            Loading branches…
           </div>
         ) : filteredBranches.length === 0 ? (
           <div className="p-12 text-center">
-            <Building className="mx-auto text-gray-300" size={48} />
-            <h3 className="mt-4 text-sm font-semibold text-gray-900">No branches found</h3>
-            <p className="mt-1 text-xs text-gray-500">
+            <div className="w-12 h-12 rounded-full bg-[#eef6ff] border border-[#bfd7f2] flex items-center justify-center mx-auto">
+              <Building className="text-[#0b5ed7]" size={22} />
+            </div>
+            <h3 className="mt-3 text-sm font-bold text-[#0f2544]">No branches found</h3>
+            <p className="mt-1 text-xs text-[#5e7491]">
               {searchTerm ? 'No branches match your search.' : 'Get started by creating your first branch.'}
             </p>
             {!searchTerm && (
               <button
+                type="button"
                 onClick={() => {
                   resetForm();
                   setShowCreateModal(true);
                 }}
-                className="mt-4 px-3 py-1.5 bg-[#2563eb] text-white text-xs rounded-md hover:bg-[#1d4ed8] transition-colors font-medium"
+                className="mt-4 px-3.5 py-2 bg-[#1d6ce0] text-white text-xs rounded-lg hover:bg-[#1458c2] transition font-semibold"
               >
                 Create Branch
               </button>
@@ -369,77 +382,77 @@ const BranchManagement = () => {
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full border-collapse">
+            <table className="w-full text-left border-collapse text-[13px]">
               <thead>
-                <tr className="bg-[#fafbfc] border-b border-[#f3f4f6]">
-                  <th className="text-left py-3 px-5 text-[9.5px] font-semibold text-[#9ca3af] uppercase tracking-[0.06em]">Branch Name</th>
-                  <th className="text-left py-3 px-5 text-[9.5px] font-semibold text-[#9ca3af] uppercase tracking-[0.06em]">Code</th>
-                  <th className="text-left py-3 px-5 text-[9.5px] font-semibold text-[#9ca3af] uppercase tracking-[0.06em] hidden md:table-cell">Contact</th>
-                  <th className="text-left py-3 px-5 text-[9.5px] font-semibold text-[#9ca3af] uppercase tracking-[0.06em] hidden lg:table-cell">Address</th>
-                  <th className="text-left py-3 px-5 text-[9.5px] font-semibold text-[#9ca3af] uppercase tracking-[0.06em] hidden md:table-cell">Created</th>
-                  <th className="text-right py-3 px-5 text-[9.5px] font-semibold text-[#9ca3af] uppercase tracking-[0.06em]">Actions</th>
+                <tr className="bg-[#eaf2fc] border-b border-[#d6e4f5] text-[12px] font-semibold text-[#0f2544]">
+                  <th className="py-2.5 px-4 w-28">Branch ID</th>
+                  <th className="py-2.5 px-4">Branch Name</th>
+                  <th className="py-2.5 px-4">Code</th>
+                  <th className="py-2.5 px-4 hidden md:table-cell">Contact</th>
+                  <th className="py-2.5 px-4 hidden lg:table-cell">Address</th>
+                  <th className="py-2.5 px-4 hidden md:table-cell">Created</th>
+                  <th className="py-2.5 px-4 text-right">Actions</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-[#edf3fa]">
                 {filteredBranches.map((branch) => (
-                  <tr key={branch.branch_id} className="hover:bg-[#f9fafb] border-b border-[#f5f5f5] last:border-0 transition-colors">
-                    <td className="py-3.5 px-5">
-                      <div className="flex items-center gap-3">
-                        <div className="w-8 h-8 rounded-md bg-gradient-to-br from-[#2563eb] to-[#4f46e5] flex items-center justify-center text-white font-bold text-xs flex-shrink-0">
-                          {branch.branch_name.charAt(0)}
-                        </div>
-                        <div className="font-semibold text-gray-900 text-[12.5px]">{branch.branch_name}</div>
-                      </div>
+                  <tr key={branch.branch_id} className="hover:bg-[#f4f9ff] transition-colors">
+                    <td className="py-3 px-4 font-mono font-bold text-[#0b5ed7] tabular-nums">
+                      #{branch.branch_id}
                     </td>
-                    <td className="py-3.5 px-5">
-                      <span className="px-2 py-0.5 text-[10px] font-semibold text-[#2563eb] bg-[#eff6ff] rounded-full">
+                    <td className="py-3 px-4 font-semibold text-[#0f2544]">
+                      {branch.branch_name}
+                    </td>
+                    <td className="py-3 px-4">
+                      <span className="px-2 py-0.5 text-[11px] font-mono font-semibold text-[#0b5ed7] bg-[#eef6ff] border border-[#d6e4f5] rounded">
                         {branch.branch_code}
                       </span>
                     </td>
-                    <td className="py-3.5 px-5 hidden md:table-cell">
-                      <div className="flex flex-col gap-0.5 text-[11.5px] text-gray-600">
+                    <td className="py-3 px-4 hidden md:table-cell text-xs text-[#334e6f]">
+                      <div className="space-y-0.5">
                         <div className="flex items-center gap-1.5">
-                          <Mail size={11} className="text-gray-400" />
+                          <Mail size={12} className="text-slate-400 shrink-0" />
                           <span className="truncate max-w-[180px]">{branch.email_id}</span>
                         </div>
                         <div className="flex items-center gap-1.5">
-                          <Phone size={11} className="text-gray-400" />
+                          <Phone size={12} className="text-slate-400 shrink-0" />
                           <span>{branch.phone_number}</span>
                         </div>
                       </div>
                     </td>
-                    <td className="py-3.5 px-5 hidden lg:table-cell">
-                      <div className="flex items-start gap-1.5 text-[11.5px] text-gray-600 max-w-[200px]">
-                        <MapPin size={11} className="text-gray-400 mt-0.5 flex-shrink-0" />
+                    <td className="py-3 px-4 hidden lg:table-cell text-xs text-[#334e6f]">
+                      <div className="flex items-start gap-1.5 max-w-[200px]">
+                        <MapPin size={12} className="text-slate-400 mt-0.5 shrink-0" />
                         <span className="truncate" title={branch.address || 'N/A'}>
                           {branch.address || 'N/A'}
                         </span>
                       </div>
                     </td>
-                    <td className="py-3.5 px-5 hidden md:table-cell">
-                      <div className="text-[11px] text-gray-500 font-medium">
-                        {new Date(branch.created_at).toLocaleDateString()}
-                      </div>
+                    <td className="py-3 px-4 hidden md:table-cell text-xs text-slate-500 tabular-nums">
+                      {branch.created_at ? new Date(branch.created_at).toLocaleDateString() : '—'}
                     </td>
-                    <td className="py-3.5 px-5">
+                    <td className="py-3 px-4">
                       <div className="flex gap-1 justify-end">
                         <button
+                          type="button"
                           onClick={() => openDetailsModal(branch)}
-                          className="p-1.5 text-gray-400 hover:text-[#2563eb] hover:bg-[#eff6ff] rounded-md transition-colors"
+                          className="p-1.5 text-slate-400 hover:text-[#0b5ed7] hover:bg-[#eef6ff] rounded-lg transition-colors"
                           title="View Details"
                         >
                           <Eye size={14} />
                         </button>
                         <button
+                          type="button"
                           onClick={() => openEditModal(branch)}
-                          className="p-1.5 text-gray-400 hover:text-[#2563eb] hover:bg-[#eff6ff] rounded-md transition-colors"
+                          className="p-1.5 text-slate-400 hover:text-[#0b5ed7] hover:bg-[#eef6ff] rounded-lg transition-colors"
                           title="Edit"
                         >
                           <Edit size={14} />
                         </button>
                         <button
+                          type="button"
                           onClick={() => handleDeleteBranch(branch.branch_id)}
-                          className="p-1.5 text-gray-400 hover:text-[#ef4444] hover:bg-[#fef2f2] rounded-md transition-colors"
+                          className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
                           title="Delete"
                         >
                           <Trash2 size={14} />
@@ -528,14 +541,14 @@ const BranchManagement = () => {
               <button
                 type="submit"
                 disabled={loading}
-                className="flex-1 px-4 py-2 bg-[#2563eb] hover:bg-[#1d4ed8] text-white rounded-md font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed text-sm shadow-sm shadow-blue-100"
+                className="flex-1 px-4 py-2 bg-[#1d6ce0] hover:bg-[#1458c2] text-white rounded-lg font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed text-xs"
               >
                 {loading ? 'Creating...' : 'Create Branch'}
               </button>
               <button
                 type="button"
                 onClick={() => setShowCreateModal(false)}
-                className="px-4 py-2 bg-white border border-[#f0f0f0] hover:bg-gray-50 text-gray-700 rounded-md font-medium transition-colors text-sm"
+                className="px-4 py-2 bg-white border border-[#d6e2f0] hover:bg-[#f4f9ff] text-[#334e6f] rounded-lg font-semibold transition-colors text-xs"
               >
                 Cancel
               </button>
@@ -597,14 +610,14 @@ const BranchManagement = () => {
               <button
                 type="submit"
                 disabled={loading}
-                className="flex-1 px-4 py-2 bg-[#2563eb] hover:bg-[#1d4ed8] text-white rounded-md font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed text-sm shadow-sm shadow-blue-100"
+                className="flex-1 px-4 py-2 bg-[#1d6ce0] hover:bg-[#1458c2] text-white rounded-lg font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed text-xs"
               >
                 {loading ? 'Updating...' : 'Update Branch'}
               </button>
               <button
                 type="button"
                 onClick={() => setShowEditModal(false)}
-                className="px-4 py-2 bg-white border border-[#f0f0f0] hover:bg-gray-50 text-gray-700 rounded-md font-medium transition-colors text-sm"
+                className="px-4 py-2 bg-white border border-[#d6e2f0] hover:bg-[#f4f9ff] text-[#334e6f] rounded-lg font-semibold transition-colors text-xs"
               >
                 Cancel
               </button>
@@ -617,9 +630,10 @@ const BranchManagement = () => {
       {showDetailsModal && selectedBranch && (
         <Modal onClose={() => setShowDetailsModal(false)} title="Branch Details">
           <div className="space-y-1">
+            <DetailItem icon={<Key size={14} />} label="Branch ID" value={`#${selectedBranch.branch_id}`} />
             <DetailItem icon={<Building size={14} />} label="Branch Name" value={selectedBranch.branch_name} />
             <DetailItem icon={<Key size={14} />} label="Branch Code" value={selectedBranch.branch_code} />
-            <DetailItem icon={<Building size={14} />} label="Company ID" value={selectedBranch.company_id || companyId} />
+            <DetailItem icon={<Building size={14} />} label="Company ID" value={`#${selectedBranch.company_id || companyId}`} />
             <DetailItem icon={<MapPin size={14} />} label="Address" value={selectedBranch.address || 'N/A'} />
             <DetailItem icon={<Phone size={14} />} label="Phone Number" value={selectedBranch.phone_number} />
             <DetailItem icon={<Mail size={14} />} label="Email Address" value={selectedBranch.email_id} />
@@ -627,17 +641,19 @@ const BranchManagement = () => {
           </div>
           <div className="mt-6 flex gap-2">
             <button
+              type="button"
               onClick={() => {
                 setShowDetailsModal(false);
                 openEditModal(selectedBranch);
               }}
-              className="flex-1 px-4 py-2 bg-[#2563eb] hover:bg-[#1d4ed8] text-white rounded-md font-medium transition-colors text-sm shadow-sm shadow-blue-100"
+              className="flex-1 px-4 py-2 bg-[#1d6ce0] hover:bg-[#1458c2] text-white rounded-lg font-semibold transition-colors text-xs"
             >
               Edit Branch
             </button>
             <button
+              type="button"
               onClick={() => setShowDetailsModal(false)}
-              className="px-4 py-2 bg-white border border-[#f0f0f0] hover:bg-gray-50 text-gray-700 rounded-md font-medium transition-colors text-sm"
+              className="px-4 py-2 bg-white border border-[#d6e2f0] hover:bg-[#f4f9ff] text-[#334e6f] rounded-lg font-semibold transition-colors text-xs"
             >
               Close
             </button>
@@ -662,11 +678,11 @@ const BranchManagement = () => {
 // Modal Component
 const Modal = ({ children, onClose, title }) => {
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm">
-      <div className="bg-white rounded-xl shadow-xl max-w-lg w-full max-h-[90vh] overflow-y-auto">
-        <div className="flex items-center justify-between p-5 border-b border-[#f0f0f0] sticky top-0 bg-white z-10">
-          <h2 className="text-base font-semibold text-gray-900">{title}</h2>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-900 p-1 rounded-md hover:bg-gray-100 transition-colors">
+    <div data-tectum-open-overlay="true" className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/35 backdrop-blur-xs">
+      <div className="bg-white border border-[#d6e2f0] rounded-xl shadow-xl max-w-lg w-full max-h-[90vh] overflow-y-auto">
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#e5eef8] sticky top-0 bg-white z-10">
+          <h2 className="text-[15px] font-bold text-[#0f2544]">{title}</h2>
+          <button type="button" onClick={onClose} className="text-slate-400 hover:text-[#0f2544] p-1 rounded-lg hover:bg-[#f4f9ff] transition-colors">
             <X size={18} />
           </button>
         </div>
@@ -682,20 +698,20 @@ const Modal = ({ children, onClose, title }) => {
 const Input = ({ label, icon, disabled, ...props }) => {
   return (
     <div>
-      <label className="block text-xs font-medium text-gray-700 mb-1.5">
+      <label className="block text-xs font-semibold text-[#0f2544] mb-1">
         {label}
       </label>
       <div className="relative">
         {icon && (
-          <div className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400">
+          <div className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400">
             {icon}
           </div>
         )}
         <input
           {...props}
           disabled={disabled}
-          className={`w-full ${icon ? 'pl-9' : 'pl-3'} pr-3 py-2 bg-[#f9fafb] border border-[#f3f4f6] rounded-md text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500/10 focus:border-blue-300 focus:bg-white transition-all ${
-            disabled ? 'cursor-not-allowed text-gray-500' : ''
+          className={`w-full ${icon ? 'pl-9' : 'pl-3'} pr-3 py-2 bg-[#f8fbff] border border-[#cfddef] rounded-lg text-[13px] text-[#0f2544] focus:outline-none focus:border-[#1d6ce0] focus:bg-white transition ${
+            disabled ? 'cursor-not-allowed opacity-70' : ''
           }`}
         />
       </div>
@@ -706,12 +722,12 @@ const Input = ({ label, icon, disabled, ...props }) => {
 // Detail Item Component
 const DetailItem = ({ icon, label, value }) => {
   return (
-    <div className="flex items-center justify-between py-2.5 border-b border-[#f0f0f0] last:border-0">
-      <div className="flex items-center gap-2 text-gray-500">
+    <div className="flex items-center justify-between py-2.5 border-b border-[#edf3fa] last:border-0">
+      <div className="flex items-center gap-2 text-[#5e7491]">
         {icon}
-        <span className="text-xs font-medium uppercase tracking-wider">{label}</span>
+        <span className="text-[11px] font-semibold uppercase tracking-wider">{label}</span>
       </div>
-      <p className="text-sm text-gray-900 font-medium text-right">{value}</p>
+      <p className="text-[13px] text-[#0f2544] font-semibold text-right">{value}</p>
     </div>
   );
 };

@@ -24,6 +24,7 @@ const BalanceSheet = () => {
   const { financialYears, activeFY, switchFinancialYear, getDefaultRangeForFY } = useFinancialYear();
   const navigate = useNavigate();
   const companyId = user?.company_id;
+  const branchIdParam = user?.branch_id || undefined;
   const homePath = isBranchAdmin ? '/branch-dashboard' : '/company-dashboard';
 
   const [asOnDate, setAsOnDate] = useState(() => getDefaultRangeForFY().asOnDate);
@@ -53,7 +54,8 @@ const BalanceSheet = () => {
       try {
         setStatementLoading(true);
         const res = await accountingApi.getLedgerStatement(ledger.ledger_id, {
-          company_id: companyId
+          company_id: companyId,
+          branch_id: branchIdParam
         });
         setStatementData(res.data?.data || null);
       } catch (err) {
@@ -63,7 +65,7 @@ const BalanceSheet = () => {
         setStatementLoading(false);
       }
     },
-    [companyId]
+    [companyId, branchIdParam]
   );
 
   const fetchBalanceSheet = useCallback(async () => {
@@ -72,7 +74,8 @@ const BalanceSheet = () => {
       setLoading(true);
       const res = await accountingApi.getBalanceSheet({
         company_id: companyId,
-        as_on_date: asOnDate
+        as_on_date: asOnDate,
+        branch_id: branchIdParam
       });
       setReportData(res.data?.data || null);
     } catch (err) {
@@ -81,7 +84,7 @@ const BalanceSheet = () => {
     } finally {
       setLoading(false);
     }
-  }, [companyId, asOnDate]);
+  }, [companyId, asOnDate, branchIdParam]);
 
   useEffect(() => {
     fetchBalanceSheet();
@@ -156,18 +159,21 @@ const BalanceSheet = () => {
       ...(assets.current_assets?.cash_in_hand?.ledgers || [])
     ];
 
-    const stockLedgers = [
-      {
-        ledger_id: 'rm-stock',
-        ledger_name: 'Raw material inventory',
-        amount: assets.current_assets?.stock_in_hand?.raw_material_valuation || 0
-      },
-      {
-        ledger_id: 'fg-stock',
-        ledger_name: 'Finished goods inventory',
-        amount: assets.current_assets?.stock_in_hand?.finished_goods_valuation || 0
-      }
-    ].filter((s) => parseFloat(s.amount || 0) !== 0);
+    const stockLedgers = (assets.current_assets?.stock_in_hand?.ledgers?.length
+      ? assets.current_assets.stock_in_hand.ledgers
+      : [
+          {
+            ledger_id: 'rm-stock',
+            ledger_name: 'Raw material inventory',
+            amount: assets.current_assets?.stock_in_hand?.raw_material_valuation || 0
+          },
+          {
+            ledger_id: 'fg-stock',
+            ledger_name: 'Finished goods inventory',
+            amount: assets.current_assets?.stock_in_hand?.finished_goods_valuation || 0
+          }
+        ]
+    ).filter((s) => parseFloat(s.amount || 0) !== 0);
 
     const rows = [
       {

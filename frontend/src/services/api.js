@@ -339,6 +339,9 @@ export const accounting = {
   getTallyImportSchema: (params) => api.get('/accounting/tally-imports/schema', { params }),
   getTallyImportHistory: (params) => api.get('/accounting/tally-imports/history', { params }),
   getTallyImportById: (importId, params) => api.get(`/accounting/tally-imports/history/${importId}`, { params }),
+  getXmlMappingProfiles: (params) => api.get('/accounting/tally-imports/mapping-profiles', { params }),
+  saveXmlMappingProfile: (data) => api.post('/accounting/tally-imports/mapping-profiles', data),
+  deleteXmlMappingProfile: (profileId, params) => api.delete(`/accounting/tally-imports/mapping-profiles/${profileId}`, { params }),
   previewTallyXml: (payload) => {
     if (payload instanceof FormData) {
       return api.post('/accounting/tally-imports/preview', payload, {

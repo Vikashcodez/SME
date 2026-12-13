@@ -16,7 +16,8 @@ import {
     getGroupLedgers,
     getGroupSummary,
     recalculateLedgerBalanceCentral,
-    reconcileCompanyLedgerBalances
+    reconcileCompanyLedgerBalances,
+    resolvePeriodStockValuation
 } from '../services/AccountingBalanceService.js';
 import {
     enrichLedgersWithAncestry,
@@ -35,6 +36,14 @@ export const recalculateLedgerBalance = async (client, ledgerId, companyId) => {
     return recalculateLedgerBalanceCentral(client, ledgerId, companyId);
 };
 
+// Helper: Resolve strict tenant branch scope (locked for branch users, optional filter for Company Admin)
+const resolveBranchScope = (req) => {
+    if (req.scopeBranchId) return Number(req.scopeBranchId);
+    if (req.user?.branch_id) return Number(req.user.branch_id);
+    const raw = req.query?.branch_id ?? req.body?.branch_id ?? null;
+    return raw ? Number(raw) : null;
+};
+
 // Helper: Generate voucher number
 const generateVoucherNumber = async (client, companyId, branchId, voucherCode) => {
     const year = new Date().getFullYear();
@@ -50,56 +59,63 @@ const generateVoucherNumber = async (client, companyId, branchId, voucherCode) =
 export const getChartOfAccounts = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = resolveBranchScope(req);
         if (!companyId) {
             return res.status(400).json({ success: false, message: 'Company ID is required' });
         }
 
-        // Fetch all active groups (plus any legacy groups holding balances)
+        // Fetch all active groups (predefined company templates + strictly branch-scoped custom groups)
         const groupsRes = await pool.query(`
             SELECT * FROM account_groups 
             WHERE (company_id = $1 OR company_id IS NULL)
+              AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)
               AND COALESCE(is_active, TRUE) = TRUE
             ORDER BY nature, group_name ASC
-        `, [companyId]);
-
-        // Fetch all ledgers (including reserved Primary ledgers with group_id IS NULL)
-        let ledgersRes = await pool.query(`
-            SELECT l.*, COALESCE(ag.group_name, 'Primary') AS group_name,
-                   COALESCE(ag.nature, 'LIABILITY') AS nature,
-                   COALESCE(ag.group_code, 'PRIMARY') AS group_code,
-                   ag.system_group_code
-            FROM ledgers l
-            LEFT JOIN account_groups ag ON l.group_id = ag.group_id
-            WHERE l.company_id = $1
-            ORDER BY l.ledger_name ASC
-        `, [companyId]);
+        `, [companyId, branchId]);
 
         // Real-time physical inventory valuation
         const stockRawRes = await pool.query(`
             SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val
-            FROM raw_material_inventory WHERE company_id = $1 AND available_quantity > 0
-        `, [companyId]);
+            FROM raw_material_inventory WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id = $2::BIGINT) AND available_quantity > 0
+        `, [companyId, branchId]);
         const stockFgRes = await pool.query(`
             SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val
-            FROM product_inventory WHERE company_id = $1 AND available_quantity > 0
-        `, [companyId]);
+            FROM product_inventory WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id = $2::BIGINT) AND available_quantity > 0
+        `, [companyId, branchId]);
         const rawStockVal = parseFloat(stockRawRes.rows[0]?.val || 0);
         const fgStockVal = parseFloat(stockFgRes.rows[0]?.val || 0);
 
         const balanceBundle = await getCompanyLedgerBalances(pool, companyId, {
+            branchId,
             includeInactive: true,
             includeReserved: true,
             nominalScopeFromFyStart: false
         });
+        const stockValuation = await resolvePeriodStockValuation(pool, companyId, {
+            branchId,
+            balanceBundle
+        });
+        const manualValByLedgerId = new Map(
+            (stockValuation.closing_stock_ledgers || [])
+                .filter((s) => s.source_type === 'MANUAL_STOCK_VALUATION')
+                .map((s) => [String(s.ledger_id), Number(s.amount || 0)])
+        );
+
         const finalLedgers = balanceBundle.ledgers.map(ledger => {
             if (ledger.capabilities?.is_stock || ['GRP-STOCK', 'STOCK_IN_HAND'].includes(ledger.group_code)) {
                 let stockVal = ledger.closing_balance;
-                if (ledger.ledger_code === 'LED-STOCK-RAW') {
+                if (manualValByLedgerId.has(String(ledger.ledger_id))) {
+                    stockVal = manualValByLedgerId.get(String(ledger.ledger_id));
+                } else if (ledger.ledger_code === 'LED-STOCK-RAW') {
                     stockVal = rawStockVal;
                 } else if (ledger.ledger_code === 'LED-STOCK-FG') {
                     stockVal = fgStockVal;
                 }
-                return { ...ledger, current_balance: Math.abs(stockVal).toFixed(2), current_balance_type: 'DR' };
+                return {
+                    ...ledger,
+                    current_balance: Math.abs(stockVal).toFixed(2),
+                    current_balance_type: stockVal < 0 ? 'CR' : 'DR'
+                };
             }
             return {
                 ...ledger,
@@ -129,7 +145,8 @@ export const getAccountGroups = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Company ID is required' });
         }
         const includeInactive = req.query.include_inactive === 'true';
-        const rows = await getCompanyGroupsHierarchy(pool, companyId, { includeInactive });
+        const branchId = resolveBranchScope(req);
+        const rows = await getCompanyGroupsHierarchy(pool, companyId, { includeInactive, branchId });
         return res.json({ success: true, count: rows.length, data: rows });
     } catch (error) {
         console.error('Error in getAccountGroups:', error);
@@ -186,7 +203,21 @@ export const getAccountGroupSummary = async (req, res) => {
         const groupId = req.params.group_id || req.query.group_id || null;
         const fromDate = req.query.from_date || null;
         const toDate = req.query.to_date || null;
-        const summary = await getGroupSummary(pool, companyId, { groupId, fromDate, toDate });
+        const asOnDate = req.query.as_on_date || null;
+        const financialYearId = req.query.financial_year_id || null;
+        const branchId = resolveBranchScope(req);
+        const includeDescendants = req.query.include_descendants === undefined
+            ? null
+            : req.query.include_descendants === 'true';
+        const summary = await getGroupSummary(pool, companyId, {
+            groupId,
+            fromDate,
+            toDate,
+            asOnDate,
+            financialYearId,
+            branchId,
+            includeDescendants
+        });
         return res.json({ success: true, data: summary });
     } catch (error) {
         console.error('Error in getAccountGroupSummary:', error);
@@ -199,17 +230,46 @@ export const getAccountGroupById = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
         const { group_id } = req.params;
-        const includeDescendants = req.query.include_descendants !== 'false';
+        const includeDescendants = req.query.include_descendants === 'true'
+            ? true
+            : req.query.include_descendants === 'false'
+            ? false
+            : null;
         const fromDate = req.query.from_date || null;
         const toDate = req.query.to_date || null;
-        const summary = await getGroupSummary(pool, companyId, { groupId: group_id, fromDate, toDate });
-        const ledgerBundle = await getGroupLedgers(pool, companyId, group_id, { includeDescendants, fromDate, toDate });
+        const asOnDate = req.query.as_on_date || null;
+        const financialYearId = req.query.financial_year_id || null;
+        const branchId = resolveBranchScope(req);
+        if (branchId) {
+            const grpCheck = await pool.query(`SELECT branch_id FROM account_groups WHERE group_id = $1 AND company_id = $2`, [group_id, companyId]);
+            if (grpCheck.rows[0]?.branch_id && Number(grpCheck.rows[0].branch_id) !== branchId) {
+                return res.status(403).json({ success: false, message: 'Access denied: group belongs to another branch.' });
+            }
+        }
+        const summary = await getGroupSummary(pool, companyId, {
+            groupId: group_id,
+            fromDate,
+            toDate,
+            asOnDate,
+            financialYearId,
+            branchId,
+            includeDescendants: includeDescendants === null ? false : includeDescendants
+        });
+        const ledgerBundle = await getGroupLedgers(pool, companyId, group_id, {
+            includeDescendants: includeDescendants === null ? true : includeDescendants,
+            fromDate,
+            toDate,
+            asOnDate,
+            financialYearId,
+            branchId
+        });
         return res.json({
             success: true,
             data: {
                 ...summary,
+                direct_ledgers: summary.ledgers,
                 classification: ledgerBundle.classification,
-                ledgers: ledgerBundle.ledgers
+                ledgers: includeDescendants === false ? summary.ledgers : ledgerBundle.ledgers
             }
         });
     } catch (error) {
@@ -227,7 +287,10 @@ export const getAccountGroupLedgers = async (req, res) => {
         const data = await getGroupLedgers(pool, companyId, group_id, {
             includeDescendants,
             fromDate: req.query.from_date || null,
-            toDate: req.query.to_date || null
+            toDate: req.query.to_date || null,
+            asOnDate: req.query.as_on_date || null,
+            financialYearId: req.query.financial_year_id || null,
+            branchId: resolveBranchScope(req)
         });
         return res.json({ success: true, data });
     } catch (error) {
@@ -248,26 +311,28 @@ export const createAccountGroup = async (req, res) => {
             return res.status(403).json({ success: false, message: 'Permission denied to create accounting groups.' });
         }
 
+        const branchId = resolveBranchScope(req);
         await client.query('BEGIN');
-        const prepared = await validateAndPrepareGroupInput(client, companyId, req.body);
+        const prepared = await validateAndPrepareGroupInput(client, companyId, { ...req.body, branch_id: branchId });
 
         const result = await client.query(`
             INSERT INTO account_groups (
-                company_id, parent_group_id, group_name, alias, group_code,
+                company_id, branch_id, parent_group_id, group_name, alias, group_code,
                 nature, is_equity_classification, report_type, normal_balance,
                 affects_gross_profit, is_sub_ledger, net_balance_reporting,
                 used_for_calculation, purchase_allocation_method,
                 is_system_group, is_system_protected, is_active, created_by
             ) VALUES (
-                $1, $2, $3, $4, $5,
-                $6, $7, $8, $9,
-                $10, $11, $12,
-                $13, $14,
-                FALSE, FALSE, TRUE, NULL
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $9, $10,
+                $11, $12, $13,
+                $14, $15,
+                FALSE, FALSE, TRUE, $16
             )
             RETURNING *
         `, [
             companyId,
+            prepared.branch_id ?? null,
             prepared.parent_group_id,
             prepared.group_name,
             prepared.alias,
@@ -280,7 +345,8 @@ export const createAccountGroup = async (req, res) => {
             prepared.is_sub_ledger,
             prepared.net_balance_reporting,
             prepared.used_for_calculation,
-            prepared.purchase_allocation_method
+            prepared.purchase_allocation_method,
+            req.user?.employee_id || null
         ]);
 
         const created = result.rows[0];
@@ -341,6 +407,14 @@ export const updateAccountGroup = async (req, res) => {
         }
 
         await client.query('BEGIN');
+        const branchId = resolveBranchScope(req);
+        if (branchId) {
+            const ownCheck = await client.query(`SELECT branch_id FROM account_groups WHERE group_id = $1 AND company_id = $2`, [group_id, companyId]);
+            if (ownCheck.rows[0] && String(ownCheck.rows[0].branch_id || '') !== String(branchId)) {
+                await client.query('ROLLBACK');
+                return res.status(403).json({ success: false, message: 'Access denied: cannot alter a group outside your branch.' });
+            }
+        }
         const impact = await getGroupAlterImpact(client, companyId, group_id, req.body);
 
         if (impact.incompatible_ledgers.length > 0) {
@@ -460,7 +534,15 @@ export const deleteAccountGroup = async (req, res) => {
             return res.status(403).json({ success: false, message: 'Permission denied to delete accounting groups.' });
         }
 
+        const branchId = resolveBranchScope(req);
         await client.query('BEGIN');
+        if (branchId) {
+            const ownCheck = await client.query(`SELECT branch_id FROM account_groups WHERE group_id = $1 AND company_id = $2`, [group_id, companyId]);
+            if (ownCheck.rows[0] && String(ownCheck.rows[0].branch_id || '') !== String(branchId)) {
+                await client.query('ROLLBACK');
+                return res.status(403).json({ success: false, message: 'Access denied: cannot delete a group outside your branch.' });
+            }
+        }
         const group = await validateGroupDeletion(client, companyId, group_id);
         await client.query(`DELETE FROM account_groups WHERE group_id = $1 AND company_id = $2`, [group_id, companyId]);
         await recordAccountingAudit(client, {
@@ -639,6 +721,7 @@ export const bulkUpdateAccountGroups = async (req, res) => {
 export const getLedgers = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = resolveBranchScope(req);
         const groupId = req.query.group_id;
         const groupCode = req.query.group_code;
         const nature = req.query.nature ? String(req.query.nature).trim().toUpperCase() : null;
@@ -660,25 +743,26 @@ export const getLedgers = async (req, res) => {
                     SELECT COUNT(*)::INT 
                     FROM voucher_lines vl 
                     JOIN vouchers v ON vl.voucher_id = v.voucher_id 
-                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE
+                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
                 ), 0) AS total_transactions,
                 COALESCE((
                     SELECT SUM(vl.debit_amount)::NUMERIC(16,2)
                     FROM voucher_lines vl 
                     JOIN vouchers v ON vl.voucher_id = v.voucher_id 
-                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE
+                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
                 ), 0) AS total_debit,
                 COALESCE((
                     SELECT SUM(vl.credit_amount)::NUMERIC(16,2)
                     FROM voucher_lines vl 
                     JOIN vouchers v ON vl.voucher_id = v.voucher_id 
-                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE
+                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
                 ), 0) AS total_credit
             FROM ledgers l
             LEFT JOIN account_groups ag ON l.group_id = ag.group_id
             WHERE l.company_id = $1
+              AND ($2::BIGINT IS NULL OR l.branch_id = $2::BIGINT)
         `;
-        const params = [companyId];
+        const params = [companyId, branchId];
 
         if (Array.isArray(targetGroupIds)) {
             if (targetGroupIds.length === 0) {
@@ -699,7 +783,7 @@ export const getLedgers = async (req, res) => {
         query += ` ORDER BY l.ledger_name ASC`;
 
         const result = await pool.query(query, params);
-        const enriched = await enrichLedgersWithAncestry(pool, companyId, result.rows);
+        const enriched = await enrichLedgersWithAncestry(pool, companyId, result.rows, branchId);
 
         let rows = enriched.map(l => {
             const computed = computeSignedLedgerBalance({
@@ -736,6 +820,7 @@ export const getLedgerById = async (req, res) => {
     try {
         const { ledger_id } = req.params;
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = resolveBranchScope(req);
 
         const result = await pool.query(`
             SELECT l.*, COALESCE(ag.group_name, 'Primary') AS group_name,
@@ -746,30 +831,31 @@ export const getLedgerById = async (req, res) => {
                     SELECT COUNT(*)::INT 
                     FROM voucher_lines vl 
                     JOIN vouchers v ON vl.voucher_id = v.voucher_id 
-                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE
+                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND ($3::BIGINT IS NULL OR v.branch_id = $3::BIGINT)
                 ), 0) AS total_transactions,
                 COALESCE((
                     SELECT SUM(vl.debit_amount)::NUMERIC(16,2)
                     FROM voucher_lines vl 
                     JOIN vouchers v ON vl.voucher_id = v.voucher_id 
-                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE
+                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND ($3::BIGINT IS NULL OR v.branch_id = $3::BIGINT)
                 ), 0) AS total_debit,
                 COALESCE((
                     SELECT SUM(vl.credit_amount)::NUMERIC(16,2)
                     FROM voucher_lines vl 
                     JOIN vouchers v ON vl.voucher_id = v.voucher_id 
-                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE
+                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND ($3::BIGINT IS NULL OR v.branch_id = $3::BIGINT)
                 ), 0) AS total_credit
             FROM ledgers l
             LEFT JOIN account_groups ag ON l.group_id = ag.group_id
             WHERE l.ledger_id = $1 AND l.company_id = $2
-        `, [ledger_id, companyId]);
+              AND ($3::BIGINT IS NULL OR l.branch_id = $3::BIGINT)
+        `, [ledger_id, companyId, branchId]);
 
         if (result.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Ledger not found.' });
         }
 
-        const [l] = await enrichLedgersWithAncestry(pool, companyId, result.rows);
+        const [l] = await enrichLedgersWithAncestry(pool, companyId, result.rows, branchId);
         const computed = computeSignedLedgerBalance({
             openingBalance: l.opening_balance,
             openingBalanceType: l.opening_balance_type,
@@ -804,14 +890,15 @@ export const createLedger = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Company ID is required' });
         }
 
+        const branchId = resolveBranchScope(req);
         await client.query('BEGIN');
-        const prepared = await validateAndPrepareLedgerInput(client, companyId, req.body, null);
+        const prepared = await validateAndPrepareLedgerInput(client, companyId, { ...req.body, branch_id: branchId }, null);
         const { sanitized, syncBankAccount } = prepared;
         const opDate = sanitized.opening_balance_date || new Date().toISOString().split('T')[0];
 
         const result = await client.query(`
             INSERT INTO ledgers (
-                company_id, group_id, ledger_name, alias, ledger_code, currency_code,
+                company_id, branch_id, group_id, ledger_name, alias, ledger_code, currency_code,
                 opening_balance, opening_balance_type, opening_balance_date, notes,
                 current_balance, current_balance_type,
                 maintain_bill_by_bill, default_credit_period_days, credit_limit,
@@ -819,16 +906,17 @@ export const createLedger = async (req, res) => {
                 mailing_details, banking_details, tax_details,
                 created_by, updated_by, is_active, is_system_defined
             ) VALUES (
-                $1, $2, $3, $4, $5, 'INR',
-                $6, $7, $8, $9,
-                $6, $7,
-                $10, $11, $12,
-                $13, $14, $15,
-                $16, $17, $18,
-                $19, $19, $20, FALSE
+                $1, $2, $3, $4, $5, $6, 'INR',
+                $7, $8, $9, $10,
+                $7, $8,
+                $11, $12, $13,
+                $14, $15, $16,
+                $17, $18, $19,
+                $20, $20, $21, FALSE
             ) RETURNING *
         `, [
             companyId,
+            sanitized.branch_id ?? null,
             sanitized.group_id,
             sanitized.ledger_name,
             sanitized.alias,
@@ -944,8 +1032,9 @@ export const updateLedger = async (req, res) => {
             FROM ledgers l
             LEFT JOIN account_groups ag ON l.group_id = ag.group_id
             WHERE l.ledger_id = $1 AND l.company_id = $2
+              AND ($3::BIGINT IS NULL OR l.branch_id = $3::BIGINT)
             FOR UPDATE OF l
-        `, [ledger_id, companyId]);
+        `, [ledger_id, companyId, resolveBranchScope(req)]);
         if (existingRes.rows.length === 0) {
             await client.query('ROLLBACK');
             return res.status(404).json({ success: false, message: 'Ledger not found.' });
@@ -1101,8 +1190,8 @@ export const deleteLedger = async (req, res) => {
 
         await client.query('BEGIN');
         const ledRes = await client.query(
-            `SELECT * FROM ledgers WHERE ledger_id = $1 AND company_id = $2 FOR UPDATE`,
-            [ledger_id, companyId]
+            `SELECT * FROM ledgers WHERE ledger_id = $1 AND company_id = $2 AND ($3::BIGINT IS NULL OR branch_id = $3::BIGINT) FOR UPDATE`,
+            [ledger_id, companyId, resolveBranchScope(req)]
         );
         if (ledRes.rows.length === 0) {
             await client.query('ROLLBACK');
@@ -1186,6 +1275,7 @@ export const deleteLedger = async (req, res) => {
 export const getBankAccounts = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = resolveBranchScope(req);
         if (!companyId) {
             return res.status(400).json({ success: false, message: 'Company ID is required' });
         }
@@ -1219,9 +1309,10 @@ export const getBankAccounts = async (req, res) => {
             LEFT JOIN bank_accounts ba ON ba.ledger_id = l.ledger_id AND ba.company_id = l.company_id
             WHERE l.company_id = $1 
               AND l.group_id = ANY($2::BIGINT[])
+              AND ($3::BIGINT IS NULL OR l.branch_id = $3::BIGINT)
               AND l.is_active = TRUE
             ORDER BY (ba.bank_account_id IS NOT NULL) DESC, COALESCE(ba.bank_name, l.ledger_name) ASC
-        `, [companyId, bankGroupIds]);
+        `, [companyId, bankGroupIds, branchId]);
 
         return res.json({ success: true, data: result.rows });
     } catch (error) {
@@ -1245,6 +1336,7 @@ export const createBankAccount = async (req, res) => {
             opening_balance_type = 'DR'
         } = req.body;
         const companyId = req.scopeCompanyId || req.body.company_id || req.user?.company_id;
+        const branchId = resolveBranchScope(req);
         const balance = Number(opening_balance);
 
         if (!companyId || !bank_name?.trim() || !account_number?.trim() || !ifsc_code?.trim()) {
@@ -1271,6 +1363,7 @@ export const createBankAccount = async (req, res) => {
         const groupResult = await client.query(
             `SELECT group_id FROM account_groups
              WHERE company_id = $1
+               AND (branch_id IS NULL OR ($3::BIGINT IS NOT NULL AND branch_id = $3::BIGINT))
                AND COALESCE(is_active, TRUE) = TRUE
                AND (
                    system_group_code = $2
@@ -1279,7 +1372,7 @@ export const createBankAccount = async (req, res) => {
                )
              ORDER BY (system_group_code = $2) DESC
              LIMIT 1`,
-            [companyId, groupCode]
+            [companyId, groupCode, branchId]
         );
         if (groupResult.rows.length === 0) {
             await client.query('ROLLBACK');
@@ -1290,11 +1383,11 @@ export const createBankAccount = async (req, res) => {
         const ledgerCode = `LED-BANK-${Date.now().toString().slice(-8)}`;
         const ledgerResult = await client.query(`
             INSERT INTO ledgers (
-                company_id, group_id, ledger_name, ledger_code, opening_balance,
+                company_id, branch_id, group_id, ledger_name, ledger_code, opening_balance,
                 opening_balance_type, current_balance, current_balance_type, tax_type, is_active
-            ) VALUES ($1, $2, $3, $4, $5, $6, $5, $6, 'NONE', TRUE)
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $6, $7, 'NONE', TRUE)
             RETURNING *
-        `, [companyId, groupResult.rows[0].group_id, ledgerName, ledgerCode, balance, effectiveOpeningType]);
+        `, [companyId, branchId, groupResult.rows[0].group_id, ledgerName, ledgerCode, balance, effectiveOpeningType]);
 
         const bankResult = await client.query(`
             INSERT INTO bank_accounts (
@@ -1336,7 +1429,8 @@ export const getLedgerStatement = async (req, res) => {
     try {
         const { ledger_id } = req.params;
         const { from_date, to_date, voucher_type, financial_year_id } = req.query;
-        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = resolveBranchScope(req);
 
         // Fetch ledger basic info (LEFT JOIN supports reserved Primary ledgers with group_id IS NULL)
         const ledgerRes = await pool.query(`
@@ -1344,7 +1438,8 @@ export const getLedgerStatement = async (req, res) => {
             FROM ledgers l
             LEFT JOIN account_groups ag ON l.group_id = ag.group_id
             WHERE l.ledger_id = $1 AND l.company_id = $2
-        `, [ledger_id, companyId]);
+              AND ($3::BIGINT IS NULL OR l.branch_id = $3::BIGINT)
+        `, [ledger_id, companyId, branchId]);
 
         if (ledgerRes.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Ledger not found' });
@@ -1379,8 +1474,9 @@ export const getLedgerStatement = async (req, res) => {
                 JOIN vouchers v ON vl.voucher_id = v.voucher_id
                 WHERE vl.ledger_id = $1 AND v.company_id = $2
                   AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
+                  AND ($4::BIGINT IS NULL OR v.branch_id = $4::BIGINT)
                   AND v.voucher_date < $3
-            `, [ledger_id, companyId, effectiveFromDate]);
+            `, [ledger_id, companyId, effectiveFromDate, branchId]);
 
             priorDr = parseFloat(priorRes.rows[0].prior_dr) || 0;
             priorCr = parseFloat(priorRes.rows[0].prior_cr) || 0;
@@ -1423,8 +1519,9 @@ export const getLedgerStatement = async (req, res) => {
             JOIN voucher_types vt ON v.voucher_type_id = vt.voucher_type_id
             WHERE vl.ledger_id = $1 AND v.company_id = $2
               AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
+              AND ($3::BIGINT IS NULL OR v.branch_id = $3::BIGINT)
         `;
-        const params = [ledger_id, companyId];
+        const params = [ledger_id, companyId, branchId];
 
         if (effectiveFromDate) {
             params.push(effectiveFromDate);
@@ -1504,10 +1601,11 @@ export const getLedgerStatement = async (req, res) => {
 export const getEligibleVoucherLedgers = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = resolveBranchScope(req);
         const voucherType = req.query.voucher_type || req.query.voucher_type_code || 'JOURNAL';
         const role = req.query.role || 'ANY';
         const search = req.query.search || '';
-        const ledgers = await getEligibleLedgersForVoucher(pool, companyId, { voucherType, role, search });
+        const ledgers = await getEligibleLedgersForVoucher(pool, companyId, { voucherType, role, search, branchId });
         return res.json({ success: true, count: ledgers.length, data: ledgers });
     } catch (error) {
         return res.status(error.statusCode || 500).json({ success: false, message: error.message });
@@ -1534,7 +1632,7 @@ export const createVoucher = async (req, res) => {
 
         const idempotencyKey = (req.body.idempotency_key || req.headers['x-idempotency-key'] || '').toString().trim() || null;
         const companyId = req.scopeCompanyId || req.body.company_id || req.user?.company_id;
-        const branchId = req.body.branch_id || req.user?.branch_id || null;
+        const branchId = resolveBranchScope(req);
         let createdBy = req.user?.employee_id || null;
         if (createdBy) {
             const empCheck = await client.query('SELECT employee_id FROM employees WHERE employee_id = $1 LIMIT 1', [createdBy]);
@@ -1590,13 +1688,14 @@ export const createVoucher = async (req, res) => {
         const voucherTypeId = matchedVoucherType.voucher_type_id;
         const sourceModule = req.body?.source_module || 'MANUAL';
 
-        // Group-aware validation (double-entry exact balance, ancestry eligibility, reserved P&L guard, bill allocations)
+        // Group-aware validation (double-entry exact balance, ancestry eligibility, reserved P&L guard, branch ownership, bill allocations)
         await validateVoucherPayload(client, companyId, {
             voucherTypeCode: matchedVoucherType.base_category || matchedVoucherType.voucher_type_code,
             lines,
             billAllocations: bill_allocations,
             sourceModule,
-            originalVoucherId: original_voucher_id ? Number(original_voucher_id) : null
+            originalVoucherId: original_voucher_id ? Number(original_voucher_id) : null,
+            branchId
         });
 
         const shouldPost = !Boolean(is_draft);
@@ -1714,6 +1813,7 @@ export const createVoucher = async (req, res) => {
 export const getVouchers = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = resolveBranchScope(req);
         const voucherType = req.query.voucher_type;
         const fromDate = req.query.from_date;
         const toDate = req.query.to_date;
@@ -1729,8 +1829,9 @@ export const getVouchers = async (req, res) => {
             JOIN voucher_types vt ON v.voucher_type_id = vt.voucher_type_id
             LEFT JOIN employees e ON v.created_by = e.employee_id
             WHERE v.company_id = $1
+              AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
         `;
-        const params = [companyId];
+        const params = [companyId, branchId];
 
         if (voucherType) {
             const cleanVT = voucherType.trim().toUpperCase();
@@ -1770,7 +1871,8 @@ export const getVouchers = async (req, res) => {
 export const getVoucherById = async (req, res) => {
     try {
         const { id } = req.params;
-        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = resolveBranchScope(req);
         const vRes = await pool.query(`
             SELECT 
                 v.*,
@@ -1781,7 +1883,8 @@ export const getVoucherById = async (req, res) => {
             JOIN voucher_types vt ON v.voucher_type_id = vt.voucher_type_id
             LEFT JOIN employees e ON v.created_by = e.employee_id
             WHERE v.voucher_id = $1 AND v.company_id = $2
-        `, [id, companyId]);
+              AND ($3::BIGINT IS NULL OR v.branch_id = $3::BIGINT)
+        `, [id, companyId, branchId]);
 
         if (vRes.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Voucher not found' });
@@ -1836,14 +1939,16 @@ export const updateVoucher = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Company ID is required' });
         }
 
-        // Fetch existing voucher + voucher type metadata
+        // Fetch existing voucher + voucher type metadata (enforcing branch isolation)
+        const branchId = resolveBranchScope(req);
         const vRes = await client.query(
             `SELECT v.*, vt.voucher_type_code, vt.base_category
              FROM vouchers v
              JOIN voucher_types vt ON vt.voucher_type_id = v.voucher_type_id
              WHERE v.voucher_id = $1 AND v.company_id = $2
+               AND ($3::BIGINT IS NULL OR v.branch_id = $3::BIGINT)
              FOR UPDATE OF v`,
-            [id, companyId]
+            [id, companyId, branchId]
         );
         if (vRes.rows.length === 0) {
             await client.query('ROLLBACK');
@@ -1874,7 +1979,8 @@ export const updateVoucher = async (req, res) => {
             billAllocations: req.body.bill_allocations || [],
             sourceModule: existingVoucher.source_module || 'MANUAL',
             originalVoucherId: existingVoucher.original_voucher_id || null,
-            existingVoucherId: Number(id)
+            existingVoucherId: Number(id),
+            branchId: existingVoucher.branch_id || branchId
         });
 
         // Collect existing ledger IDs to recalculate later
@@ -1966,9 +2072,10 @@ export const deleteVoucher = async (req, res) => {
         const { id } = req.params;
         const companyId = req.scopeCompanyId || req.user?.company_id;
 
+        const branchId = resolveBranchScope(req);
         const vRes = await client.query(
-            `SELECT * FROM vouchers WHERE voucher_id = $1 AND company_id = $2 FOR UPDATE`,
-            [id, companyId]
+            `SELECT * FROM vouchers WHERE voucher_id = $1 AND company_id = $2 AND ($3::BIGINT IS NULL OR branch_id = $3::BIGINT) FOR UPDATE`,
+            [id, companyId, branchId]
         );
         if (vRes.rows.length === 0) {
             await client.query('ROLLBACK');
@@ -2033,11 +2140,15 @@ export const getTrialBalance = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
         const asOnDate = req.query.as_on_date || new Date().toISOString().split('T')[0];
+        const fromDate = req.query.from_date || null;
+        const toDate = req.query.to_date || null;
         const financialYearId = req.query.financial_year_id || null;
-        const branchId = req.query.branch_id || null;
+        const branchId = resolveBranchScope(req);
 
         const bundle = await getRecursiveGroupBalances(pool, companyId, {
             asOnDate,
+            fromDate,
+            toDate,
             financialYearId,
             branchId,
             includeInactive: true
@@ -2159,6 +2270,7 @@ export const getTrialBalance = async (req, res) => {
                 totals: {
                     total_opening_debit: totalOpeningDebit.toFixed(2),
                     total_opening_credit: totalOpeningCredit.toFixed(2),
+                    opening_balances_excluded: Boolean(bundle.opening_balances_excluded),
                     opening_difference: Math.abs(rawOpeningDiff).toFixed(2),
                     has_opening_difference: hasOpeningDiff,
                     opening_difference_side: openingDiffSide,
@@ -2193,7 +2305,8 @@ export const getTrialBalance = async (req, res) => {
 // 11. Day Book (Daily Chronological Voucher Register)
 export const getDayBook = async (req, res) => {
     try {
-        const companyId = req.query.company_id || req.user?.company_id;
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = resolveBranchScope(req);
         const date = req.query.date;
         const financialYearId = req.query.financial_year_id;
         let fromDate = req.query.from_date || date || null;
@@ -2244,10 +2357,11 @@ export const getDayBook = async (req, res) => {
             WHERE v.company_id = $1
               AND v.is_posted = TRUE
               AND COALESCE(v.is_cancelled, FALSE) = FALSE
+              AND ($4::BIGINT IS NULL OR v.branch_id = $4::BIGINT)
               AND v.voucher_date >= $2
               AND v.voucher_date <= $3
         `;
-        const params = [companyId, fromDate, toDate];
+        const params = [companyId, fromDate, toDate, branchId];
 
         if (voucherType) {
             const cleanVT = voucherType.trim().toUpperCase();
@@ -2280,11 +2394,12 @@ export const getDayBook = async (req, res) => {
                 FROM ledgers l
                 WHERE l.company_id = $1
                   AND l.group_id = ANY($2::BIGINT[])
+                  AND ($3::BIGINT IS NULL OR l.branch_id = $3::BIGINT)
                   AND l.is_active = TRUE
-            `, [companyId, cashBankGroupIds])
+            `, [companyId, cashBankGroupIds, branchId])
             : { rows: [{ opening_cash: 0 }] };
 
-        const cashMovementParams = [companyId, toDate, cashBankGroupIds || []];
+        const cashMovementParams = [companyId, toDate, cashBankGroupIds || [], branchId];
         let cashMovementQuery = cashBankGroupIds?.length
             ? `
                 SELECT TO_CHAR(v.voucher_date, 'YYYY-MM-DD') AS voucher_date,
@@ -2295,6 +2410,7 @@ export const getDayBook = async (req, res) => {
                 WHERE v.company_id = $1
                   AND v.is_posted = TRUE
                   AND COALESCE(v.is_cancelled, FALSE) = FALSE
+                  AND ($4::BIGINT IS NULL OR v.branch_id = $4::BIGINT)
                   AND v.voucher_date <= $2
                   AND l.group_id = ANY($3::BIGINT[])
             `
@@ -2428,41 +2544,45 @@ export const getDayBook = async (req, res) => {
 // 12. Profit & Loss Account (Trading & P&L Statement)
 export const getProfitAndLoss = async (req, res) => {
     try {
-        const companyId = req.query.company_id || req.user?.company_id;
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = resolveBranchScope(req);
+        const financialYearId = req.query.financial_year_id || null;
         const today = new Date();
         const fiscalYearStart = today.getMonth() >= 3 ? today.getFullYear() : today.getFullYear() - 1;
         const fromDate = req.query.from_date || `${fiscalYearStart}-04-01`;
         const toDate = req.query.to_date || today.toISOString().split('T')[0];
 
-        // 1. Real-Time Physical Closing Stock Valuation + Opening Stock across Stock-in-hand ancestry
-        const [rawStockValRes, fgStockValRes, stockGroupIds, balanceBundle, taxGroupIds] = await Promise.all([
-            pool.query(`SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val FROM raw_material_inventory WHERE company_id = $1 AND available_quantity > 0`, [companyId]),
-            pool.query(`SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val FROM product_inventory WHERE company_id = $1 AND available_quantity > 0`, [companyId]),
-            resolveFilterGroupIds(pool, companyId, { groupCode: 'STOCK_IN_HAND' }),
+        // 1. Authoritative Ledger Balances (FY-scoped for nominal accounts) + Tax Group IDs
+        const [balanceBundle, taxGroupIds] = await Promise.all([
             getCompanyLedgerBalances(pool, companyId, {
+                financialYearId,
                 fromDate,
                 toDate,
-                nominalScopeFromFyStart: false,
+                branchId,
+                nominalScopeFromFyStart: true,
                 includeInactive: true,
                 includeReserved: false
             }),
             resolveFilterGroupIds(pool, companyId, { groupCode: 'DUTIES_TAXES' })
         ]);
 
-        const rawVal = parseFloat(rawStockValRes.rows[0]?.val || 0) || 0;
-        const fgVal = parseFloat(fgStockValRes.rows[0]?.val || 0) || 0;
-        const closingStock = +(rawVal + fgVal).toFixed(2);
+        // 2. Authoritative Period Opening & Closing Stock Valuation (Integrated Inventory + Dated Stock Valuations)
+        const stockVal = await resolvePeriodStockValuation(pool, companyId, {
+            financialYearId,
+            fromDate,
+            toDate,
+            branchId,
+            balanceBundle
+        });
+        const rawVal = stockVal.raw_materials;
+        const fgVal = stockVal.finished_goods;
+        const openingStock = stockVal.opening_stock;
+        const closingStock = stockVal.closing_stock;
 
-        const opStockRes = stockGroupIds?.length
-            ? await pool.query(
-                `SELECT COALESCE(SUM(CASE WHEN l.opening_balance_type = 'CR' THEN -l.opening_balance ELSE l.opening_balance END), 0)::NUMERIC(16,2) AS op_stock
-                 FROM ledgers l WHERE l.company_id = $1 AND l.group_id = ANY($2::BIGINT[])`,
-                [companyId, stockGroupIds]
-            )
-            : { rows: [{ op_stock: 0 }] };
-        const openingStock = parseFloat(opStockRes.rows[0]?.op_stock || 0) || 0;
+        const periodCtx = balanceBundle.period_context || {};
+        const includeNominalOpening = !periodCtx.fy_start_date || fromDate <= periodCtx.fy_start_date;
 
-        // 2. Classify Income & Expense ledgers strictly by recursive Group Ancestry & effective_affects_gross_profit
+        // 3. Classify Income & Expense ledgers strictly by recursive Group Ancestry & effective_affects_gross_profit
         let totalPurchases = 0;
         const purchaseLedgers = [];
         let totalDirectExpenses = 0;
@@ -2481,10 +2601,12 @@ export const getProfitAndLoss = async (req, res) => {
             const ancestors = row.predefined_ancestor_codes || [];
             const deb = parseFloat(row.period_debit) || 0;
             const cred = parseFloat(row.period_credit) || 0;
-            const opSignedDr = parseFloat(row.opening_debit || 0) - parseFloat(row.opening_credit || 0);
+            const baseOpDr = includeNominalOpening
+                ? ((row.opening_balance_type === 'CR' ? -1 : 1) * (parseFloat(row.has_fy_opening_override ? row.fy_opening_balance : row.opening_balance) || 0))
+                : 0;
 
             if (effNature === 'INCOME') {
-                const netIncome = +(cred - deb - opSignedDr).toFixed(2);
+                const netIncome = +(cred - deb - baseOpDr).toFixed(2);
                 if (netIncome === 0) continue;
                 const affectsGp = Boolean(row.effective_affects_gross_profit) ||
                     ancestors.includes('SALES_ACCOUNTS') ||
@@ -2497,7 +2619,7 @@ export const getProfitAndLoss = async (req, res) => {
                     indirectIncomeLedgers.push({ ...row, amount: netIncome.toFixed(2) });
                 }
             } else {
-                const netExpense = +(deb - cred + opSignedDr).toFixed(2);
+                const netExpense = +(deb - cred + baseOpDr).toFixed(2);
                 if (netExpense === 0) continue;
                 if (ancestors.includes('PURCHASE_ACCOUNTS') || row.group_code === 'GRP-PURCHASE') {
                     totalPurchases += netExpense;
@@ -2519,7 +2641,7 @@ export const getProfitAndLoss = async (req, res) => {
         const plCreditTotal = +(grossProfit + totalIndirectIncomes).toFixed(2);
         const netProfit = +(plCreditTotal - totalIndirectExpenses).toFixed(2);
 
-        // 3. Query Duties & Taxes summary across DUTIES_TAXES ancestry (strictly excluded from P&L)
+        // 4. Query Duties & Taxes summary across DUTIES_TAXES ancestry (strictly excluded from P&L)
         const taxFlowsRes = taxGroupIds?.length
             ? await pool.query(`
                 SELECT 
@@ -2532,11 +2654,12 @@ export const getProfitAndLoss = async (req, res) => {
                 JOIN voucher_lines vl ON l.ledger_id = vl.ledger_id
                 JOIN vouchers v ON vl.voucher_id = v.voucher_id AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
                 WHERE l.company_id = $1
+                  AND ($5::BIGINT IS NULL OR v.branch_id = $5::BIGINT)
                   AND v.voucher_date >= $2
                   AND v.voucher_date <= $3
                   AND l.group_id = ANY($4::BIGINT[])
                 GROUP BY l.ledger_code, l.ledger_name, l.tax_type
-            `, [companyId, fromDate, toDate, taxGroupIds])
+            `, [companyId, fromDate, toDate, taxGroupIds, branchId])
             : { rows: [] };
 
         let outputGstCollected = 0;
@@ -2591,7 +2714,12 @@ export const getProfitAndLoss = async (req, res) => {
                         closing_stock: {
                             total: closingStock.toFixed(2),
                             raw_materials: rawVal.toFixed(2),
-                            finished_goods: fgVal.toFixed(2)
+                            finished_goods: fgVal.toFixed(2),
+                            manual_valuations: stockVal.manual_valuations.toFixed(2),
+                            perpetual_ledger_stock: stockVal.perpetual_ledger_stock.toFixed(2),
+                            valuation_status: stockVal.valuation_status,
+                            ledgers: stockVal.closing_stock_ledgers,
+                            missing_valuation_ledgers: stockVal.missing_valuation_ledgers
                         },
                         total_credit: tradingCreditTotal.toFixed(2)
                     },
@@ -2628,35 +2756,35 @@ export const getProfitAndLoss = async (req, res) => {
 // 13. Balance Sheet (Real Tally Double-Entry Format driven by Recursive Group Ancestry)
 export const getBalanceSheet = async (req, res) => {
     try {
-        const companyId = req.query.company_id || req.user?.company_id;
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = resolveBranchScope(req);
+        const financialYearId = req.query.financial_year_id || null;
         const asOnDate = req.query.as_on_date || new Date().toISOString().split('T')[0];
 
-        const [balanceBundle, stockGroupIds, stockRawRes, stockFgRes] = await Promise.all([
-            getCompanyLedgerBalances(pool, companyId, {
-                asOnDate,
-                includeInactive: true,
-                includeReserved: true
-            }),
-            resolveFilterGroupIds(pool, companyId, { groupCode: 'STOCK_IN_HAND' }),
-            pool.query(`SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val FROM raw_material_inventory WHERE company_id = $1 AND available_quantity > 0`, [companyId]),
-            pool.query(`SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val FROM product_inventory WHERE company_id = $1 AND available_quantity > 0`, [companyId])
-        ]);
+        const balanceBundle = await getCompanyLedgerBalances(pool, companyId, {
+            financialYearId,
+            asOnDate,
+            branchId,
+            includeInactive: true,
+            includeReserved: true,
+            nominalScopeFromFyStart: true
+        });
 
-        const rawStockVal = parseFloat(stockRawRes.rows[0]?.val || 0) || 0;
-        const fgStockVal = parseFloat(stockFgRes.rows[0]?.val || 0) || 0;
-        const physicalStockTotal = +(rawStockVal + fgStockVal).toFixed(2);
+        const stockVal = await resolvePeriodStockValuation(pool, companyId, {
+            financialYearId,
+            asOnDate,
+            branchId,
+            balanceBundle
+        });
 
-        const openingStockRes = stockGroupIds?.length
-            ? await pool.query(
-                `SELECT COALESCE(SUM(CASE WHEN l.opening_balance_type = 'CR' THEN -l.opening_balance ELSE l.opening_balance END), 0)::NUMERIC(16,2) AS val
-                 FROM ledgers l WHERE l.company_id = $1 AND l.group_id = ANY($2::BIGINT[])`,
-                [companyId, stockGroupIds]
-            )
-            : { rows: [{ val: 0 }] };
-        const openingStock = parseFloat(openingStockRes.rows[0]?.val || 0) || 0;
+        const rawStockVal = stockVal.raw_materials;
+        const fgStockVal = stockVal.finished_goods;
+        const physicalStockTotal = stockVal.closing_stock;
+        const openingStock = stockVal.opening_stock;
 
         let netIncomeFromOps = 0;
         let netExpenseFromOps = 0;
+        let priorFyNominalNet = 0;
         let openingDebit = 0;
         let openingCredit = 0;
 
@@ -2681,7 +2809,12 @@ export const getBalanceSheet = async (req, res) => {
                 stock_in_hand: {
                     total: physicalStockTotal,
                     raw_material_valuation: rawStockVal.toFixed(2),
-                    finished_goods_valuation: fgStockVal.toFixed(2)
+                    finished_goods_valuation: fgStockVal.toFixed(2),
+                    manual_valuations: stockVal.manual_valuations.toFixed(2),
+                    perpetual_ledger_stock: stockVal.perpetual_ledger_stock.toFixed(2),
+                    valuation_status: stockVal.valuation_status,
+                    ledgers: stockVal.closing_stock_ledgers,
+                    missing_valuation_ledgers: stockVal.missing_valuation_ledgers
                 },
                 sundry_debtors: { total: 0, ledgers: [] },
                 cash_in_hand: { total: 0, ledgers: [] },
@@ -2696,12 +2829,12 @@ export const getBalanceSheet = async (req, res) => {
                 const opBal = parseFloat(l.opening_balance || 0);
                 if (l.opening_balance_type === 'CR') openingCredit += opBal;
                 else openingDebit += opBal;
-                if (opBal !== 0) {
-                    const signedResCr = l.opening_balance_type === 'CR' ? opBal : -opBal;
-                    liabilities.capital_and_reserves.total += signedResCr;
+                const netResCr = -(parseFloat(l.signed_closing ?? l.signed_closing_balance) || 0);
+                if (Math.abs(netResCr) > 0.001) {
+                    liabilities.capital_and_reserves.total += netResCr;
                     liabilities.capital_and_reserves.ledgers.push({
                         ...l,
-                        amount: signedResCr.toFixed(2),
+                        amount: netResCr.toFixed(2),
                         classification: 'RETAINED_PNL'
                     });
                 }
@@ -2720,10 +2853,12 @@ export const getBalanceSheet = async (req, res) => {
 
             if (effNature === 'INCOME') {
                 netIncomeFromOps += netCr;
+                priorFyNominalNet += (parseFloat(l.prior_fy_credit) || 0) - (parseFloat(l.prior_fy_debit) || 0);
                 continue;
             }
             if (effNature === 'EXPENSE') {
                 netExpenseFromOps += netDr;
+                priorFyNominalNet += (parseFloat(l.prior_fy_credit) || 0) - (parseFloat(l.prior_fy_debit) || 0);
                 continue;
             }
 
@@ -2831,6 +2966,18 @@ export const getBalanceSheet = async (req, res) => {
             total: currentPeriodNetProfit,
             is_profit: currentPeriodNetProfit >= 0
         };
+
+        const priorFyRetainedProfit = +(priorFyNominalNet + (stockVal.prior_fy_stock_adjustment || 0)).toFixed(2);
+        if (Math.abs(priorFyRetainedProfit) > 0.001) {
+            liabilities.capital_and_reserves.total += priorFyRetainedProfit;
+            liabilities.capital_and_reserves.ledgers.push({
+                ledger_id: 'prior-period-retained-pnl',
+                ledger_name: 'Retained Prior-Period Profit & Loss',
+                ledger_code: 'PRIOR-RET-PNL',
+                amount: priorFyRetainedProfit.toFixed(2),
+                classification: 'PRIOR_PERIOD_RETAINED_PNL'
+            });
+        }
 
         const openingDifference = +(openingDebit - openingCredit).toFixed(2);
         if (openingDifference > 0.001) {
@@ -2993,6 +3140,7 @@ export const getExpenseStatement = async (req, res) => {
 export const getDayBookMonthlySummary = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = resolveBranchScope(req);
         const requestedFyId = req.query.financial_year_id;
         const voucherType = req.query.voucher_type;
 
@@ -3070,8 +3218,8 @@ export const getDayBookMonthlySummary = async (req, res) => {
         ]);
         const cashBankIdArr = cashBankIds || [];
 
-        // Fetch monthly Income & Expense from all posted voucher lines in the FY
-        const monthFlowParams = [companyId, fyFrom, fyTo, cashBankIdArr];
+        // Fetch monthly Income & Expense from all posted voucher lines in the FY (branch-isolated)
+        const monthFlowParams = [companyId, fyFrom, fyTo, cashBankIdArr, branchId];
         let monthFlowQuery = `
             SELECT
                 TO_CHAR(DATE_TRUNC('month', v.voucher_date), 'YYYY-MM') AS month_key,
@@ -3087,6 +3235,7 @@ export const getDayBookMonthlySummary = async (req, res) => {
             WHERE v.company_id = $1
               AND v.is_posted = TRUE
               AND COALESCE(v.is_cancelled, FALSE) = FALSE
+              AND ($5::BIGINT IS NULL OR v.branch_id = $5::BIGINT)
               AND v.voucher_date >= $2
               AND v.voucher_date <= $3
         `;
@@ -3121,8 +3270,8 @@ export const getDayBookMonthlySummary = async (req, res) => {
                     CASE WHEN l.opening_balance_type = 'CR' THEN -l.opening_balance ELSE l.opening_balance END
                 ), 0)::NUMERIC(16,2) AS base_cash
                 FROM ledgers l
-                WHERE l.company_id = $1 AND l.group_id = ANY($2::BIGINT[]) AND l.is_active = TRUE
-            `, [companyId, cashBankIdArr])
+                WHERE l.company_id = $1 AND ($3::BIGINT IS NULL OR l.branch_id = $3::BIGINT) AND l.group_id = ANY($2::BIGINT[]) AND l.is_active = TRUE
+            `, [companyId, cashBankIdArr, branchId])
             : { rows: [{ base_cash: 0 }] };
 
         const priorCashRes = cashBankIdArr.length
@@ -3132,8 +3281,9 @@ export const getDayBookMonthlySummary = async (req, res) => {
                 JOIN voucher_lines vl ON vl.voucher_id = v.voucher_id
                 JOIN ledgers l ON l.ledger_id = vl.ledger_id
                 WHERE v.company_id = $1 AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
+                  AND ($4::BIGINT IS NULL OR v.branch_id = $4::BIGINT)
                   AND v.voucher_date < $2 AND l.group_id = ANY($3::BIGINT[])
-            `, [companyId, fyFrom, cashBankIdArr])
+            `, [companyId, fyFrom, cashBankIdArr, branchId])
             : { rows: [{ prior_mov: 0 }] };
 
         let runningCash = (parseFloat(baseCashRes.rows[0]?.base_cash || 0) || 0) + (parseFloat(priorCashRes.rows[0]?.prior_mov || 0) || 0);
@@ -3171,7 +3321,7 @@ export const getDayBookMonthlySummary = async (req, res) => {
             };
         });
 
-        // Also include Duties & Taxes summary & physical stock valuation for FY P&L Overview
+        // Also include Duties & Taxes summary & physical stock valuation for FY P&L Overview (branch-isolated)
         const taxFlowsRes = taxGroupIds?.length
             ? await pool.query(`
                 SELECT l.ledger_code,
@@ -3180,10 +3330,11 @@ export const getDayBookMonthlySummary = async (req, res) => {
                 FROM ledgers l
                 JOIN voucher_lines vl ON l.ledger_id = vl.ledger_id
                 JOIN vouchers v ON vl.voucher_id = v.voucher_id AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
-                WHERE l.company_id = $1 AND v.voucher_date >= $2 AND v.voucher_date <= $3
+                WHERE l.company_id = $1 AND ($5::BIGINT IS NULL OR v.branch_id = $5::BIGINT)
+                  AND v.voucher_date >= $2 AND v.voucher_date <= $3
                   AND l.group_id = ANY($4::BIGINT[])
                 GROUP BY l.ledger_code
-            `, [companyId, fyFrom, fyTo, taxGroupIds])
+            `, [companyId, fyFrom, fyTo, taxGroupIds, branchId])
             : { rows: [] };
 
         let outputGstCollected = 0;
@@ -3194,11 +3345,13 @@ export const getDayBookMonthlySummary = async (req, res) => {
             else if (netCr < 0 || t.ledger_code?.includes('-IN-')) inputGstCredit += Math.max(0, -netCr);
         }
 
-        const [rawStockRes, fgStockRes] = await Promise.all([
-            pool.query(`SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val FROM raw_material_inventory WHERE company_id = $1 AND available_quantity > 0`, [companyId]),
-            pool.query(`SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(16,2) AS val FROM product_inventory WHERE company_id = $1 AND available_quantity > 0`, [companyId])
-        ]);
-        const closingStock = +((parseFloat(rawStockRes.rows[0]?.val || 0) || 0) + (parseFloat(fgStockRes.rows[0]?.val || 0) || 0)).toFixed(2);
+        const stockValSummary = await resolvePeriodStockValuation(pool, companyId, {
+            financialYearId: fyRow.financial_year_id,
+            fromDate: fyFrom,
+            toDate: fyTo,
+            branchId
+        });
+        const closingStock = stockValSummary.closing_stock;
         const operatingNet = +(fyTotalIncome - fyTotalExpense).toFixed(2);
 
         return res.json({
@@ -3599,9 +3752,10 @@ export const cancelVoucher = async (req, res) => {
         const reason = String(req.body?.reason || '').trim() || 'Cancelled via accounting lifecycle control';
         await client.query('BEGIN');
 
+        const branchId = resolveBranchScope(req);
         const vRes = await client.query(
-            `SELECT * FROM vouchers WHERE voucher_id = $1 AND company_id = $2 FOR UPDATE`,
-            [voucherId, companyId]
+            `SELECT * FROM vouchers WHERE voucher_id = $1 AND company_id = $2 AND ($3::BIGINT IS NULL OR branch_id = $3::BIGINT) FOR UPDATE`,
+            [voucherId, companyId, branchId]
         );
         if (vRes.rows.length === 0) {
             await client.query('ROLLBACK');
@@ -3666,13 +3820,15 @@ export const reverseVoucher = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.user?.company_id;
         const voucherId = req.params.id;
+        const branchId = resolveBranchScope(req);
         await client.query('BEGIN');
         const originalRes = await client.query(`
             SELECT v.*, vt.base_category FROM vouchers v
             JOIN voucher_types vt ON vt.voucher_type_id = v.voucher_type_id
             WHERE v.voucher_id = $1 AND v.company_id = $2
+              AND ($3::BIGINT IS NULL OR v.branch_id = $3::BIGINT)
             FOR UPDATE OF v
-        `, [voucherId, companyId]);
+        `, [voucherId, companyId, branchId]);
         const original = originalRes.rows[0];
         if (!original) throw new Error('Voucher not found.');
         if (!original.is_posted || original.is_reversed || original.is_cancelled) {
@@ -3742,6 +3898,7 @@ export const bulkImportLedgers = async (req, res) => {
     const client = await pool.connect();
     try {
         const companyId = req.scopeCompanyId || req.body.company_id || req.user?.company_id;
+        const branchId = resolveBranchScope(req);
         if (!companyId) {
             return res.status(400).json({ success: false, message: 'Company ID is required.' });
         }
@@ -3773,7 +3930,7 @@ export const bulkImportLedgers = async (req, res) => {
             }
 
             // Resolve Account Group
-            const groupId = await resolveAccountGroupId(client, companyId, row.account_group || row.group_name || row.group_code || row.group_id);
+            const groupId = await resolveAccountGroupId(client, companyId, row.account_group || row.group_name || row.group_code || row.group_id, branchId);
             if (!groupId) {
                 errors.push(`Row ${rowNum}: Valid Account Group could not be resolved for "${row.account_group || 'blank'}".`);
                 continue;
@@ -3788,8 +3945,12 @@ export const bulkImportLedgers = async (req, res) => {
             const maintainBill = Boolean(row.maintain_bill_by_bill);
 
         const existing = await client.query(
-            `SELECT ledger_id, is_reserved_system_account FROM ledgers WHERE company_id = $1 AND (ledger_code = $2 OR ledger_name ILIKE $3)`,
-            [companyId, ledgerCode, ledgerName]
+            `SELECT ledger_id, is_reserved_system_account
+             FROM ledgers
+             WHERE company_id = $1
+               AND (branch_id IS NOT DISTINCT FROM $4::BIGINT)
+               AND (ledger_code = $2 OR ledger_name ILIKE $3)`,
+            [companyId, ledgerCode, ledgerName, branchId]
         );
 
         if (existing.rows.length > 0) {
@@ -3811,20 +3972,20 @@ export const bulkImportLedgers = async (req, res) => {
             } else {
                 await client.query(`
                     INSERT INTO ledgers (
-                        company_id, group_id, ledger_name, ledger_code, currency_code,
+                        company_id, branch_id, group_id, ledger_name, ledger_code, currency_code,
                         opening_balance, opening_balance_type, opening_balance_date, notes,
                         current_balance, current_balance_type,
                         maintain_bill_by_bill, default_credit_period_days, credit_limit,
                         tax_type, is_active, is_system_defined
                     ) VALUES (
-                        $1, $2, $3, $4, 'INR',
-                        $5, $6, CURRENT_DATE, $7,
-                        $5, $6,
-                        $8, $9, $10,
-                        $11, TRUE, FALSE
+                        $1, $2, $3, $4, $5, 'INR',
+                        $6, $7, CURRENT_DATE, $8,
+                        $6, $7,
+                        $9, $10, $11,
+                        $12, TRUE, FALSE
                     )
                 `, [
-                    companyId, groupId, ledgerName, ledgerCode,
+                    companyId, branchId, groupId, ledgerName, ledgerCode,
                     openingBal, opType, notes,
                     maintainBill, creditPeriod, creditLimit,
                     taxType
@@ -3874,12 +4035,12 @@ export const getLedgerMigrationAssessment = async (req, res) => {
 export const getCentralizedLedgerBalances = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const scopedBranchId = resolveBranchScope(req);
         const {
             financial_year_id,
             from_date,
             to_date,
             as_on_date,
-            branch_id,
             cost_centre_id,
             include_inactive,
             include_reserved
@@ -3889,7 +4050,7 @@ export const getCentralizedLedgerBalances = async (req, res) => {
             fromDate: from_date || null,
             toDate: to_date || null,
             asOnDate: as_on_date || null,
-            branchId: branch_id || null,
+            branchId: scopedBranchId || null,
             costCentreId: cost_centre_id || null,
             includeInactive: include_inactive !== 'false',
             includeReserved: include_reserved !== 'false'
@@ -3903,13 +4064,14 @@ export const getCentralizedLedgerBalances = async (req, res) => {
 export const getCentralizedGroupBalances = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
-        const { financial_year_id, from_date, to_date, as_on_date, branch_id, cost_centre_id } = req.query;
+        const scopedBranchId = resolveBranchScope(req);
+        const { financial_year_id, from_date, to_date, as_on_date, cost_centre_id } = req.query;
         const summary = await getRecursiveGroupBalances(pool, companyId, {
             financialYearId: financial_year_id || null,
             fromDate: from_date || null,
             toDate: to_date || null,
             asOnDate: as_on_date || null,
-            branchId: branch_id || null,
+            branchId: scopedBranchId || null,
             costCentreId: cost_centre_id || null
         });
         return res.json({ success: true, data: summary });

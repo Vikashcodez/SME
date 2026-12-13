@@ -1,11 +1,15 @@
+import crypto from 'crypto';
 import {
     validateAndPrepareGroupInput,
     getCompanyGroupsHierarchy,
+    resolveGroupClassification,
     recordAccountingAudit,
     TALLY_28_PREDEFINED_GROUPS
 } from './AccountGroupService.js';
 import {
-    validateAndPrepareLedgerInput
+    validateAndPrepareLedgerInput,
+    ensurePredefinedSystemLedgers,
+    buildLedgerCapabilities
 } from './LedgerService.js';
 import {
     resolveFinancialYearForDate
@@ -14,13 +18,28 @@ import {
     getRecursiveGroupBalances,
     recalculateLedgerBalanceCentral
 } from './AccountingBalanceService.js';
+import {
+    decodeXmlBuffer,
+    escapeXml,
+    scanXmlDocument,
+    parseXmlToTree,
+    getChildren,
+    findNodes,
+    getChildText,
+    parseUniversalDate,
+    parseDecimalAmount,
+    createXmlError
+} from './XmlParserCore.js';
+import {
+    RECOGNIZED_FORMATS,
+    TALLY_ENTITY_TAGS,
+    buildStructureSignature,
+    detectXmlSourceFormat,
+    detectUnmappedFinancialFields,
+    extractWithCustomMapping
+} from './XmlFormatDetector.js';
 
-const createServiceError = (message, statusCode = 400, details = null) => {
-    const err = new Error(message);
-    err.statusCode = statusCode;
-    if (details) err.details = details;
-    return err;
-};
+const createServiceError = createXmlError;
 
 const VALID_MODULES = new Set([
     'AUTO_DETECT',
@@ -28,7 +47,13 @@ const VALID_MODULES = new Set([
     'DAY_BOOK',
     'TRIAL_BALANCE',
     'BALANCE_SHEET',
-    'PROFIT_AND_LOSS'
+    'PROFIT_AND_LOSS',
+    'UNIVERSAL_XML',
+    'COMBINED',
+    'OPENING_BALANCES',
+    'CLOSING_VALUATIONS',
+    'INVENTORY',
+    'CUSTOM_XML'
 ]);
 
 const TALLY_GROUP_ALIASES = {
@@ -56,6 +81,8 @@ const TALLY_GROUP_ALIASES = {
     'FIXED ASSETS': 'FIXED_ASSETS',
     'INVESTMENTS': 'INVESTMENTS',
     'LOANS (LIABILITY)': 'LOANS_LIABILITY',
+    'LOANS & ADVANCES (LIABILITY)': 'LOANS_LIABILITY',
+    'LOANS AND ADVANCES (LIABILITY)': 'LOANS_LIABILITY',
     'BANK OD A/C': 'BANK_OD',
     'BANK OCC A/C': 'BANK_OD',
     'BANK OD': 'BANK_OD',
@@ -77,8 +104,6 @@ const TALLY_GROUP_ALIASES = {
     'EXPENSES (INDIRECT)': 'INDIRECT_EXPENSES'
 };
 
-const PREDEFINED_BY_CODE = new Map(TALLY_28_PREDEFINED_GROUPS.map((g) => [g.system_group_code, g]));
-
 const MONTHS_MAP = {
     jan: '01', january: '01',
     feb: '02', february: '02',
@@ -95,227 +120,24 @@ const MONTHS_MAP = {
 };
 
 /**
- * Decode UTF-16LE/BE (default Windows TallyPrime export encoding) or UTF-8 XML cleanly.
+ * Re-exported core decoding, parsing, date and exact decimal helpers.
  */
 export const decodeTallyXmlBuffer = (input) => {
-    let text = '';
-    let encoding = 'UTF-8';
-
-    if (Buffer.isBuffer(input)) {
-        if (input.length >= 2 && input[0] === 0xff && input[1] === 0xfe) {
-            encoding = 'UTF-16LE';
-            text = input.subarray(2).toString('utf16le');
-        } else if (input.length >= 2 && input[0] === 0xfe && input[1] === 0xff) {
-            encoding = 'UTF-16BE';
-            const swapped = Buffer.allocUnsafe(input.length - 2);
-            for (let i = 2; i + 1 < input.length; i += 2) {
-                swapped[i - 2] = input[i + 1];
-                swapped[i - 1] = input[i];
-            }
-            text = swapped.toString('utf16le');
-        } else if (input.length >= 3 && input[0] === 0xef && input[1] === 0xbb && input[2] === 0xbf) {
-            encoding = 'UTF-8-BOM';
-            text = input.subarray(3).toString('utf8');
-        } else {
-            // Detect un-BOM'd UTF-16LE where every second byte in header is 0x00
-            let nullCount = 0;
-            const probeLen = Math.min(input.length, 200);
-            for (let i = 1; i < probeLen; i += 2) {
-                if (input[i] === 0) nullCount++;
-            }
-            if (probeLen > 10 && nullCount > probeLen / 4) {
-                encoding = 'UTF-16LE';
-                text = input.toString('utf16le');
-            } else {
-                text = input.toString('utf8');
-            }
-        }
-    } else {
-        text = String(input || '');
-    }
-
-    // Strip Tally's control character  / &#4; (used before "Primary") & NULL bytes
-    const sanitized = text
-        .replace(/\u0000/g, '')
-        .replace(/&#0*4;|&#x0*4;/gi, '')
-        .replace(/\u0004/g, '')
-        .trim();
-
-    return { text: sanitized, encoding };
+    const { text, encoding, declaredEncoding } = decodeXmlBuffer(input);
+    return { text, encoding, declaredEncoding };
 };
 
-const decodeXmlEntities = (str = '') => {
-    if (!str || typeof str !== 'string') return '';
-    return str
-        .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
-            const cp = parseInt(hex, 16);
-            return cp === 4 || cp === 0 ? '' : String.fromCodePoint(cp);
-        })
-        .replace(/&#(\d+);/g, (_, dec) => {
-            const cp = parseInt(dec, 10);
-            return cp === 4 || cp === 0 ? '' : String.fromCodePoint(cp);
-        })
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&apos;/g, "'")
-        .replace(/&amp;/g, '&');
-};
+export { parseXmlToTree, parseDecimalAmount };
 
-const escapeXml = (val = '') =>
-    String(val ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&apos;');
+export const parseTallyDate = (raw, preferredFormat = null) => parseUniversalDate(raw, preferredFormat);
 
-/**
- * Lightweight zero-dependency stack XML parser preserving child order & attributes.
- */
-export const parseXmlToTree = (xmlText) => {
-    const cleaned = String(xmlText || '').trim();
-    if (!cleaned || !cleaned.includes('<')) {
-        throw createServiceError('Invalid or empty XML file. Expected Tally XML starting with <ENVELOPE>.', 400);
-    }
-
-    const root = { tag: '__ROOT__', attrs: {}, children: [], text: '' };
-    const stack = [root];
-    let i = 0;
-    const len = cleaned.length;
-
-    const parseAttributes = (attrStr) => {
-        const attrs = {};
-        if (!attrStr) return attrs;
-        const attrRegex = /([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-        let match;
-        while ((match = attrRegex.exec(attrStr)) !== null) {
-            attrs[match[1].toUpperCase()] = decodeXmlEntities(match[2] ?? match[3] ?? '').trim();
-        }
-        return attrs;
+export const parseTallyAmount = (raw, isDeemedPositive = null, defaultNegativeIsDebit = true) => {
+    const p = parseDecimalAmount(raw, isDeemedPositive, defaultNegativeIsDebit);
+    return {
+        amount: p.amount,
+        side: p.side,
+        signedDebit: p.signedDebit
     };
-
-    while (i < len) {
-        const lt = cleaned.indexOf('<', i);
-        if (lt === -1) {
-            const tail = decodeXmlEntities(cleaned.slice(i));
-            if (tail.trim()) stack[stack.length - 1].text += tail;
-            break;
-        }
-
-        if (lt > i) {
-            const chunk = decodeXmlEntities(cleaned.slice(i, lt));
-            if (chunk) stack[stack.length - 1].text += chunk;
-        }
-
-        // Processing instruction <?...?>
-        if (cleaned.startsWith('<?', lt)) {
-            const endPi = cleaned.indexOf('?>', lt + 2);
-            i = endPi === -1 ? len : endPi + 2;
-            continue;
-        }
-
-        // Comment <!--...-->
-        if (cleaned.startsWith('<!--', lt)) {
-            const endComment = cleaned.indexOf('-->', lt + 4);
-            i = endComment === -1 ? len : endComment + 3;
-            continue;
-        }
-
-        // CDATA <![CDATA[...]]>
-        if (cleaned.startsWith('<![CDATA[', lt)) {
-            const endCdata = cleaned.indexOf(']]>', lt + 9);
-            const cdataText = endCdata === -1 ? cleaned.slice(lt + 9) : cleaned.slice(lt + 9, endCdata);
-            stack[stack.length - 1].text += cdataText;
-            i = endCdata === -1 ? len : endCdata + 3;
-            continue;
-        }
-
-        // DOCTYPE / <!...>
-        if (cleaned.startsWith('<!', lt)) {
-            const endBang = cleaned.indexOf('>', lt + 2);
-            i = endBang === -1 ? len : endBang + 1;
-            continue;
-        }
-
-        const gt = cleaned.indexOf('>', lt + 1);
-        if (gt === -1) break;
-
-        const tagInner = cleaned.slice(lt + 1, gt).trim();
-        i = gt + 1;
-
-        if (!tagInner) continue;
-
-        if (tagInner.startsWith('/')) {
-            const closeName = tagInner.slice(1).trim().toUpperCase();
-            // Unwind defensively to matching open tag
-            for (let k = stack.length - 1; k >= 1; k--) {
-                if (stack[k].tag === closeName) {
-                    stack.length = k;
-                    break;
-                }
-            }
-            continue;
-        }
-
-        const selfClosing = tagInner.endsWith('/');
-        const body = selfClosing ? tagInner.slice(0, -1).trim() : tagInner;
-        const spaceIdx = body.search(/\s/);
-        const tagName = (spaceIdx === -1 ? body : body.slice(0, spaceIdx)).toUpperCase();
-        const attrPart = spaceIdx === -1 ? '' : body.slice(spaceIdx + 1);
-
-        const node = {
-            tag: tagName,
-            attrs: parseAttributes(attrPart),
-            children: [],
-            text: ''
-        };
-        stack[stack.length - 1].children.push(node);
-        if (!selfClosing) {
-            stack.push(node);
-        }
-    }
-
-    return root;
-};
-
-const getChildren = (node, tagName = null) => {
-    if (!node?.children) return [];
-    if (!tagName) return node.children;
-    const upper = tagName.toUpperCase();
-    return node.children.filter((c) => c.tag === upper);
-};
-
-const findNodes = (node, tagName, out = []) => {
-    if (!node?.children) return out;
-    const upper = tagName.toUpperCase();
-    for (const child of node.children) {
-        if (child.tag === upper) out.push(child);
-        findNodes(child, upper, out);
-    }
-    return out;
-};
-
-const getChildText = (node, ...candidateTags) => {
-    if (!node) return '';
-    for (const tag of candidateTags) {
-        const parts = tag.split('.');
-        let curr = node;
-        let ok = true;
-        for (let idx = 0; idx < parts.length; idx++) {
-            const match = getChildren(curr, parts[idx])[0];
-            if (!match) {
-                ok = false;
-                break;
-            }
-            curr = match;
-        }
-        if (ok && curr) {
-            const txt = String(curr.text || '').trim();
-            if (txt) return txt;
-        }
-    }
-    return '';
 };
 
 const getNameFromTallyNode = (node) => {
@@ -346,78 +168,6 @@ const getAliasFromTallyNode = (node) => {
     return '';
 };
 
-/**
- * Parse Tally date strings safely to canonical YYYY-MM-DD (without timezone day-shift).
- */
-export const parseTallyDate = (raw) => {
-    const val = String(raw || '').trim();
-    if (!val) return null;
-
-    // 1. YYYYMMDD (Tally standard e.g. 20260315)
-    if (/^\d{8}$/.test(val)) {
-        return `${val.slice(0, 4)}-${val.slice(4, 6)}-${val.slice(6, 8)}`;
-    }
-    // 2. YYYY-MM-DD
-    if (/^\d{4}-\d{2}-\d{2}/.test(val)) {
-        return val.slice(0, 10);
-    }
-    // 3. DD-MMM-YYYY or D-MMM-YY (e.g. 15-Mar-2026 or 1-Mar-26)
-    const mmmMatch = val.match(/^(\d{1,2})[-/\s]([A-Za-z]{3,9})[-/\s](\d{2,4})$/);
-    if (mmmMatch) {
-        const day = mmmMatch[1].padStart(2, '0');
-        const mon = MONTHS_MAP[mmmMatch[2].toLowerCase()];
-        let yr = mmmMatch[3];
-        if (yr.length === 2) yr = `20${yr}`;
-        if (mon) return `${yr}-${mon}-${day}`;
-    }
-    // 4. DD/MM/YYYY or DD-MM-YYYY
-    const dmyMatch = val.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
-    if (dmyMatch) {
-        return `${dmyMatch[3]}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`;
-    }
-    return null;
-};
-
-/**
- * Parse Tally signed / formatted amount.
- * Tally XML convention: negative amount = DEBIT (DR), positive amount = CREDIT (CR).
- */
-export const parseTallyAmount = (raw, isDeemedPositive = null, defaultNegativeIsDebit = true) => {
-    const str = String(raw || '').trim();
-    if (!str) return { amount: 0, side: 'DR', signedDebit: 0 };
-
-    const upper = str.toUpperCase();
-    const hasDrSuffix = /\bDR\b/.test(upper);
-    const hasCrSuffix = /\bCR\b/.test(upper);
-    const cleanNumStr = str.replace(/[,₹$\s]/g, '').replace(/(DR|CR|\(|\))/gi, '');
-    const parsed = parseFloat(cleanNumStr);
-    if (!Number.isFinite(parsed) || parsed === 0) {
-        return { amount: 0, side: 'DR', signedDebit: 0 };
-    }
-
-    const absAmt = +Math.abs(parsed).toFixed(2);
-    let side;
-    if (hasDrSuffix) {
-        side = 'DR';
-    } else if (hasCrSuffix) {
-        side = 'CR';
-    } else if (isDeemedPositive === true || String(isDeemedPositive).toLowerCase() === 'yes') {
-        side = 'DR';
-    } else if (isDeemedPositive === false || String(isDeemedPositive).toLowerCase() === 'no') {
-        side = 'CR';
-    } else if (str.startsWith('(') || parsed < 0) {
-        side = defaultNegativeIsDebit ? 'DR' : 'CR';
-    } else {
-        side = defaultNegativeIsDebit ? 'CR' : 'DR';
-    }
-
-    return {
-        amount: absAmt,
-        side,
-        signedDebit: side === 'DR' ? absAmt : -absAmt
-    };
-};
-
 const normalizeCodeFromName = (name, prefix) => {
     const slug = String(name || '')
         .toUpperCase()
@@ -435,16 +185,22 @@ const resolveCanonicalGroupCode = (tallyParentName = '') => {
     return TALLY_GROUP_ALIASES[cleaned] || null;
 };
 
-const inferGroupNatureAndGp = (tallyGroupName = '', tallyNatureHint = '') => {
+const inferGroupNatureAndGp = (tallyGroupName = '', tallyNatureHint = '', isRevenueHint = null) => {
     const hint = String(tallyNatureHint || '').trim().toUpperCase();
     const lower = String(tallyGroupName || '').toLowerCase();
     if (hint.includes('ASSET')) return { nature: 'ASSET', affects_gross_profit: false };
     if (hint.includes('LIAB')) return { nature: 'LIABILITY', affects_gross_profit: false };
     if (hint.includes('INC')) {
-        return { nature: 'INCOME', affects_gross_profit: lower.includes('direct') && !lower.includes('indirect') || lower.includes('sales') };
+        return { nature: 'INCOME', affects_gross_profit: (lower.includes('direct') && !lower.includes('indirect')) || lower.includes('sales') };
     }
     if (hint.includes('EXP')) {
-        return { nature: 'EXPENSE', affects_gross_profit: lower.includes('direct') && !lower.includes('indirect') || lower.includes('purchase') };
+        return { nature: 'EXPENSE', affects_gross_profit: (lower.includes('direct') && !lower.includes('indirect')) || lower.includes('purchase') };
+    }
+    if (isRevenueHint === true) {
+        if (lower.includes('sales') || lower.includes('income') || lower.includes('revenue')) {
+            return { nature: 'INCOME', affects_gross_profit: !lower.includes('indirect') };
+        }
+        return { nature: 'EXPENSE', affects_gross_profit: lower.includes('purchase') || (lower.includes('direct') && !lower.includes('indirect')) };
     }
     if (lower.includes('sales')) return { nature: 'INCOME', affects_gross_profit: true };
     if (lower.includes('purchase')) return { nature: 'EXPENSE', affects_gross_profit: true };
@@ -470,13 +226,13 @@ const guessTallyGroupForMissingLedger = (ledgerName = '', voucherTypeName = '', 
     if (lower.includes('bank') || lower.includes('hdfc') || lower.includes('icici') || lower.includes('sbi') || lower.includes('axis') || lower.includes('kotak')) {
         return 'BANK_ACCOUNTS';
     }
-    if (lower.includes('sales') || vUpper.includes('SALES') && !isParty && !isDr) {
+    if (lower.includes('sales') || (vUpper.includes('SALES') && !isParty && !isDr)) {
         return 'SALES_ACCOUNTS';
     }
-    if (lower.includes('purchase') || vUpper.includes('PURCHASE') && !isParty && isDr) {
+    if (lower.includes('purchase') || (vUpper.includes('PURCHASE') && !isParty && isDr)) {
         return 'PURCHASE_ACCOUNTS';
     }
-    if (isParty || vUpper.includes('SALES') && isDr || vUpper.includes('RECEIPT') && !isDr) {
+    if (isParty || (vUpper.includes('SALES') && isDr) || (vUpper.includes('RECEIPT') && !isDr)) {
         if (vUpper.includes('PURCHASE') || vUpper.includes('PAYMENT')) return 'SUNDRY_CREDITORS';
         return 'SUNDRY_DEBTORS';
     }
@@ -502,27 +258,56 @@ const normalizeGstRate = (val) => {
     return +num.toFixed(2);
 };
 
+const computeFyLabelForDate = (dateStr) => {
+    if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+    const [yStr, mStr] = dateStr.split('-');
+    const yr = Number(yStr);
+    const mo = Number(mStr);
+    const sYr = mo >= 4 ? yr : yr - 1;
+    return `FY ${sYr}-${sYr + 1}`;
+};
+
+const computeVoucherCompositeHash = (v) => {
+    const linesKey = (v.lines || [])
+        .map((l) => `${String(l.ledger_name || '').trim().toLowerCase()}:${Number(l.debit_amount || 0).toFixed(4)}:${Number(l.credit_amount || 0).toFixed(4)}`)
+        .sort()
+        .join('|');
+    const raw = `${v.voucher_type_code}::${v.voucher_date || ''}::${String(v.voucher_number || '').trim().toLowerCase()}::${linesKey}`;
+    return crypto.createHash('sha256').update(raw).digest('hex');
+};
+
 /**
- * Inspect live PostgreSQL table structure, constraints, row counts, and Tally XML mappings.
+ * Inspect live PostgreSQL table structure, constraints, row counts, and XML mappings.
  */
-export const getTallyImportSchemaInfo = async (db, companyId) => {
+export const getTallyImportSchemaInfo = async (db, companyId, branchId = null) => {
     if (!companyId) throw createServiceError('Company ID is required.', 400);
+    const resolvedBranchId = branchId ? Number(branchId) : null;
 
     const moduleSpecs = [
         {
             module_type: 'MASTER_DATA',
-            label: 'Master Data (Groups, Ledgers, Parties & Stock Items)',
-            description: 'Tally <GROUP>, <LEDGER>, and <STOCKITEM> interchange into Chart of Accounts, Ledgers, and Inventory Masters.',
+            label: 'Master Data (Groups, Ledgers, Valuations, Cost Centres & Stock Items)',
+            description: 'Universal XML <GROUP>, <LEDGER>, <LEDGERCLOSINGVALUES.LIST>, <COSTCENTRE>, and <STOCKITEM> interchange.',
             tables: [
                 {
                     table_name: 'account_groups',
-                    purpose: 'Primary & Nested Tally Accounting Groups (<GROUP>)',
-                    xml_tags: 'NAME, PARENT, NATURE, ISSUBLEDGER, ISADDABLE, AFFECTSGROSSPROFIT'
+                    purpose: 'Primary & Nested Accounting Groups (<GROUP>)',
+                    xml_tags: 'NAME, PARENT, NATURE, ISSUBLEDGER, ISADDABLE, AFFECTSGROSSPROFIT, NETTBALANCES, GUID'
                 },
                 {
                     table_name: 'ledgers',
-                    purpose: 'Party, Bank, Cash, Tax, Revenue & Expense Ledgers (<LEDGER>)',
-                    xml_tags: 'NAME, PARENT, OPENINGBALANCE, PARTYGSTIN, INCOMETAXNUMBER, ADDRESS.LIST, PINCODE, STATENAME'
+                    purpose: 'Party, Bank, Cash, Tax, Revenue, Stock & Expense Ledgers (<LEDGER>)',
+                    xml_tags: 'NAME, PARENT, STARTINGFROM, OPENINGBALANCE, PARTYGSTIN, INCOMETAXNUMBER, ADDRESS.LIST, PINCODE, STATENAME, GUID'
+                },
+                {
+                    table_name: 'ledger_closing_valuations',
+                    purpose: 'Dated Stock & Ledger Closing Valuations (<LEDGERCLOSINGVALUES.LIST>)',
+                    xml_tags: 'DATE, AMOUNT, LEDGERNAME, VALUATION_TYPE'
+                },
+                {
+                    table_name: 'ledger_opening_balances',
+                    purpose: 'Financial-Year-Isolated Opening & Carry-Forward Balances',
+                    xml_tags: 'STARTINGFROM, OPENINGBALANCE, FINANCIAL_YEAR'
                 },
                 {
                     table_name: 'products',
@@ -539,29 +324,34 @@ export const getTallyImportSchemaInfo = async (db, companyId) => {
         {
             module_type: 'DAY_BOOK',
             label: 'Day Book & Accounting Vouchers',
-            description: 'Tally <VOUCHER> export (Sales, Purchase, Receipt, Payment, Contra, Journal, Credit/Debit Notes) with double-entry ledger lines.',
+            description: 'Accounting <VOUCHER> exports (Sales, Purchase, Receipt, Payment, Contra, Journal, Notes) with allocations & GUIDs.',
             tables: [
                 {
                     table_name: 'vouchers',
-                    purpose: 'Voucher Headers & Period Posting Status (<VOUCHER>)',
-                    xml_tags: 'DATE, VCHTYPE / VOUCHERTYPENAME, VOUCHERNUMBER, NARRATION, REFERENCE, GUID, ISOPTIONAL'
+                    purpose: 'Voucher Headers, Effective Dates, External IDs & Posting Status (<VOUCHER>)',
+                    xml_tags: 'DATE, EFFECTIVEDATE, VCHTYPE / VOUCHERTYPENAME, VOUCHERNUMBER, NARRATION, REFERENCE, GUID, MASTERID, REMOTEID, ISOPTIONAL, ISCANCELLED'
                 },
                 {
                     table_name: 'voucher_lines',
-                    purpose: 'Double-Entry Debit & Credit Ledger Lines (<ALLLEDGERENTRIES.LIST>)',
-                    xml_tags: 'LEDGERNAME, AMOUNT, ISDEEMEDPOSITIVE, BILLALLOCATIONS.LIST'
+                    purpose: 'Double-Entry Ledger Lines & Allocations (<ALLLEDGERENTRIES.LIST> / <LEDGERENTRIES.LIST>)',
+                    xml_tags: 'LEDGERNAME, AMOUNT, ISDEEMEDPOSITIVE, BILLALLOCATIONS.LIST, BANKALLOCATIONS.LIST, COSTCENTREALLOCATIONS.LIST'
+                },
+                {
+                    table_name: 'bill_allocations',
+                    purpose: 'Bill-by-Bill References (<BILLALLOCATIONS.LIST>)',
+                    xml_tags: 'NAME, BILLTYPE, AMOUNT'
                 },
                 {
                     table_name: 'voucher_types',
-                    purpose: 'Tally Voucher Type Resolution (Sales, Purchase, Receipt, Payment, Contra, Journal)',
-                    xml_tags: 'VOUCHERTYPENAME'
+                    purpose: 'Voucher Type Resolution',
+                    xml_tags: 'VOUCHERTYPENAME, BASE_CATEGORY'
                 }
             ]
         },
         {
             module_type: 'TRIAL_BALANCE',
             label: 'Trial Balance Interchange',
-            description: 'Tally Trial Balance Report (<DSPACCNAME> + <DSPACCINFO>) or Master Balances for reconciliation and opening balance setup.',
+            description: 'Trial Balance Report (<DSPACCNAME> + <DSPACCINFO>) or Master Balances for reconciliation.',
             tables: [
                 {
                     table_name: 'ledgers',
@@ -583,7 +373,7 @@ export const getTallyImportSchemaInfo = async (db, companyId) => {
         {
             module_type: 'BALANCE_SHEET',
             label: 'Balance Sheet Interchange',
-            description: 'Tally Balance Sheet Report (<BSNAME> + <BSAMT>) covering Equity, Liabilities, Fixed/Current Assets, and Balance Snapshot.',
+            description: 'Balance Sheet Report (<BSNAME> + <BSAMT>) covering Equity, Liabilities, Assets & Stock Valuation.',
             tables: [
                 {
                     table_name: 'account_groups',
@@ -597,7 +387,7 @@ export const getTallyImportSchemaInfo = async (db, companyId) => {
                 },
                 {
                     table_name: 'tally_xml_imports',
-                    purpose: 'Stored Balance Sheet XML Snapshot (Assets vs Liabilities & P&L)',
+                    purpose: 'Stored Balance Sheet XML Snapshot',
                     xml_tags: 'BSNAME, BSMAINAMT, BSSUBAMT'
                 }
             ]
@@ -605,7 +395,7 @@ export const getTallyImportSchemaInfo = async (db, companyId) => {
         {
             module_type: 'PROFIT_AND_LOSS',
             label: 'Profit & Loss Interchange',
-            description: 'Tally Profit & Loss Account (<PLNAME> + <PLAMT>) covering Trading & Indirect Income/Expenses.',
+            description: 'Profit & Loss Account (<PLNAME> + <PLAMT>) covering Trading & Indirect Income/Expenses.',
             tables: [
                 {
                     table_name: 'account_groups',
@@ -619,7 +409,7 @@ export const getTallyImportSchemaInfo = async (db, companyId) => {
                 },
                 {
                     table_name: 'tally_xml_imports',
-                    purpose: 'Stored Profit & Loss XML Snapshot (Gross & Net Profit/Loss)',
+                    purpose: 'Stored Profit & Loss XML Snapshot',
                     xml_tags: 'PLNAME, PLSUBAMT, BSMAINAMT'
                 }
             ]
@@ -659,22 +449,44 @@ export const getTallyImportSchemaInfo = async (db, companyId) => {
         });
     }
 
-    // Live company row counts per table
     const countQueries = {
-        account_groups: `SELECT COUNT(*)::INT AS cnt FROM account_groups WHERE company_id = $1`,
-        ledgers: `SELECT COUNT(*)::INT AS cnt FROM ledgers WHERE company_id = $1`,
-        products: `SELECT COUNT(*)::INT AS cnt FROM products WHERE company_id = $1`,
-        raw_materials: `SELECT COUNT(*)::INT AS cnt FROM raw_materials WHERE company_id = $1`,
-        vouchers: `SELECT COUNT(*)::INT AS cnt FROM vouchers WHERE company_id = $1`,
-        voucher_lines: `SELECT COUNT(*)::INT AS cnt FROM voucher_lines vl JOIN vouchers v ON v.voucher_id = vl.voucher_id WHERE v.company_id = $1`,
-        voucher_types: `SELECT COUNT(*)::INT AS cnt FROM voucher_types WHERE company_id = $1`,
-        tally_xml_imports: `SELECT COUNT(*)::INT AS cnt FROM tally_xml_imports WHERE company_id = $1`
+        account_groups: resolvedBranchId
+            ? [`SELECT COUNT(*)::INT AS cnt FROM account_groups WHERE company_id = $1 AND (branch_id IS NULL OR branch_id = $2::BIGINT)`, [companyId, resolvedBranchId]]
+            : [`SELECT COUNT(*)::INT AS cnt FROM account_groups WHERE company_id = $1`, [companyId]],
+        ledgers: resolvedBranchId
+            ? [`SELECT COUNT(*)::INT AS cnt FROM ledgers WHERE company_id = $1 AND branch_id = $2::BIGINT`, [companyId, resolvedBranchId]]
+            : [`SELECT COUNT(*)::INT AS cnt FROM ledgers WHERE company_id = $1`, [companyId]],
+        ledger_closing_valuations: resolvedBranchId
+            ? [`SELECT COUNT(*)::INT AS cnt FROM ledger_closing_valuations WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)`, [companyId, resolvedBranchId]]
+            : [`SELECT COUNT(*)::INT AS cnt FROM ledger_closing_valuations WHERE company_id = $1`, [companyId]],
+        ledger_opening_balances: resolvedBranchId
+            ? [`SELECT COUNT(*)::INT AS cnt FROM ledger_opening_balances WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)`, [companyId, resolvedBranchId]]
+            : [`SELECT COUNT(*)::INT AS cnt FROM ledger_opening_balances WHERE company_id = $1`, [companyId]],
+        products: resolvedBranchId
+            ? [`SELECT COUNT(*)::INT AS cnt FROM products WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)`, [companyId, resolvedBranchId]]
+            : [`SELECT COUNT(*)::INT AS cnt FROM products WHERE company_id = $1`, [companyId]],
+        raw_materials: resolvedBranchId
+            ? [`SELECT COUNT(*)::INT AS cnt FROM raw_materials WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)`, [companyId, resolvedBranchId]]
+            : [`SELECT COUNT(*)::INT AS cnt FROM raw_materials WHERE company_id = $1`, [companyId]],
+        vouchers: resolvedBranchId
+            ? [`SELECT COUNT(*)::INT AS cnt FROM vouchers WHERE company_id = $1 AND branch_id = $2::BIGINT`, [companyId, resolvedBranchId]]
+            : [`SELECT COUNT(*)::INT AS cnt FROM vouchers WHERE company_id = $1`, [companyId]],
+        voucher_lines: resolvedBranchId
+            ? [`SELECT COUNT(*)::INT AS cnt FROM voucher_lines vl JOIN vouchers v ON v.voucher_id = vl.voucher_id WHERE v.company_id = $1 AND v.branch_id = $2::BIGINT`, [companyId, resolvedBranchId]]
+            : [`SELECT COUNT(*)::INT AS cnt FROM voucher_lines vl JOIN vouchers v ON v.voucher_id = vl.voucher_id WHERE v.company_id = $1`, [companyId]],
+        bill_allocations: resolvedBranchId
+            ? [`SELECT COUNT(*)::INT AS cnt FROM bill_allocations ba JOIN voucher_lines vl ON vl.line_id = ba.voucher_line_id JOIN vouchers v ON v.voucher_id = vl.voucher_id WHERE v.company_id = $1 AND v.branch_id = $2::BIGINT`, [companyId, resolvedBranchId]]
+            : [`SELECT COUNT(*)::INT AS cnt FROM bill_allocations ba JOIN voucher_lines vl ON vl.line_id = ba.voucher_line_id JOIN vouchers v ON v.voucher_id = vl.voucher_id WHERE v.company_id = $1`, [companyId]],
+        voucher_types: [`SELECT COUNT(*)::INT AS cnt FROM voucher_types WHERE company_id = $1`, [companyId]],
+        tally_xml_imports: resolvedBranchId
+            ? [`SELECT COUNT(*)::INT AS cnt FROM tally_xml_imports WHERE company_id = $1 AND branch_id = $2::BIGINT`, [companyId, resolvedBranchId]]
+            : [`SELECT COUNT(*)::INT AS cnt FROM tally_xml_imports WHERE company_id = $1`, [companyId]]
     };
 
     const rowCounts = {};
-    for (const [tbl, sql] of Object.entries(countQueries)) {
+    for (const [tbl, [sql, sqlParams]] of Object.entries(countQueries)) {
         try {
-            const res = await db.query(sql, [companyId]);
+            const res = await db.query(sql, sqlParams);
             rowCounts[tbl] = res.rows[0]?.cnt ?? 0;
         } catch {
             rowCounts[tbl] = 0;
@@ -696,16 +508,22 @@ export const getTallyImportSchemaInfo = async (db, companyId) => {
 
 /**
  * Topologically order groups so parents always precede child subgroups.
+ * Detects and flags circular parent references inside the XML itself.
  */
 const sortGroupsParentFirst = (groups) => {
     const byName = new Map(groups.map((g) => [g.group_name.toLowerCase(), g]));
     const visited = new Set();
     const visiting = new Set();
     const ordered = [];
+    const circularErrors = [];
 
     const visit = (g) => {
         const key = g.group_name.toLowerCase();
-        if (visited.has(key) || visiting.has(key)) return;
+        if (visited.has(key)) return;
+        if (visiting.has(key)) {
+            circularErrors.push(`Circular group hierarchy detected involving "${g.group_name}".`);
+            return;
+        }
         visiting.add(key);
         const parentKey = (g.parent_name || '').toLowerCase();
         if (parentKey && parentKey !== 'primary' && byName.has(parentKey)) {
@@ -717,267 +535,636 @@ const sortGroupsParentFirst = (groups) => {
     };
 
     for (const g of groups) visit(g);
-    return ordered;
+    return { ordered, circularErrors };
 };
 
 /**
- * Parse Tally XML into structured collections across Masters, Vouchers, and Reports.
+ * Parse Tally / Universal Accounting XML into normalized structured collections.
+ * Uses streaming single-pass scanXmlDocument for recognized Tally XML (low RAM & fast)
+ * and dynamic format detection / custom mapping adapter for unfamiliar XML formats.
  */
 export const parseTallyXmlEntities = (xmlTextOrBuffer, options = {}) => {
     const {
-        monthFilter = null, // e.g. '2026-03' or '03'
+        monthFilter = null,
         fromDate = null,
-        toDate = null
+        toDate = null,
+        customMapping = null,
+        mappingProfile = null
     } = options;
 
-    const { text, encoding } = decodeTallyXmlBuffer(xmlTextOrBuffer);
-    const tree = parseXmlToTree(text);
+    // 1. Single-pass secure scan
+    const scan = scanXmlDocument(xmlTextOrBuffer, {
+        captureTags: (customMapping || mappingProfile) ? null : TALLY_ENTITY_TAGS,
+        captureAdjacentPairs: !(customMapping || mappingProfile),
+        collectStructure: true
+    });
 
-    const headerNode = findNodes(tree, 'HEADER')[0];
-    const descNode = findNodes(tree, 'BODY')[0]?.children?.find((c) => c.tag === 'DESC');
-    const staticVars = descNode ? findNodes(descNode, 'STATICVARIABLES')[0] : findNodes(tree, 'STATICVARIABLES')[0];
+    const formatInfo = detectXmlSourceFormat(scan, { mappingProfile, customMapping });
+
+    const captured = scan.capturedByTag || new Map();
+    const headerNode = (captured.get('HEADER') || [])[0];
+    const staticVars = (captured.get('STATICVARIABLES') || [])[0];
+    const companyNode = (captured.get('COMPANY') || [])[0];
+
+    const companyNameFromNode = companyNode
+        ? (getChildText(companyNode, 'REMOTECMPINFO.LIST.REMOTECMPNAME', 'NAME', 'COMPANYNAME') || getNameFromTallyNode(companyNode))
+        : null;
 
     const headerInfo = {
         tally_request: getChildText(headerNode, 'TALLYREQUEST') || null,
         request_type: getChildText(headerNode, 'TYPE') || null,
         report_id: getChildText(headerNode, 'ID') || null,
-        company_name: getChildText(staticVars, 'SVCURRENTCOMPANY') || null,
-        period_from: parseTallyDate(getChildText(staticVars, 'SVFROMDATE')),
-        period_to: parseTallyDate(getChildText(staticVars, 'SVTODATE')),
-        encoding
+        company_name: getChildText(staticVars, 'SVCURRENTCOMPANY') || companyNameFromNode || null,
+        company_state: getChildText(companyNode, 'REMOTECMPINFO.LIST.REMOTECMPSTATE', 'STATENAME') || null,
+        period_from: parseUniversalDate(getChildText(staticVars, 'SVFROMDATE') || getChildText(companyNode, 'STARTINGFROM', 'BOOKSFROM')),
+        period_to: parseUniversalDate(getChildText(staticVars, 'SVTODATE')),
+        encoding: scan.encoding,
+        declared_encoding: scan.declaredEncoding,
+        root_tag: scan.rootTag,
+        namespaces: scan.namespaces
     };
 
-    // 1. Groups (<GROUP>)
-    const rawGroupNodes = findNodes(tree, 'GROUP');
-    const seenGroupNames = new Set();
-    const groupsRaw = [];
-    for (const gNode of rawGroupNodes) {
-        const groupName = getNameFromTallyNode(gNode);
-        if (!groupName || groupName.toLowerCase() === 'primary') continue;
-        if (seenGroupNames.has(groupName.toLowerCase())) continue;
-        seenGroupNames.add(groupName.toLowerCase());
-
-        const rawParent = getChildText(gNode, 'PARENT') || 'Primary';
-        const parentClean = rawParent.replace(/\u0004/g, '').trim() || 'Primary';
-        const tallyNatureHint = getChildText(gNode, 'BASICGROUPISDEEMEDPOS', 'NATURE') || '';
-        const affectsGp = ['yes', 'true', '1'].includes(getChildText(gNode, 'ISDEEMEDPOSITIVE', 'AFFECTSGROSSPROFIT').toLowerCase());
-        const isSubledger = ['yes', 'true', '1'].includes(getChildText(gNode, 'ISSUBLEDGER').toLowerCase());
-        const netBalance = ['yes', 'true', '1'].includes(getChildText(gNode, 'NETTBALANCES', 'NETBALANCEREPORTING').toLowerCase());
-
-        groupsRaw.push({
-            group_name: groupName,
-            alias: getAliasFromTallyNode(gNode) || null,
-            parent_name: parentClean,
-            canonical_code: resolveCanonicalGroupCode(groupName),
-            parent_canonical_code: resolveCanonicalGroupCode(parentClean),
-            tally_nature_hint: tallyNatureHint,
-            affects_gross_profit: affectsGp,
-            is_sub_ledger: isSubledger,
-            net_balance_reporting: netBalance
-        });
-    }
-    const groups = sortGroupsParentFirst(groupsRaw);
-
-    // 2. Ledgers (<LEDGER>)
-    const rawLedgerNodes = findNodes(tree, 'LEDGER');
-    const seenLedgerNames = new Set();
-    const ledgers = [];
-    for (const lNode of rawLedgerNodes) {
-        const ledgerName = getNameFromTallyNode(lNode);
-        if (!ledgerName) continue;
-        if (seenLedgerNames.has(ledgerName.toLowerCase())) continue;
-        seenLedgerNames.add(ledgerName.toLowerCase());
-
-        const parentGroup = (getChildText(lNode, 'PARENT') || 'Suspense A/c').replace(/\u0004/g, '').trim();
-        const opParsed = parseTallyAmount(getChildText(lNode, 'OPENINGBALANCE'), null, true);
-        const clParsed = parseTallyAmount(getChildText(lNode, 'CLOSINGBALANCE'), null, true);
-
-        const addrNode = getChildren(lNode, 'ADDRESS.LIST')[0];
-        const addressLines = addrNode
-            ? getChildren(addrNode, 'ADDRESS').map((a) => a.text.trim()).filter(Boolean)
-            : [];
-        const gstin = getChildText(lNode, 'PARTYGSTIN', 'GSTIN') || null;
-        const pan = getChildText(lNode, 'INCOMETAXNUMBER', 'PAN') || null;
-        const phone = getChildText(lNode, 'LEDGERPHONE', 'LEDGERMOBILE') || null;
-        const email = getChildText(lNode, 'EMAIL') || null;
-        const stateName = getChildText(lNode, 'LEDSTATENAME', 'STATENAME') || null;
-        const pincode = getChildText(lNode, 'PINCODE') || null;
-        const gstHead = getChildText(lNode, 'GSTDUTYHEAD', 'TAXTYPE') || null;
-        const bankAcc = getChildText(lNode, 'BANKDETAILS', 'ACCOUNTNUMBER') || null;
-        const ifsc = getChildText(lNode, 'IFSCODE', 'IFSC') || null;
-        const bankName = getChildText(lNode, 'BANKBRANCHNAME', 'BANKNAME') || null;
-        const billByBill = ['yes', 'true', '1'].includes(getChildText(lNode, 'ISBILLWISEON').toLowerCase());
-        const costCentre = ['yes', 'true', '1'].includes(getChildText(lNode, 'ISCOSTCENTRESON').toLowerCase());
-
-        ledgers.push({
-            ledger_name: ledgerName,
-            alias: getAliasFromTallyNode(lNode) || null,
-            parent_group_name: parentGroup || 'Suspense A/c',
-            parent_canonical_code: resolveCanonicalGroupCode(parentGroup),
-            opening_balance: opParsed.amount,
-            opening_balance_type: opParsed.side,
-            closing_balance_xml: clParsed.amount,
-            closing_balance_type_xml: clParsed.side,
-            maintain_bill_by_bill: billByBill,
-            is_cost_centres_applicable: costCentre,
-            tax_type: gstHead ? gstHead.toUpperCase().slice(0, 20) : null,
-            gstin,
-            pan,
-            mailing_details: (addressLines.length || stateName || pincode || phone || email)
-                ? { address: addressLines.join(', '), state: stateName, pincode, phone, email, gstin, pan }
-                : null,
-            banking_details: (bankAcc || ifsc || bankName)
-                ? { account_number: bankAcc, ifsc, bank_name: bankName }
-                : null,
-            tax_details: (gstin || gstHead || pan)
-                ? { gstin, tax_head: gstHead, pan }
-                : null
-        });
+    // If format is UNKNOWN_ACCOUNTING_XML or UNSUPPORTED_XML without custom mapping, return discovery payload
+    if (formatInfo.source_format === RECOGNIZED_FORMATS.UNSUPPORTED_XML) {
+        throw createServiceError(
+            `Unsupported XML format (root <${scan.rootTag}>). The uploaded file does not contain recognizable accounting structures or repeating data records.`,
+            400,
+            { format_info: formatInfo }
+        );
     }
 
-    // 3. Stock Items (<STOCKITEM>)
-    const rawStockNodes = findNodes(tree, 'STOCKITEM');
-    const seenItems = new Set();
-    const stockItems = [];
-    for (const sNode of rawStockNodes) {
-        const itemName = getNameFromTallyNode(sNode);
-        if (!itemName || seenItems.has(itemName.toLowerCase())) continue;
-        seenItems.add(itemName.toLowerCase());
+    let groupsRaw = [];
+    let ledgers = [];
+    let stockItems = [];
+    let allVouchers = [];
+    let currencies = [];
+    let units = [];
+    let godowns = [];
+    let stockGroups = [];
+    let stockCategories = [];
+    let costCategories = [];
+    let costCentres = [];
+    let voucherTypes = [];
+    let circularGroupErrors = [];
+    const closingValuations = [];
 
-        const category = (getChildText(sNode, 'PARENT', 'CATEGORY') || 'Finished Goods').replace(/\u0004/g, '').trim();
-        const uom = getChildText(sNode, 'BASEUNITS', 'ADDITIONALUNITS') || 'PCS';
-        const hsn = getChildText(sNode, 'HSNCODE', 'GSTDETAILS.LIST.HSNCODE') || '';
-        const gstNode = getChildren(sNode, 'GSTDETAILS.LIST')[0];
-        const gstRateRaw = gstNode
-            ? getChildText(gstNode, 'STATEWISEDETAILS.LIST.RATEDETAILS.LIST.GSTRATE', 'RATEDETAILS.LIST.GSTRATE')
-            : getChildText(sNode, 'GSTRATE');
-        const rateParsed = parseTallyAmount(getChildText(sNode, 'OPENINGRATE', 'STANDARDCOST', 'STANDARDPRICE'), null, false);
-        const qtyStr = getChildText(sNode, 'OPENINGBALANCE');
-        const qtyNum = parseFloat(String(qtyStr || '').replace(/[^\d.-]/g, '')) || 0;
-
-        stockItems.push({
-            item_name: itemName,
-            category: category === 'Primary' ? 'General' : category,
-            unit_of_measure: uom.slice(0, 30),
-            hsn_code: hsn.slice(0, 20),
-            gst_rate: normalizeGstRate(gstRateRaw || 18),
-            unit_rate: rateParsed.amount,
-            opening_qty: Math.abs(qtyNum)
-        });
+    if (formatInfo.source_format === RECOGNIZED_FORMATS.UNKNOWN_ACCOUNTING_XML) {
+        return {
+            header: headerInfo,
+            format_info: formatInfo,
+            groups: [],
+            ledgers: [],
+            stockItems: [],
+            vouchers: [],
+            closingValuations: [],
+            currencies: [],
+            units: [],
+            godowns: [],
+            stockGroups: [],
+            stockCategories: [],
+            costCategories: [],
+            costCentres: [],
+            voucherTypes: [],
+            circular_group_errors: [],
+            unmapped_financial_fields: [],
+            total_vouchers_in_xml: 0,
+            filtered_out_vouchers_count: 0,
+            detected_months: [],
+            trialBalanceRows: [],
+            balanceSheetRows: [],
+            profitLossRows: []
+        };
     }
 
-    // 4. Vouchers (<VOUCHER>)
-    const rawVoucherNodes = findNodes(tree, 'VOUCHER');
-    const allVouchers = [];
-    for (let idx = 0; idx < rawVoucherNodes.length; idx++) {
-        const vNode = rawVoucherNodes[idx];
-        const vTypeRaw = getChildText(vNode, 'VOUCHERTYPENAME') || vNode.attrs?.VCHTYPE || 'Journal';
-        const vDateRaw = getChildText(vNode, 'DATE', 'EFFECTIVEDATE') || vNode.attrs?.DATE || '';
-        const vDate = parseTallyDate(vDateRaw);
-        const vNumber = getChildText(vNode, 'VOUCHERNUMBER') || `TALLY-${vDate || 'NODATE'}-${idx + 1}`;
-        const narration = getChildText(vNode, 'NARRATION') || null;
-        const reference = getChildText(vNode, 'REFERENCE') || null;
-        const refDate = parseTallyDate(getChildText(vNode, 'REFERENCEDATE'));
-        const guid = getChildText(vNode, 'GUID') || null;
-        const partyLedgerName = getChildText(vNode, 'PARTYLEDGERNAME', 'BASICBUYERNAME') || null;
-        const isCancelled = ['yes', 'true', '1'].includes(getChildText(vNode, 'ISCANCELLED').toLowerCase());
-        const isOptional = ['yes', 'true', '1'].includes(getChildText(vNode, 'ISOPTIONAL').toLowerCase());
+    if (formatInfo.source_format === RECOGNIZED_FORMATS.CUSTOM_MAPPED) {
+        const activeMapping = formatInfo.active_mapping;
+        const treeToWalk = scan.tree || parseXmlToTree(xmlTextOrBuffer);
+        const extracted = extractWithCustomMapping(treeToWalk, activeMapping);
 
-        // Gather ledger entries from both <ALLLEDGERENTRIES.LIST> / <LEDGERENTRIES.LIST>
-        const entryNodes = [
-            ...getChildren(vNode, 'ALLLEDGERENTRIES.LIST'),
-            ...getChildren(vNode, 'LEDGERENTRIES.LIST')
-        ];
-
-        const parsedLines = [];
-        for (const eNode of entryNodes) {
-            const lName = getChildText(eNode, 'LEDGERNAME');
-            if (!lName) continue;
-            const deemedRaw = getChildText(eNode, 'ISDEEMEDPOSITIVE');
-            const isDeemed = deemedRaw ? deemedRaw.toLowerCase() === 'yes' : null;
-            const amtInfo = parseTallyAmount(getChildText(eNode, 'AMOUNT'), isDeemed, true);
-            if (amtInfo.amount <= 0) continue;
-
-            const billAllocs = getChildren(eNode, 'BILLALLOCATIONS.LIST').map((bNode) => {
-                const bAmt = parseTallyAmount(getChildText(bNode, 'AMOUNT'), isDeemed, true);
-                return {
-                    bill_reference_no: getChildText(bNode, 'NAME') || vNumber,
-                    reference_type: (getChildText(bNode, 'BILLTYPE') || '').toUpperCase().includes('AGST') ? 'AGST_REF' : 'NEW_REF',
-                    amount: bAmt.amount || amtInfo.amount,
-                    dr_cr: amtInfo.side
-                };
-            });
-
-            parsedLines.push({
-                ledger_name: lName,
-                debit_amount: amtInfo.side === 'DR' ? amtInfo.amount : 0,
-                credit_amount: amtInfo.side === 'CR' ? amtInfo.amount : 0,
-                bill_allocations: billAllocs
-            });
+        groupsRaw = extracted.groups.map((g) => ({
+            ...g,
+            canonical_code: resolveCanonicalGroupCode(g.group_name),
+            parent_canonical_code: resolveCanonicalGroupCode(g.parent_name)
+        }));
+        ledgers = extracted.ledgers.map((l) => {
+            for (const cv of l.closing_valuations || []) {
+                closingValuations.push({
+                    ledger_name: l.ledger_name,
+                    ledger_guid: l.guid || null,
+                    ...cv
+                });
+            }
+            return {
+                ...l,
+                reserved_name: null,
+                is_reserved_pnl: l.ledger_name.toLowerCase() === 'profit & loss a/c' && (!l.parent_group_name || l.parent_group_name.toLowerCase() === 'primary'),
+                parent_canonical_code: l.parent_group_name ? resolveCanonicalGroupCode(l.parent_group_name) : null,
+                closing_balance_xml: 0,
+                closing_balance_type_xml: 'DR',
+                tax_type: null,
+                mailing_details: null,
+                banking_details: null,
+                tax_details: null
+            };
+        });
+        stockItems = extracted.stockItems;
+        allVouchers = extracted.vouchers.map((v) => ({
+            ...v,
+            voucher_type_code: normalizeVoucherTypeCode(v.voucher_type_raw),
+            reference_date: null,
+            party_ledger_name: null,
+            composite_hash: computeVoucherCompositeHash({ ...v, voucher_type_code: normalizeVoucherTypeCode(v.voucher_type_raw) })
+        }));
+    } else {
+        // Recognized Tally / Tectum Interchange XML
+        // 0. Currencies, Units, Godowns, StockGroups, StockCategories, CostCategories, CostCentres, VoucherTypes
+        for (const cNode of captured.get('CURRENCY') || []) {
+            const name = getNameFromTallyNode(cNode);
+            if (name) {
+                currencies.push({
+                    symbol: name,
+                    mailing_name: getChildText(cNode, 'MAILINGNAME', 'EXPANDEDSYMBOL') || name,
+                    decimal_places: parseInt(getChildText(cNode, 'DECIMALPLACES'), 10) || 2,
+                    guid: getChildText(cNode, 'GUID') || null
+                });
+            }
         }
-
-        // Also inspect <ALLINVENTORYENTRIES.LIST><ACCOUNTINGALLOCATIONS.LIST> (Invoice-mode Sales/Purchase XML)
-        const invNodes = [
-            ...getChildren(vNode, 'ALLINVENTORYENTRIES.LIST'),
-            ...getChildren(vNode, 'INVENTORYENTRIES.LIST')
-        ];
-        for (const invNode of invNodes) {
-            const acctAllocs = getChildren(invNode, 'ACCOUNTINGALLOCATIONS.LIST');
-            for (const aNode of acctAllocs) {
-                const lName = getChildText(aNode, 'LEDGERNAME');
-                if (!lName) continue;
-                const deemedRaw = getChildText(aNode, 'ISDEEMEDPOSITIVE');
-                const isDeemed = deemedRaw ? deemedRaw.toLowerCase() === 'yes' : null;
-                const amtInfo = parseTallyAmount(getChildText(aNode, 'AMOUNT'), isDeemed, true);
-                if (amtInfo.amount <= 0) continue;
-
-                parsedLines.push({
-                    ledger_name: lName,
-                    debit_amount: amtInfo.side === 'DR' ? amtInfo.amount : 0,
-                    credit_amount: amtInfo.side === 'CR' ? amtInfo.amount : 0,
-                    bill_allocations: []
+        for (const uNode of captured.get('UNIT') || []) {
+            const name = getNameFromTallyNode(uNode);
+            if (name) {
+                units.push({
+                    symbol: name,
+                    formal_name: getChildText(uNode, 'FORMALNAME') || name,
+                    decimal_places: parseInt(getChildText(uNode, 'DECIMALPLACES'), 10) || 0,
+                    guid: getChildText(uNode, 'GUID') || null
+                });
+            }
+        }
+        for (const gdNode of captured.get('GODOWN') || []) {
+            const name = getNameFromTallyNode(gdNode);
+            if (name) {
+                godowns.push({
+                    godown_name: name,
+                    parent_name: getChildText(gdNode, 'PARENT') || 'Primary',
+                    guid: getChildText(gdNode, 'GUID') || null
+                });
+            }
+        }
+        for (const sgNode of captured.get('STOCKGROUP') || []) {
+            const name = getNameFromTallyNode(sgNode);
+            if (name) {
+                stockGroups.push({
+                    stock_group_name: name,
+                    parent_name: getChildText(sgNode, 'PARENT') || 'Primary',
+                    guid: getChildText(sgNode, 'GUID') || null
+                });
+            }
+        }
+        for (const scNode of captured.get('STOCKCATEGORY') || []) {
+            const name = getNameFromTallyNode(scNode);
+            if (name) {
+                stockCategories.push({
+                    stock_category_name: name,
+                    parent_name: getChildText(scNode, 'PARENT') || 'Primary',
+                    guid: getChildText(scNode, 'GUID') || null
+                });
+            }
+        }
+        for (const ccCatNode of captured.get('COSTCATEGORY') || []) {
+            const name = getNameFromTallyNode(ccCatNode);
+            if (name) {
+                costCategories.push({
+                    category_name: name,
+                    allocate_revenue: ['yes', 'true', '1'].includes(getChildText(ccCatNode, 'ALLOCATEREVENUE').toLowerCase()),
+                    allocate_non_revenue: ['yes', 'true', '1'].includes(getChildText(ccCatNode, 'ALLOCATENONREVENUE').toLowerCase()),
+                    guid: getChildText(ccCatNode, 'GUID') || null
+                });
+            }
+        }
+        for (const ccNode of captured.get('COSTCENTRE') || []) {
+            const name = getNameFromTallyNode(ccNode);
+            if (name) {
+                costCentres.push({
+                    cost_centre_name: name,
+                    category_name: getChildText(ccNode, 'CATEGORY') || 'Primary Cost Category',
+                    parent_name: getChildText(ccNode, 'PARENT') || 'Primary',
+                    guid: getChildText(ccNode, 'GUID') || null
+                });
+            }
+        }
+        for (const vtNode of captured.get('VOUCHERTYPE') || []) {
+            const name = getNameFromTallyNode(vtNode);
+            if (name) {
+                const parent = getChildText(vtNode, 'PARENT') || name;
+                voucherTypes.push({
+                    voucher_type_name: name,
+                    parent_name: parent,
+                    base_category: normalizeVoucherTypeCode(parent),
+                    numbering_method: getChildText(vtNode, 'NUMBERINGMETHOD') || 'Automatic',
+                    guid: getChildText(vtNode, 'GUID') || null
                 });
             }
         }
 
-        // Merge duplicate same-ledger same-side lines from multi-item inventory allocations cleanly
-        const mergedMap = new Map();
-        for (const line of parsedLines) {
-            const sideKey = line.debit_amount > 0 ? 'DR' : 'CR';
-            const k = `${line.ledger_name.toLowerCase()}::${sideKey}`;
-            if (mergedMap.has(k)) {
-                const prev = mergedMap.get(k);
-                prev.debit_amount = +(prev.debit_amount + line.debit_amount).toFixed(2);
-                prev.credit_amount = +(prev.credit_amount + line.credit_amount).toFixed(2);
-                prev.bill_allocations.push(...line.bill_allocations);
-            } else {
-                mergedMap.set(k, { ...line, bill_allocations: [...line.bill_allocations] });
-            }
-        }
-        const finalLines = Array.from(mergedMap.values());
-        const totalDebit = +finalLines.reduce((s, l) => s + l.debit_amount, 0).toFixed(2);
-        const totalCredit = +finalLines.reduce((s, l) => s + l.credit_amount, 0).toFixed(2);
+        // 1. Groups (<GROUP>)
+        const seenGroupNames = new Set();
+        for (const gNode of captured.get('GROUP') || []) {
+            const groupName = getNameFromTallyNode(gNode);
+            if (!groupName || groupName.toLowerCase() === 'primary') continue;
+            if (seenGroupNames.has(groupName.toLowerCase())) continue;
+            seenGroupNames.add(groupName.toLowerCase());
 
-        allVouchers.push({
-            voucher_type_raw: vTypeRaw,
-            voucher_type_code: normalizeVoucherTypeCode(vTypeRaw),
-            voucher_number: vNumber,
-            voucher_date: vDate,
-            narration,
-            reference_number: reference,
-            reference_date: refDate,
-            guid,
-            party_ledger_name: partyLedgerName,
-            is_cancelled: isCancelled,
-            is_optional: isOptional,
-            total_debit: totalDebit,
-            total_credit: totalCredit,
-            is_balanced: totalDebit > 0 && Math.abs(totalDebit - totalCredit) < 0.01,
-            lines: finalLines
-        });
+            const rawParent = getChildText(gNode, 'PARENT') || 'Primary';
+            const parentClean = rawParent.replace(/\u0004/g, '').trim() || 'Primary';
+            const guid = getChildText(gNode, 'GUID') || gNode.attrs?.REMOTEID || null;
+            const masterId = getChildText(gNode, 'MASTERID') || null;
+            const remoteId = gNode.attrs?.REMOTEID || null;
+            const tallyNatureHint = getChildText(gNode, 'BASICGROUPISDEEMEDPOS', 'NATURE') || '';
+            const isRevRaw = getChildText(gNode, 'ISREVENUE').toLowerCase();
+            const isRevenue = isRevRaw ? ['yes', 'true', '1'].includes(isRevRaw) : null;
+            // IMPORTANT FIX: Read AFFECTSGROSSPROFIT strictly, NOT ISDEEMEDPOSITIVE (which indicates Debit normal balance in Tally)
+            const affectsGp = ['yes', 'true', '1'].includes(getChildText(gNode, 'AFFECTSGROSSPROFIT').toLowerCase());
+            const isSubledger = ['yes', 'true', '1'].includes(getChildText(gNode, 'ISSUBLEDGER').toLowerCase());
+            const netBalance = ['yes', 'true', '1'].includes(getChildText(gNode, 'NETTBALANCES', 'NETBALANCEREPORTING').toLowerCase());
+
+            groupsRaw.push({
+                group_name: groupName,
+                alias: getAliasFromTallyNode(gNode) || null,
+                guid,
+                master_id: masterId,
+                remote_id: remoteId,
+                parent_name: parentClean,
+                canonical_code: resolveCanonicalGroupCode(groupName),
+                parent_canonical_code: resolveCanonicalGroupCode(parentClean),
+                tally_nature_hint: tallyNatureHint,
+                is_revenue: isRevenue,
+                affects_gross_profit: affectsGp,
+                is_sub_ledger: isSubledger,
+                net_balance_reporting: netBalance
+            });
+        }
+
+        // 2. Ledgers (<LEDGER>) including <LEDGERCLOSINGVALUES.LIST>
+        const seenLedgerNames = new Set();
+        for (const lNode of captured.get('LEDGER') || []) {
+            const ledgerName = getNameFromTallyNode(lNode);
+            if (!ledgerName) continue;
+            if (seenLedgerNames.has(ledgerName.toLowerCase())) continue;
+            seenLedgerNames.add(ledgerName.toLowerCase());
+
+            const rawParentGroup = getChildText(lNode, 'PARENT').replace(/\u0004/g, '').trim();
+            const guid = getChildText(lNode, 'GUID') || lNode.attrs?.REMOTEID || null;
+            const masterId = getChildText(lNode, 'MASTERID') || null;
+            const remoteId = lNode.attrs?.REMOTEID || null;
+            const reservedName = lNode.attrs?.RESERVEDNAME || null;
+            const isReservedPnl = Boolean(
+                (reservedName && reservedName.toLowerCase() === 'profit & loss a/c') ||
+                (ledgerName.toLowerCase() === 'profit & loss a/c' && (!rawParentGroup || rawParentGroup.toLowerCase() === 'primary'))
+            );
+            const parentGroup = isReservedPnl ? 'Primary' : rawParentGroup;
+            const startingFrom = parseUniversalDate(getChildText(lNode, 'STARTINGFROM', 'OPENINGBALANCEDATE'));
+            const opParsed = parseDecimalAmount(getChildText(lNode, 'OPENINGBALANCE'), null, true);
+            const clParsed = parseDecimalAmount(getChildText(lNode, 'CLOSINGBALANCE'), null, true);
+
+            // Extract ALL dated <LEDGERCLOSINGVALUES.LIST> (generic for any ledger, e.g. Stock-in-hand)
+            const ledgerClosingList = [];
+            for (const clNode of getChildren(lNode, 'LEDGERCLOSINGVALUES.LIST')) {
+                const rawDate = getChildText(clNode, 'DATE', 'VALUATIONDATE');
+                const rawAmt = getChildText(clNode, 'AMOUNT', 'VALUE');
+                const valDate = parseUniversalDate(rawDate);
+                const valParsed = parseDecimalAmount(rawAmt, null, true);
+                // Preserve explicit 0 valuations as well as positive/negative valuations when DATE & AMOUNT are present
+                if (valDate && !valParsed.isMissing) {
+                    const entry = {
+                        ledger_name: ledgerName,
+                        ledger_guid: guid,
+                        parent_group_name: parentGroup,
+                        valuation_date: valDate,
+                        amount: valParsed.amount,
+                        balance_type: valParsed.side,
+                        is_explicit_zero: valParsed.isExplicitZero,
+                        valuation_type: 'CLOSING_STOCK'
+                    };
+                    ledgerClosingList.push(entry);
+                    closingValuations.push(entry);
+                }
+            }
+
+            const addrNode = getChildren(lNode, 'ADDRESS.LIST')[0];
+            const addressLines = addrNode
+                ? getChildren(addrNode, 'ADDRESS').map((a) => a.text.trim()).filter(Boolean)
+                : [];
+            const gstin = getChildText(lNode, 'PARTYGSTIN', 'GSTIN', 'LEDGSTADDRESS.LIST.GSTIN') || null;
+            const pan = getChildText(lNode, 'INCOMETAXNUMBER', 'PAN') || null;
+            const phone = getChildText(lNode, 'LEDGERPHONE', 'LEDGERMOBILE') || null;
+            const email = getChildText(lNode, 'EMAIL') || null;
+            const stateName = getChildText(lNode, 'LEDSTATENAME', 'STATENAME') || null;
+            const pincode = getChildText(lNode, 'PINCODE') || null;
+            const gstHead = getChildText(lNode, 'GSTDUTYHEAD', 'TAXTYPE') || null;
+            const bankDetailsNode = getChildren(lNode, 'BANKDETAILS.LIST')[0];
+            const bankAcc = getChildText(lNode, 'BANKDETAILS', 'ACCOUNTNUMBER') || getChildText(bankDetailsNode, 'ACCOUNTNUMBER') || null;
+            const ifsc = getChildText(lNode, 'IFSCODE', 'IFSC') || getChildText(bankDetailsNode, 'IFSCODE') || null;
+            const bankName = getChildText(lNode, 'BANKBRANCHNAME', 'BANKNAME') || getChildText(bankDetailsNode, 'BANKNAME') || null;
+            const billByBill = ['yes', 'true', '1'].includes(getChildText(lNode, 'ISBILLWISEON').toLowerCase());
+            const costCentre = ['yes', 'true', '1'].includes(getChildText(lNode, 'ISCOSTCENTRESON').toLowerCase());
+            const currencyCode = getChildText(lNode, 'CURRENCYNAME') || 'INR';
+
+            const mappedTaxType = (() => {
+                const upper = String(gstHead || '').trim().toUpperCase();
+                if (['CGST', 'SGST', 'IGST', 'CESS', 'TDS', 'TCS', 'GST'].includes(upper)) return upper;
+                if (upper.includes('CGST')) return 'CGST';
+                if (upper.includes('SGST')) return 'SGST';
+                if (upper.includes('IGST')) return 'IGST';
+                if (upper.includes('TDS')) return 'TDS';
+                if (upper.includes('TCS')) return 'TCS';
+                if (upper.includes('CESS')) return 'CESS';
+                return null;
+            })();
+
+            ledgers.push({
+                ledger_name: ledgerName,
+                alias: getAliasFromTallyNode(lNode) || null,
+                guid,
+                master_id: masterId,
+                remote_id: remoteId,
+                reserved_name: reservedName,
+                is_reserved_pnl: isReservedPnl,
+                parent_group_name: parentGroup,
+                parent_canonical_code: parentGroup ? resolveCanonicalGroupCode(parentGroup) : null,
+                starting_from: startingFrom,
+                currency_code: currencyCode === '₹' ? 'INR' : currencyCode.slice(0, 10),
+                opening_balance: opParsed.amount,
+                opening_balance_type: opParsed.side,
+                opening_is_missing: opParsed.isMissing,
+                closing_balance_xml: clParsed.amount,
+                closing_balance_type_xml: clParsed.side,
+                closing_valuations: ledgerClosingList,
+                maintain_bill_by_bill: billByBill,
+                is_cost_centres_applicable: costCentre,
+                tax_type: mappedTaxType,
+                tax_head_raw: gstHead,
+                gstin,
+                pan,
+                mailing_details: (addressLines.length || stateName || pincode || phone || email || gstin || pan)
+                    ? { address: addressLines.join(', '), state: stateName, pincode, phone, email, gstin, pan }
+                    : null,
+                banking_details: (bankAcc || ifsc || bankName)
+                    ? { account_number: bankAcc, ifsc, bank_name: bankName }
+                    : null,
+                tax_details: (gstin || gstHead || pan)
+                    ? { gstin, tax_head: gstHead, pan }
+                    : null
+            });
+        }
+
+        // 3. Stock Items (<STOCKITEM>)
+        const seenItems = new Set();
+        for (const sNode of captured.get('STOCKITEM') || []) {
+            const itemName = getNameFromTallyNode(sNode);
+            if (!itemName || seenItems.has(itemName.toLowerCase())) continue;
+            seenItems.add(itemName.toLowerCase());
+
+            const category = (getChildText(sNode, 'PARENT', 'CATEGORY') || 'Finished Goods').replace(/\u0004/g, '').trim();
+            const uom = getChildText(sNode, 'BASEUNITS', 'ADDITIONALUNITS') || 'PCS';
+            const hsn = getChildText(sNode, 'HSNCODE', 'GSTDETAILS.LIST.HSNCODE') || '';
+            const gstNode = getChildren(sNode, 'GSTDETAILS.LIST')[0];
+            const gstRateRaw = gstNode
+                ? getChildText(gstNode, 'STATEWISEDETAILS.LIST.RATEDETAILS.LIST.GSTRATE', 'RATEDETAILS.LIST.GSTRATE')
+                : getChildText(sNode, 'GSTRATE');
+            const rateParsed = parseDecimalAmount(getChildText(sNode, 'OPENINGRATE', 'STANDARDCOST', 'STANDARDPRICE'), null, false);
+            const qtyStr = getChildText(sNode, 'OPENINGBALANCE');
+            const qtyNum = parseFloat(String(qtyStr || '').replace(/[^\d.-]/g, '')) || 0;
+            const opValueParsed = parseDecimalAmount(getChildText(sNode, 'OPENINGVALUE'), null, true);
+            const guid = getChildText(sNode, 'GUID') || sNode.attrs?.REMOTEID || null;
+
+            const batches = getChildren(sNode, 'BATCHALLOCATIONS.LIST').map((bNode) => ({
+                batch_name: getChildText(bNode, 'BATCHNAME') || null,
+                godown_name: getChildText(bNode, 'GODOWNNAME') || null,
+                opening_qty: parseFloat(String(getChildText(bNode, 'OPENINGBALANCE') || '').replace(/[^\d.-]/g, '')) || 0,
+                opening_rate: parseDecimalAmount(getChildText(bNode, 'OPENINGRATE'), null, false).amount,
+                opening_value: parseDecimalAmount(getChildText(bNode, 'OPENINGVALUE'), null, true).amount
+            })).filter((b) => b.batch_name || b.godown_name || b.opening_qty !== 0);
+
+            stockItems.push({
+                item_name: itemName,
+                guid,
+                category: category === 'Primary' ? 'General' : category,
+                unit_of_measure: uom.slice(0, 30),
+                hsn_code: hsn.slice(0, 20),
+                gst_rate: normalizeGstRate(gstRateRaw || 18),
+                unit_rate: rateParsed.amount,
+                opening_qty: Math.abs(qtyNum),
+                opening_value: opValueParsed.amount,
+                batches
+            });
+        }
+
+        // 4. Vouchers (<VOUCHER>)
+        const rawVoucherNodes = captured.get('VOUCHER') || [];
+        for (let idx = 0; idx < rawVoucherNodes.length; idx++) {
+            const vNode = rawVoucherNodes[idx];
+            const vTypeRaw = getChildText(vNode, 'VOUCHERTYPENAME') || vNode.attrs?.VCHTYPE || 'Journal';
+            const vDateRaw = getChildText(vNode, 'DATE', 'EFFECTIVEDATE') || vNode.attrs?.DATE || '';
+            const vDate = parseUniversalDate(vDateRaw);
+            const effDate = parseUniversalDate(getChildText(vNode, 'EFFECTIVEDATE')) || vDate;
+            const vNumber = getChildText(vNode, 'VOUCHERNUMBER') || `TALLY-${vDate || 'NODATE'}-${idx + 1}`;
+            const narration = getChildText(vNode, 'NARRATION') || null;
+            const reference = getChildText(vNode, 'REFERENCE') || null;
+            const refDate = parseUniversalDate(getChildText(vNode, 'REFERENCEDATE'));
+            const guid = getChildText(vNode, 'GUID') || vNode.attrs?.REMOTEID || vNode.attrs?.VCHKEY || null;
+            const remoteId = vNode.attrs?.REMOTEID || null;
+            const masterId = getChildText(vNode, 'MASTERID') || null;
+            const alterId = getChildText(vNode, 'ALTERID') || null;
+            const partyLedgerName = getChildText(vNode, 'PARTYLEDGERNAME', 'BASICBUYERNAME') || null;
+            const isCancelled = ['yes', 'true', '1'].includes(getChildText(vNode, 'ISCANCELLED').toLowerCase());
+            const isDeleted = ['yes', 'true', '1'].includes(getChildText(vNode, 'ISDELETED').toLowerCase());
+            const isOptional = ['yes', 'true', '1'].includes(getChildText(vNode, 'ISOPTIONAL').toLowerCase());
+
+            const entryNodes = [
+                ...getChildren(vNode, 'ALLLEDGERENTRIES.LIST'),
+                ...getChildren(vNode, 'LEDGERENTRIES.LIST')
+            ];
+
+            const parsedPrimaryLines = [];
+            for (const eNode of entryNodes) {
+                const lName = getChildText(eNode, 'LEDGERNAME');
+                if (!lName) continue;
+                const deemedRaw = getChildText(eNode, 'ISDEEMEDPOSITIVE');
+                const isDeemed = deemedRaw ? deemedRaw.toLowerCase() === 'yes' : null;
+                const amtInfo = parseDecimalAmount(getChildText(eNode, 'AMOUNT'), isDeemed, true);
+                if (amtInfo.amount <= 0) continue;
+
+                const billAllocs = getChildren(eNode, 'BILLALLOCATIONS.LIST').map((bNode) => {
+                    const bAmt = parseDecimalAmount(getChildText(bNode, 'AMOUNT'), isDeemed, true);
+                    const bTypeRaw = (getChildText(bNode, 'BILLTYPE') || '').toUpperCase();
+                    const refType = bTypeRaw.includes('AGST') ? 'AGST_REF' : (bTypeRaw.includes('ADV') ? 'ADVANCE' : (bTypeRaw.includes('ON') ? 'ON_ACCOUNT' : 'NEW_REF'));
+                    return {
+                        bill_reference_no: getChildText(bNode, 'NAME') || vNumber,
+                        reference_type: refType,
+                        amount: bAmt.amount || amtInfo.amount,
+                        dr_cr: amtInfo.side
+                    };
+                }).filter((b) => b.bill_reference_no && b.amount > 0);
+
+                const bankAllocs = getChildren(eNode, 'BANKALLOCATIONS.LIST').map((bkNode) => {
+                    const bkAmt = parseDecimalAmount(getChildText(bkNode, 'AMOUNT'), isDeemed, true);
+                    return {
+                        instrument_date: parseUniversalDate(getChildText(bkNode, 'INSTRUMENTDATE', 'DATE')),
+                        transaction_type: getChildText(bkNode, 'TRANSACTIONTYPE') || null,
+                        transfer_mode: getChildText(bkNode, 'TRANSFERMODE') || null,
+                        payment_favouring: getChildText(bkNode, 'PAYMENTFAVOURING') || null,
+                        instrument_number: getChildText(bkNode, 'INSTRUMENTNUMBER', 'UNIQUEREFERENCENUMBER') || null,
+                        amount: bkAmt.amount || amtInfo.amount
+                    };
+                }).filter((bk) => bk.transaction_type || bk.transfer_mode || bk.instrument_number || bk.amount > 0);
+
+                const costAllocs = [];
+                for (const catNode of getChildren(eNode, 'CATEGORYALLOCATIONS.LIST')) {
+                    const catName = getChildText(catNode, 'CATEGORY') || 'Primary Cost Category';
+                    for (const ccNode of getChildren(catNode, 'COSTCENTREALLOCATIONS.LIST')) {
+                        const ccName = getChildText(ccNode, 'NAME', 'COSTCENTRENAME');
+                        const ccAmt = parseDecimalAmount(getChildText(ccNode, 'AMOUNT'), isDeemed, true);
+                        if (ccName && ccAmt.amount > 0) {
+                            costAllocs.push({ category: catName, cost_centre_name: ccName, amount: ccAmt.amount });
+                        }
+                    }
+                }
+                for (const ccNode of getChildren(eNode, 'COSTCENTREALLOCATIONS.LIST')) {
+                    const ccName = getChildText(ccNode, 'NAME', 'COSTCENTRENAME');
+                    const ccAmt = parseDecimalAmount(getChildText(ccNode, 'AMOUNT'), isDeemed, true);
+                    if (ccName && ccAmt.amount > 0) {
+                        costAllocs.push({ category: 'Primary Cost Category', cost_centre_name: ccName, amount: ccAmt.amount });
+                    }
+                }
+
+                parsedPrimaryLines.push({
+                    ledger_name: lName,
+                    debit_amount: amtInfo.side === 'DR' ? amtInfo.amount : 0,
+                    credit_amount: amtInfo.side === 'CR' ? amtInfo.amount : 0,
+                    bill_allocations: billAllocs,
+                    bank_allocations: bankAllocs,
+                    cost_centre_allocations: costAllocs,
+                    inventory_allocations: []
+                });
+            }
+
+            // Inspect Inventory entries & Accounting Allocations carefully WITHOUT double counting!
+            const invNodes = [
+                ...getChildren(vNode, 'ALLINVENTORYENTRIES.LIST'),
+                ...getChildren(vNode, 'INVENTORYENTRIES.LIST')
+            ];
+            const invAcctLines = [];
+            const invItemSnapshots = [];
+            for (const invNode of invNodes) {
+                const stockItemName = getChildText(invNode, 'STOCKITEMNAME');
+                const qtyRaw = getChildText(invNode, 'BILLEDQTY', 'ACTUALQTY');
+                const rateRaw = getChildText(invNode, 'RATE');
+                const invAmt = parseDecimalAmount(getChildText(invNode, 'AMOUNT'), null, true);
+                if (stockItemName) {
+                    invItemSnapshots.push({
+                        stock_item_name: stockItemName,
+                        quantity: parseFloat(String(qtyRaw || '').replace(/[^\d.-]/g, '')) || 0,
+                        rate: parseDecimalAmount(rateRaw, null, false).amount,
+                        amount: invAmt.amount,
+                        godown_name: getChildText(invNode, 'GODOWNNAME', 'BATCHALLOCATIONS.LIST.GODOWNNAME') || null,
+                        batch_name: getChildText(invNode, 'BATCHALLOCATIONS.LIST.BATCHNAME') || null
+                    });
+                }
+
+                for (const aNode of getChildren(invNode, 'ACCOUNTINGALLOCATIONS.LIST')) {
+                    const lName = getChildText(aNode, 'LEDGERNAME');
+                    if (!lName) continue;
+                    const deemedRaw = getChildText(aNode, 'ISDEEMEDPOSITIVE');
+                    const isDeemed = deemedRaw ? deemedRaw.toLowerCase() === 'yes' : null;
+                    const amtInfo = parseDecimalAmount(getChildText(aNode, 'AMOUNT'), isDeemed, true);
+                    if (amtInfo.amount <= 0) continue;
+
+                    invAcctLines.push({
+                        ledger_name: lName,
+                        debit_amount: amtInfo.side === 'DR' ? amtInfo.amount : 0,
+                        credit_amount: amtInfo.side === 'CR' ? amtInfo.amount : 0,
+                        bill_allocations: [],
+                        bank_allocations: [],
+                        cost_centre_allocations: [],
+                        inventory_allocations: invItemSnapshots
+                    });
+                }
+            }
+
+            // Guard against nested allocation double counting:
+            // Only incorporate invAcctLines if primary ALLLEDGERENTRIES.LIST doesn't already balance on its own.
+            const primDr = +parsedPrimaryLines.reduce((s, l) => s + l.debit_amount, 0).toFixed(4);
+            const primCr = +parsedPrimaryLines.reduce((s, l) => s + l.credit_amount, 0).toFixed(4);
+            const primaryAlreadyBalanced = primDr > 0 && Math.abs(primDr - primCr) < 0.005;
+
+            let parsedLines = parsedPrimaryLines;
+            if (!primaryAlreadyBalanced && invAcctLines.length > 0) {
+                parsedLines = [...parsedPrimaryLines, ...invAcctLines];
+            } else if (invItemSnapshots.length > 0 && parsedPrimaryLines.length > 0) {
+                parsedPrimaryLines[0].inventory_allocations = invItemSnapshots;
+            }
+
+            // Merge duplicate same-ledger same-side lines cleanly while preserving all allocations
+            const mergedMap = new Map();
+            for (const line of parsedLines) {
+                const sideKey = line.debit_amount > 0 ? 'DR' : 'CR';
+                const k = `${line.ledger_name.toLowerCase()}::${sideKey}`;
+                if (mergedMap.has(k)) {
+                    const prev = mergedMap.get(k);
+                    prev.debit_amount = +(prev.debit_amount + line.debit_amount).toFixed(4);
+                    prev.credit_amount = +(prev.credit_amount + line.credit_amount).toFixed(4);
+                    prev.bill_allocations.push(...(line.bill_allocations || []));
+                    prev.bank_allocations.push(...(line.bank_allocations || []));
+                    prev.cost_centre_allocations.push(...(line.cost_centre_allocations || []));
+                    prev.inventory_allocations.push(...(line.inventory_allocations || []));
+                } else {
+                    mergedMap.set(k, {
+                        ...line,
+                        bill_allocations: [...(line.bill_allocations || [])],
+                        bank_allocations: [...(line.bank_allocations || [])],
+                        cost_centre_allocations: [...(line.cost_centre_allocations || [])],
+                        inventory_allocations: [...(line.inventory_allocations || [])]
+                    });
+                }
+            }
+
+            const finalLines = Array.from(mergedMap.values());
+            const totalDebit = +finalLines.reduce((s, l) => s + l.debit_amount, 0).toFixed(4);
+            const totalCredit = +finalLines.reduce((s, l) => s + l.credit_amount, 0).toFixed(4);
+
+            const vObj = {
+                voucher_type_raw: vTypeRaw,
+                voucher_type_code: normalizeVoucherTypeCode(vTypeRaw),
+                voucher_number: vNumber,
+                voucher_date: vDate,
+                effective_date: effDate,
+                narration,
+                reference_number: reference,
+                reference_date: refDate,
+                guid,
+                remote_id: remoteId,
+                master_id: masterId,
+                alter_id: alterId,
+                party_ledger_name: partyLedgerName,
+                is_cancelled: isCancelled || isDeleted,
+                is_optional: isOptional,
+                total_debit: +totalDebit.toFixed(2),
+                total_credit: +totalCredit.toFixed(2),
+                total_debit_exact: totalDebit,
+                total_credit_exact: totalCredit,
+                is_balanced: totalDebit > 0 && Math.abs(totalDebit - totalCredit) < 0.005,
+                lines: finalLines
+            };
+            vObj.composite_hash = computeVoucherCompositeHash(vObj);
+            allVouchers.push(vObj);
+        }
     }
 
-    // Apply Month / Date filter to Vouchers
+    const sortedGrpResult = sortGroupsParentFirst(groupsRaw);
+    const groups = sortedGrpResult.ordered;
+    circularGroupErrors = sortedGrpResult.circularErrors;
+
+    // Month / Date filter for Vouchers
     const cleanMonthFilter = String(monthFilter || '').trim().toLowerCase();
     let targetYearMonth = null;
     let targetMonthOnly = null;
@@ -1000,82 +1187,78 @@ export const parseTallyXmlEntities = (xmlTextOrBuffer, options = {}) => {
         return true;
     });
 
-    // 5. Report Lines: Trial Balance (<DSPACCNAME> + <DSPACCINFO>), Balance Sheet (<BSNAME> + <BSAMT>), Profit & Loss (<PLNAME> + <PLAMT>)
+    // 5. Report pairs (TB, BS, P&L)
     const trialBalanceRows = [];
     const balanceSheetRows = [];
     const profitLossRows = [];
 
-    const walkReportPairs = (node) => {
-        const ch = node?.children || [];
-        for (let i = 0; i < ch.length; i++) {
-            const cur = ch[i];
-            const next = ch[i + 1];
-
-            if (cur.tag === 'DSPACCNAME' && next?.tag === 'DSPACCINFO') {
-                const name = getChildText(cur, 'DSPDISPNAME', 'NAME');
-                const drInfo = parseTallyAmount(getChildText(next, 'DSPCLDRAMT.DSPCLDRAMTA', 'DSPCLDRAMT'), true, true);
-                const crInfo = parseTallyAmount(getChildText(next, 'DSPCLCRAMT.DSPCLCRAMTA', 'DSPCLCRAMT'), false, false);
-                if (name) {
-                    trialBalanceRows.push({
-                        account_name: name,
-                        closing_debit: drInfo.amount,
-                        closing_credit: crInfo.amount
-                    });
-                }
-                i++;
-                continue;
-            }
-
-            if (cur.tag === 'BSNAME' && next?.tag === 'BSAMT') {
-                const name = getChildText(cur, 'DSPACCNAME.DSPDISPNAME', 'NAME');
-                const subAmt = parseTallyAmount(getChildText(next, 'BSSUBAMT'), null, true);
-                const mainAmt = parseTallyAmount(getChildText(next, 'BSMAINAMT'), null, true);
-                const amt = mainAmt.amount > 0 ? mainAmt : subAmt;
-                if (name) {
-                    balanceSheetRows.push({
-                        particulars: name,
-                        amount: amt.amount,
-                        side: amt.side,
-                        is_total_or_group: mainAmt.amount > 0 && subAmt.amount === 0
-                    });
-                }
-                i++;
-                continue;
-            }
-
-            if (cur.tag === 'PLNAME' && next?.tag === 'PLAMT') {
-                const name = getChildText(cur, 'DSPACCNAME.DSPDISPNAME', 'NAME');
-                const subAmt = parseTallyAmount(getChildText(next, 'PLSUBAMT'), null, true);
-                const mainAmt = parseTallyAmount(getChildText(next, 'BSMAINAMT', 'PLMAINAMT'), null, true);
-                const amt = mainAmt.amount > 0 ? mainAmt : subAmt;
-                if (name) {
-                    profitLossRows.push({
-                        particulars: name,
-                        amount: amt.amount,
-                        side: amt.side,
-                        is_total_or_group: mainAmt.amount > 0 && subAmt.amount === 0
-                    });
-                }
-                i++;
-                continue;
-            }
-
-            walkReportPairs(cur);
+    for (const [nameNode, infoNode] of scan.reportPairs?.trialBalanceRows || []) {
+        const name = getChildText(nameNode, 'DSPDISPNAME', 'NAME');
+        const drInfo = parseDecimalAmount(getChildText(infoNode, 'DSPCLDRAMT.DSPCLDRAMTA', 'DSPCLDRAMT'), true, true);
+        const crInfo = parseDecimalAmount(getChildText(infoNode, 'DSPCLCRAMT.DSPCLCRAMTA', 'DSPCLCRAMT'), false, false);
+        if (name) {
+            trialBalanceRows.push({
+                account_name: name,
+                closing_debit: drInfo.amount,
+                closing_credit: crInfo.amount
+            });
         }
-    };
-    walkReportPairs(tree);
+    }
 
-    // Derive detected month buckets across vouchers for smart UI filtering
+    for (const [nameNode, amtNode] of scan.reportPairs?.balanceSheetRows || []) {
+        const name = getChildText(nameNode, 'DSPACCNAME.DSPDISPNAME', 'NAME');
+        const subAmt = parseDecimalAmount(getChildText(amtNode, 'BSSUBAMT'), null, true);
+        const mainAmt = parseDecimalAmount(getChildText(amtNode, 'BSMAINAMT'), null, true);
+        const amt = mainAmt.amount > 0 ? mainAmt : subAmt;
+        if (name) {
+            balanceSheetRows.push({
+                particulars: name,
+                amount: amt.amount,
+                side: amt.side,
+                is_total_or_group: mainAmt.amount > 0 && subAmt.amount === 0
+            });
+        }
+    }
+
+    for (const [nameNode, amtNode] of scan.reportPairs?.profitLossRows || []) {
+        const name = getChildText(nameNode, 'DSPACCNAME.DSPDISPNAME', 'NAME');
+        const subAmt = parseDecimalAmount(getChildText(amtNode, 'PLSUBAMT'), null, true);
+        const mainAmt = parseDecimalAmount(getChildText(amtNode, 'BSMAINAMT', 'PLMAINAMT'), null, true);
+        const amt = mainAmt.amount > 0 ? mainAmt : subAmt;
+        if (name) {
+            profitLossRows.push({
+                particulars: name,
+                amount: amt.amount,
+                side: amt.side,
+                is_total_or_group: mainAmt.amount > 0 && subAmt.amount === 0
+            });
+        }
+    }
+
     const detectedMonths = Array.from(
         new Set(allVouchers.map((v) => (v.voucher_date ? v.voucher_date.slice(0, 7) : null)).filter(Boolean))
     ).sort();
 
+    const unmappedFinancialFields = detectUnmappedFinancialFields(scan, formatInfo.source_format);
+
     return {
         header: headerInfo,
+        format_info: formatInfo,
         groups,
         ledgers,
         stockItems,
         vouchers,
+        closingValuations,
+        currencies,
+        units,
+        godowns,
+        stockGroups,
+        stockCategories,
+        costCategories,
+        costCentres,
+        voucherTypes,
+        circular_group_errors: circularGroupErrors,
+        unmapped_financial_fields: unmappedFinancialFields,
         total_vouchers_in_xml: allVouchers.length,
         filtered_out_vouchers_count: allVouchers.length - vouchers.length,
         detected_months: detectedMonths,
@@ -1086,19 +1269,22 @@ export const parseTallyXmlEntities = (xmlTextOrBuffer, options = {}) => {
 };
 
 const detectBestModule = (parsed, requestedModule = 'AUTO_DETECT') => {
-    if (requestedModule && requestedModule !== 'AUTO_DETECT' && VALID_MODULES.has(requestedModule)) {
+    if (requestedModule && !['AUTO_DETECT', 'UNIVERSAL_XML', 'COMBINED'].includes(requestedModule) && VALID_MODULES.has(requestedModule)) {
         return requestedModule;
     }
+    if (parsed.format_info?.source_format === RECOGNIZED_FORMATS.UNKNOWN_ACCOUNTING_XML) return 'CUSTOM_XML';
     if (parsed.trialBalanceRows.length > 0) return 'TRIAL_BALANCE';
     if (parsed.balanceSheetRows.length > 0) return 'BALANCE_SHEET';
     if (parsed.profitLossRows.length > 0) return 'PROFIT_AND_LOSS';
     if (parsed.vouchers.length > 0 && parsed.groups.length === 0 && parsed.ledgers.length === 0) return 'DAY_BOOK';
-    if (parsed.vouchers.length > 0) return 'AUTO_DETECT';
+    if (parsed.vouchers.length > 0 && (parsed.groups.length > 0 || parsed.ledgers.length > 0)) return 'AUTO_DETECT';
+    if (parsed.vouchers.length > 0) return 'DAY_BOOK';
     return 'MASTER_DATA';
 };
 
 /**
- * Dry-run preview against live company DB showing exact module & destination tables before committing.
+ * Dry-run preview against live company DB showing detected source format, target tables,
+ * validations, FY carry-forward checks, closing valuations, and conflicts before committing.
  */
 export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
     if (!companyId) throw createServiceError('Company ID is required.', 400);
@@ -1110,109 +1296,278 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
         fromDate = null,
         toDate = null,
         branchId = null,
-        stockTargetTable = 'products'
+        stockTargetTable = 'products',
+        autoCreateMissingLedgers = false,
+        customMapping = null,
+        mappingProfileId = null
     } = opts;
 
-    if (!xmlContent) throw createServiceError('Tally XML content or file is required.', 400);
+    if (!xmlContent) throw createServiceError('XML content or file is required.', 400);
     if (!VALID_MODULES.has(moduleType)) throw createServiceError(`Unsupported module type: ${moduleType}`, 400);
 
-    const parsed = parseTallyXmlEntities(xmlContent, { monthFilter, fromDate, toDate });
-    const resolvedModule = detectBestModule(parsed, moduleType);
+    // Load saved mapping profile if requested, or auto-match signature for custom XML
+    let mappingProfile = null;
+    if (mappingProfileId) {
+        const mpRes = await db.query(
+            `SELECT * FROM xml_mapping_profiles WHERE company_id = $1 AND profile_id = $2 AND is_active = TRUE LIMIT 1`,
+            [companyId, Number(mappingProfileId)]
+        );
+        mappingProfile = mpRes.rows[0] || null;
+        if (!mappingProfile) throw createServiceError(`Mapping profile ${mappingProfileId} not found.`, 404);
+    }
 
-    // Load current company masters for accurate match/diff preview
-    const [existingGroups, ledgersRes, vouchersRes, branchesRes, productsRes, rmRes, fyRes] = await Promise.all([
-        getCompanyGroupsHierarchy(db, companyId, { includeInactive: true }),
-        db.query(`SELECT ledger_id, ledger_name, ledger_code, group_id, opening_balance, opening_balance_type FROM ledgers WHERE company_id = $1`, [companyId]),
+    let parsed = parseTallyXmlEntities(xmlContent, {
+        monthFilter,
+        fromDate,
+        toDate,
+        customMapping,
+        mappingProfile
+    });
+
+    // If format is UNKNOWN_ACCOUNTING_XML and no explicit mapping was provided, check saved profiles matching root_signature
+    if (parsed.format_info?.source_format === RECOGNIZED_FORMATS.UNKNOWN_ACCOUNTING_XML && !customMapping && !mappingProfile) {
+        const sig = parsed.format_info.signature;
+        const savedRes = await db.query(
+            `SELECT * FROM xml_mapping_profiles WHERE company_id = $1 AND root_signature = $2 AND is_active = TRUE ORDER BY updated_at DESC LIMIT 1`,
+            [companyId, sig]
+        );
+        if (savedRes.rows.length > 0) {
+            mappingProfile = savedRes.rows[0];
+            parsed = parseTallyXmlEntities(xmlContent, {
+                monthFilter,
+                fromDate,
+                toDate,
+                mappingProfile
+            });
+        }
+    }
+
+    const resolvedModule = detectBestModule(parsed, moduleType);
+    const targetBranchId = branchId ? Number(branchId) : null;
+
+    // Load live company/branch masters for matching and conflict checks
+    // Note: include company-wide (branch_id IS NULL) reserved system ledgers so Profit & Loss A/c always matches in preview!
+    const [existingGroups, ledgersRes, vouchersRes, branchesRes, productsRes, rmRes, fyRes, valuationsRes, openingBalRes] = await Promise.all([
+        getCompanyGroupsHierarchy(db, companyId, { includeInactive: true, branchId: targetBranchId }),
+        db.query(
+            `SELECT ledger_id, branch_id, ledger_name, ledger_code, group_id, tally_guid, remote_id, master_id,
+                    is_reserved_system_account, system_role, opening_balance, opening_balance_type
+             FROM ledgers
+             WHERE company_id = $1
+               AND ($2::BIGINT IS NULL OR branch_id = $2::BIGINT OR (is_reserved_system_account = TRUE AND branch_id IS NULL))`,
+            [companyId, targetBranchId]
+        ),
         db.query(`
-            SELECT v.voucher_id, v.voucher_number, v.idempotency_key, TO_CHAR(v.voucher_date, 'YYYY-MM-DD') AS voucher_date, vt.base_category, vt.voucher_type_code
+            SELECT v.voucher_id, v.voucher_number, v.idempotency_key, v.tally_guid, v.remote_id, v.financial_year_id,
+                   TO_CHAR(v.voucher_date, 'YYYY-MM-DD') AS voucher_date, vt.base_category, vt.voucher_type_code,
+                   COALESCE(v.is_cancelled, FALSE) AS is_cancelled,
+                   COALESCE((SELECT SUM(vl.debit_amount) FROM voucher_lines vl WHERE vl.voucher_id = v.voucher_id), 0) AS total_debit
             FROM vouchers v
             JOIN voucher_types vt ON vt.voucher_type_id = v.voucher_type_id
             WHERE v.company_id = $1
-        `, [companyId]),
-        db.query(`SELECT branch_id, branch_name FROM branches WHERE company_id = $1 ORDER BY branch_id ASC`, [companyId]),
-        db.query(`SELECT product_id, product_name, product_code FROM products WHERE company_id = $1`, [companyId]),
-        db.query(`SELECT material_id, material_name, material_code FROM raw_materials WHERE company_id = $1`, [companyId]),
+              AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
+        `, [companyId, targetBranchId]),
+        db.query(`SELECT branch_id, branch_name FROM branches WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id = $2::BIGINT) ORDER BY branch_id ASC`, [companyId, targetBranchId]),
+        db.query(`SELECT product_id, product_name, product_code FROM products WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)`, [companyId, targetBranchId]),
+        db.query(`SELECT material_id, material_name, material_code FROM raw_materials WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)`, [companyId, targetBranchId]),
         db.query(`
-            SELECT financial_year_id, year_label, TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date, TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date, is_closed
-            FROM financial_years WHERE company_id = $1
-        `, [companyId])
+            SELECT financial_year_id, year_label, TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date, TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date, is_closed, is_current
+            FROM financial_years WHERE company_id = $1 ORDER BY start_date DESC
+        `, [companyId]),
+        db.query(`
+            SELECT valuation_id, ledger_id, valuation_type, TO_CHAR(valuation_date, 'YYYY-MM-DD') AS valuation_date, amount, balance_type
+            FROM ledger_closing_valuations
+            WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)
+        `, [companyId, targetBranchId]),
+        db.query(`
+            SELECT financial_year_id, ledger_id, opening_balance, opening_balance_type
+            FROM ledger_opening_balances
+            WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)
+        `, [companyId, targetBranchId])
     ]);
 
     const groupByName = new Map(existingGroups.map((g) => [g.group_name.trim().toLowerCase(), g]));
+    const groupByGuid = new Map(existingGroups.filter((g) => g.tally_guid).map((g) => [g.tally_guid, g]));
     const groupByCanonical = new Map(existingGroups.filter((g) => g.system_group_code).map((g) => [g.system_group_code, g]));
     const incomingGroupSet = new Set(parsed.groups.map((g) => g.group_name.trim().toLowerCase()));
 
     const ledgerByName = new Map(ledgersRes.rows.map((l) => [l.ledger_name.trim().toLowerCase(), l]));
+    const ledgerByGuid = new Map(ledgersRes.rows.filter((l) => l.tally_guid).map((l) => [l.tally_guid, l]));
+    const cashSystemLedger = ledgersRes.rows.find((l) => l.system_role === 'CASH') || null;
+    if (cashSystemLedger && !ledgerByName.has('cash')) {
+        ledgerByName.set('cash', cashSystemLedger);
+    }
+    const reservedPnlLedger = ledgersRes.rows.find((l) => l.system_role === 'PROFIT_AND_LOSS' || l.is_reserved_system_account) || null;
     const incomingLedgerMap = new Map(parsed.ledgers.map((l) => [l.ledger_name.trim().toLowerCase(), l]));
 
-    const existingVoucherKeys = new Set();
+    const existingVoucherByFyNum = new Map();
     const existingIdempKeys = new Set();
+    const existingVoucherGuids = new Map();
     for (const v of vouchersRes.rows) {
         const cat = String(v.base_category || v.voucher_type_code || '').toUpperCase();
-        existingVoucherKeys.add(`${cat}::${String(v.voucher_number || '').trim().toLowerCase()}`);
+        const fyKey = v.financial_year_id ? String(v.financial_year_id) : 'NOFY';
+        existingVoucherByFyNum.set(`${fyKey}::${cat}::${String(v.voucher_number || '').trim().toLowerCase()}`, v);
         if (v.idempotency_key) existingIdempKeys.add(v.idempotency_key);
+        if (v.tally_guid) existingVoucherGuids.set(v.tally_guid, v);
     }
 
     const existingProdNames = new Set(productsRes.rows.map((p) => p.product_name.trim().toLowerCase()));
     const existingRmNames = new Set(rmRes.rows.map((r) => r.material_name.trim().toLowerCase()));
+    const existingValMap = new Map(
+        valuationsRes.rows.map((val) => [`${val.ledger_id}::${val.valuation_type}::${val.valuation_date}`, val])
+    );
+
+    const detectedFyMap = new Map();
+    const registerDetectedFy = (dateStr) => {
+        if (!dateStr) return null;
+        const matchingFy = fyRes.rows.find((fy) => dateStr >= fy.start_date && dateStr <= fy.end_date);
+        const label = matchingFy?.year_label || computeFyLabelForDate(dateStr);
+        if (label) {
+            detectedFyMap.set(label, {
+                year_label: label,
+                exists_in_db: Boolean(matchingFy),
+                financial_year_id: matchingFy?.financial_year_id || null,
+                is_closed: Boolean(matchingFy?.is_closed),
+                is_current: Boolean(matchingFy?.is_current)
+            });
+        }
+        return { matchingFy, label };
+    };
+
+    // Detect FY from header / ledger starting_from / closing valuation dates
+    if (parsed.header.period_from) registerDetectedFy(parsed.header.period_from);
+    if (parsed.header.period_to) registerDetectedFy(parsed.header.period_to);
+    for (const cv of parsed.closingValuations) registerDetectedFy(cv.valuation_date);
+    for (const l of parsed.ledgers) {
+        if (l.starting_from) registerDetectedFy(l.starting_from);
+    }
 
     // 1. Groups preview -> table: account_groups
+    const circularSet = new Set();
+    for (const ce of parsed.circular_group_errors || []) {
+        const m = ce.match(/"([^"]+)"/);
+        if (m) circularSet.add(m[1].toLowerCase());
+    }
     const groupPreview = parsed.groups.map((g) => {
+        const guidMatch = g.guid ? groupByGuid.get(g.guid) : null;
         const canonicalSelf = g.canonical_code ? groupByCanonical.get(g.canonical_code) : null;
         const nameMatch = groupByName.get(g.group_name.trim().toLowerCase());
-        const matched = canonicalSelf || nameMatch;
+        const matched = guidMatch || canonicalSelf || nameMatch;
         const parentCanonical = g.parent_canonical_code ? groupByCanonical.get(g.parent_canonical_code) : null;
         const parentExisting = parentCanonical || groupByName.get(g.parent_name.trim().toLowerCase());
         const parentIncoming = incomingGroupSet.has(g.parent_name.trim().toLowerCase());
-        const inferred = inferGroupNatureAndGp(g.group_name, g.tally_nature_hint);
+        const inferred = inferGroupNatureAndGp(g.group_name, g.tally_nature_hint, g.is_revenue);
 
         let action = 'CREATE';
         let reason = 'New accounting group will be created.';
-        if (matched?.is_system_group) {
+        if (circularSet.has(g.group_name.toLowerCase())) {
+            action = 'ERROR_CIRCULAR_GROUP';
+            reason = `Circular group parent relationship detected for "${g.group_name}".`;
+        } else if (matched?.is_system_group) {
             action = 'SKIP_PREDEFINED';
-            reason = `Matches predefined Tally group "${matched.group_name}".`;
+            reason = `Matches predefined Tally group "${matched.group_name}"${guidMatch ? ' (by GUID)' : ''}.`;
         } else if (matched) {
             action = 'EXISTS';
-            reason = `Already exists as "${matched.group_name}".`;
+            reason = `Already exists as "${matched.group_name}"${guidMatch ? ' (by GUID)' : ''}.`;
         } else if (g.parent_name.toLowerCase() !== 'primary' && !parentExisting && !parentIncoming) {
-            action = 'CREATE_UNDER_FALLBACK';
-            reason = `Parent "${g.parent_name}" missing; will create as primary group under inferred ${inferred.nature}.`;
+            action = 'ERROR_MISSING_PARENT';
+            reason = `Missing parent group "${g.parent_name}" — import parent groups first instead of flattening.`;
         }
 
         return {
             ...g,
             target_table: 'account_groups',
             matched_group_id: matched?.group_id || null,
-            resolved_parent_name: parentExisting?.group_name || (parentIncoming ? g.parent_name : 'Primary'),
+            resolved_parent_name: parentExisting?.group_name || (parentIncoming ? g.parent_name : (g.parent_name.toLowerCase() === 'primary' ? 'Primary' : `MISSING: ${g.parent_name}`)),
             inferred_nature: parentExisting?.effective_nature || inferred.nature,
             action,
             reason
         };
     });
 
-    // 2. Ledgers preview -> table: ledgers
+    // Determine whether target company already has posted vouchers in an earlier FY (overlap risk guard)
+    const hasPostedVouchersInDb = vouchersRes.rows.some((v) => !v.is_cancelled);
+
+    // 2. Ledgers preview -> table: ledgers + ledger_opening_balances
+    let totalOpeningDr = 0;
+    let totalOpeningCr = 0;
     const ledgerPreview = parsed.ledgers.map((l) => {
-        const existing = ledgerByName.get(l.ledger_name.trim().toLowerCase());
+        if (l.opening_balance > 0) {
+            if (l.opening_balance_type === 'DR') totalOpeningDr += l.opening_balance;
+            else totalOpeningCr += l.opening_balance;
+        }
+        const guidMatch = l.guid ? ledgerByGuid.get(l.guid) : null;
+        const existing = guidMatch || (l.is_reserved_pnl ? reservedPnlLedger : null) || ledgerByName.get(l.ledger_name.trim().toLowerCase());
         const canonicalParent = l.parent_canonical_code ? groupByCanonical.get(l.parent_canonical_code) : null;
-        const existingParent = canonicalParent || groupByName.get(l.parent_group_name.trim().toLowerCase());
-        const incomingParent = incomingGroupSet.has(l.parent_group_name.trim().toLowerCase());
+        const existingParent = canonicalParent || (l.parent_group_name ? groupByName.get(l.parent_group_name.trim().toLowerCase()) : null);
+        const incomingParent = l.parent_group_name ? incomingGroupSet.has(l.parent_group_name.trim().toLowerCase()) : false;
 
         let action = 'CREATE';
-        let reason = `New ledger under "${existingParent?.group_name || (incomingParent ? l.parent_group_name : 'Suspense A/c')}".`;
-        if (existing) {
+        let resolvedGroupName = existingParent?.group_name || (incomingParent ? l.parent_group_name : '');
+        let reason = `New ledger under "${resolvedGroupName}".`;
+
+        if (l.is_reserved_pnl) {
+            action = 'SKIP_RESERVED';
+            resolvedGroupName = 'Primary';
+            reason = 'Matches reserved system ledger "Profit & Loss A/c".';
+        } else if (existing) {
             const prevOp = parseFloat(existing.opening_balance || 0);
-            const differs = Math.abs(prevOp - l.opening_balance) > 0.01 || existing.opening_balance_type !== l.opening_balance_type;
+            const differs = Math.abs(prevOp - l.opening_balance) > 0.005 || existing.opening_balance_type !== l.opening_balance_type;
             action = differs ? 'EXISTS_OPENING_DIFF' : 'EXISTS';
+            resolvedGroupName = resolvedGroupName || existingGroups.find((g) => g.group_id === existing.group_id)?.group_name || 'Primary';
             reason = differs
-                ? `Exists with ${prevOp.toFixed(2)} ${existing.opening_balance_type}; XML has ${l.opening_balance.toFixed(2)} ${l.opening_balance_type}.`
-                : 'Already exists with identical opening balance.';
+                ? `Exists${guidMatch ? ' (by GUID)' : ''} with ${prevOp.toFixed(2)} ${existing.opening_balance_type}; XML has ${l.opening_balance.toFixed(2)} ${l.opening_balance_type}.`
+                : `Already exists${guidMatch ? ' (by GUID)' : ''} with identical opening balance.`;
+        } else if (!l.parent_group_name || (!existingParent && !incomingParent)) {
+            action = 'ERROR_MISSING_GROUP';
+            resolvedGroupName = l.parent_group_name ? `MISSING: ${l.parent_group_name}` : 'MISSING (<PARENT/>)';
+            reason = l.parent_group_name
+                ? `Missing parent group "${l.parent_group_name}" in database or XML.`
+                : 'Ledger has no <PARENT> group specified in XML.';
         }
+
+        const effectiveDate = l.starting_from || parsed.header.period_from || null;
+        const fyMeta = effectiveDate ? registerDetectedFy(effectiveDate) : null;
 
         return {
             ...l,
             target_table: 'ledgers',
             matched_ledger_id: existing?.ledger_id || null,
-            resolved_group_name: existingParent?.group_name || (incomingParent ? l.parent_group_name : 'Suspense A/c'),
+            resolved_group_name: resolvedGroupName || 'MISSING',
+            effective_fy_label: fyMeta?.label || null,
+            action,
+            reason
+        };
+    });
+
+    // 2b. Closing Valuations preview -> table: ledger_closing_valuations
+    const closingValuationPreview = parsed.closingValuations.map((cv) => {
+        const lKey = cv.ledger_name.trim().toLowerCase();
+        const existingLed = (cv.ledger_guid && ledgerByGuid.get(cv.ledger_guid)) || ledgerByName.get(lKey);
+        const inXmlLed = incomingLedgerMap.get(lKey);
+        const existingVal = existingLed
+            ? existingValMap.get(`${existingLed.ledger_id}::${cv.valuation_type}::${cv.valuation_date}`)
+            : null;
+        const fyMeta = registerDetectedFy(cv.valuation_date);
+
+        let action = 'CREATE';
+        let reason = `Dated valuation (${cv.valuation_date}) for "${cv.ledger_name}" will be stored in ledger_closing_valuations.`;
+        if (!existingLed && !inXmlLed) {
+            action = 'ERROR_MISSING_LEDGER';
+            reason = `Ledger "${cv.ledger_name}" not found for closing valuation.`;
+        } else if (existingVal) {
+            const differs = Math.abs(Number(existingVal.amount) - cv.amount) > 0.005 || existingVal.balance_type !== cv.balance_type;
+            action = differs ? 'UPDATE' : 'EXISTS';
+            reason = differs
+                ? `Existing valuation (${Number(existingVal.amount).toFixed(2)} ${existingVal.balance_type}) differs from XML (${cv.amount.toFixed(2)} ${cv.balance_type}) — will update.`
+                : `Dated valuation already matches (${cv.amount.toFixed(2)} ${cv.balance_type}).`;
+        }
+
+        return {
+            ...cv,
+            target_table: 'ledger_closing_valuations',
+            matched_ledger_id: existingLed?.ledger_id || null,
+            financial_year_label: fyMeta?.label || 'Auto FY',
             action,
             reason
         };
@@ -1232,70 +1587,99 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
         };
     });
 
-    // 4. Vouchers preview -> tables: vouchers + voucher_lines
-    const voucherPreview = parsed.vouchers.map((v) => {
-        const dupByNo = existingVoucherKeys.has(`${v.voucher_type_code}::${v.voucher_number.trim().toLowerCase()}`);
-        const idempCandidate = v.guid ? `tally-guid:${v.guid}` : `tally-vch:${v.voucher_type_code}:${v.voucher_date}:${v.voucher_number}`;
-        const dupByIdemp = existingIdempKeys.has(idempCandidate);
+    // 4. Vouchers preview -> tables: vouchers + voucher_lines + bill_allocations
+    const voucherPreview = parsed.vouchers
+        .slice()
+        .sort((a, b) => String(a.voucher_date || '').localeCompare(String(b.voucher_date || '')))
+        .map((v) => {
+            const fyMeta = v.voucher_date ? registerDetectedFy(v.voucher_date) : null;
+            const matchingFy = fyMeta?.matchingFy || null;
+            const expectedFyLabel = fyMeta?.label || null;
+            const fyKey = matchingFy ? String(matchingFy.financial_year_id) : 'NOFY';
 
-        const enrichedLines = v.lines.map((line) => {
-            const lKey = line.ledger_name.trim().toLowerCase();
-            const existing = ledgerByName.get(lKey);
-            const inXml = incomingLedgerMap.has(lKey);
-            const fallbackGroupCode = guessTallyGroupForMissingLedger(
-                line.ledger_name,
-                v.voucher_type_raw,
-                v.party_ledger_name && v.party_ledger_name.toLowerCase() === lKey,
-                line.debit_amount > 0
-            );
+            const guidMatch = v.guid ? existingVoucherGuids.get(v.guid) : null;
+            const fyNumMatch = existingVoucherByFyNum.get(`${fyKey}::${v.voucher_type_code}::${v.voucher_number.trim().toLowerCase()}`);
+            const idempCandidate = v.guid
+                ? `tally-guid:${v.guid}`
+                : `tally-vch:${v.voucher_type_code}:${v.voucher_date}:${v.voucher_number}:${v.composite_hash.slice(0, 12)}`;
+            const dupByIdemp = existingIdempKeys.has(idempCandidate);
+            const matchedExistingVoucher = guidMatch || fyNumMatch;
+
+            const enrichedLines = v.lines.map((line) => {
+                const lKey = line.ledger_name.trim().toLowerCase();
+                const existing = ledgerByName.get(lKey);
+                const inXml = incomingLedgerMap.has(lKey);
+                const fallbackGroupCode = guessTallyGroupForMissingLedger(
+                    line.ledger_name,
+                    v.voucher_type_raw,
+                    v.party_ledger_name && v.party_ledger_name.toLowerCase() === lKey,
+                    line.debit_amount > 0
+                );
+                return {
+                    ...line,
+                    matched_ledger_id: existing?.ledger_id || null,
+                    matched_group_id: existing?.group_id || null,
+                    will_create_ledger: !existing && !inXml,
+                    inferred_group_code: inXml ? incomingLedgerMap.get(lKey).parent_group_name : fallbackGroupCode
+                };
+            });
+
+            const missingLedgerCount = enrichedLines.filter((x) => !x.matched_ledger_id && !incomingLedgerMap.has(x.ledger_name.trim().toLowerCase())).length;
+
+            let action = 'CREATE';
+            let reason = 'Matched with Master Data ledgers. Ready to post date-wise.';
+            if (v.is_cancelled) {
+                if (matchedExistingVoucher && !matchedExistingVoucher.is_cancelled) {
+                    action = 'CANCEL_EXISTING';
+                    reason = 'Marked cancelled in XML and exists as posted — will mark cancelled with audit trail.';
+                } else {
+                    action = 'SKIP_CANCELLED';
+                    reason = 'Marked cancelled/deleted in XML; excluded from posting.';
+                }
+            } else if (v.is_optional) {
+                action = 'SKIP_OPTIONAL';
+                reason = 'Marked Optional in XML; excluded from accounting posting.';
+            } else if (!v.voucher_date) {
+                action = 'ERROR_DATE';
+                reason = 'Missing or invalid voucher date.';
+            } else if (!v.is_balanced) {
+                action = 'ERROR_UNBALANCED';
+                reason = `Unbalanced DR ₹${v.total_debit.toFixed(2)} vs CR ₹${v.total_credit.toFixed(2)}. Artificial balancing entries are prohibited.`;
+            } else if (matchedExistingVoucher || dupByIdemp) {
+                const existingAmt = Number(matchedExistingVoucher?.total_debit || 0);
+                if (matchedExistingVoucher && Math.abs(existingAmt - v.total_debit) > 0.05) {
+                    action = 'CONFLICT_VOUCHER';
+                    reason = `Voucher ${v.voucher_number} (${expectedFyLabel || v.voucher_date}) already exists with ₹${existingAmt.toFixed(2)} vs XML ₹${v.total_debit.toFixed(2)}.`;
+                } else {
+                    action = 'SKIP_EXISTING';
+                    reason = `Voucher ${v.voucher_number} (${v.voucher_type_code}) already exists in ${expectedFyLabel || 'database'}.`;
+                }
+            } else if (matchingFy?.is_closed) {
+                action = 'ERROR_CLOSED_FY';
+                reason = `Financial year ${matchingFy.year_label} covering ${v.voucher_date} is closed.`;
+            } else if (missingLedgerCount > 0) {
+                if (autoCreateMissingLedgers) {
+                    action = 'READY_AUTO_LEDGER';
+                    reason = `${missingLedgerCount} ledger(s) not in Master Data — will auto-create during import.`;
+                } else {
+                    action = 'ERROR_MISSING_LEDGER';
+                    reason = `${missingLedgerCount} ledger(s) not found in Master Data — import Master Data XML first.`;
+                }
+            }
+
             return {
-                ...line,
-                matched_ledger_id: existing?.ledger_id || null,
-                will_create_ledger: !existing && !inXml,
-                inferred_group_code: inXml ? incomingLedgerMap.get(lKey).parent_group_name : fallbackGroupCode
+                ...v,
+                lines: enrichedLines,
+                target_table: 'vouchers + voucher_lines',
+                financial_year_label: expectedFyLabel || 'Auto FY',
+                will_auto_create_fy: Boolean(expectedFyLabel && !matchingFy),
+                missing_ledger_count: missingLedgerCount,
+                action,
+                reason
             };
         });
 
-        const matchingFy = fyRes.rows.find((fy) => v.voucher_date && v.voucher_date >= fy.start_date && v.voucher_date <= fy.end_date);
-        const missingLedgerCount = enrichedLines.filter((x) => !x.matched_ledger_id && !incomingLedgerMap.has(x.ledger_name.trim().toLowerCase())).length;
-
-        let action = 'CREATE';
-        let reason = 'Ready to post balanced voucher into vouchers + voucher_lines.';
-        if (v.is_cancelled) {
-            action = 'SKIP_CANCELLED';
-            reason = 'Marked cancelled in Tally XML; excluded from posting.';
-        } else if (v.is_optional) {
-            action = 'SKIP_OPTIONAL';
-            reason = 'Marked Optional in Tally XML.';
-        } else if (!v.voucher_date) {
-            action = 'ERROR_DATE';
-            reason = 'Missing or invalid voucher date.';
-        } else if (!v.is_balanced) {
-            action = 'ERROR_UNBALANCED';
-            reason = `Unbalanced DR ₹${v.total_debit.toFixed(2)} vs CR ₹${v.total_credit.toFixed(2)}.`;
-        } else if (dupByNo || dupByIdemp) {
-            action = 'SKIP_EXISTING';
-            reason = `Voucher ${v.voucher_number} (${v.voucher_type_code}) already exists in database.`;
-        } else if (matchingFy?.is_closed) {
-            action = 'ERROR_CLOSED_FY';
-            reason = `Financial year ${matchingFy.year_label} covering ${v.voucher_date} is closed.`;
-        } else if (missingLedgerCount > 0) {
-            action = 'READY_AUTO_LEDGER';
-            reason = `${missingLedgerCount} ledger(s) not in DB yet — will auto-create or link on import.`;
-        }
-
-        return {
-            ...v,
-            lines: enrichedLines,
-            target_table: 'vouchers + voucher_lines',
-            financial_year_label: matchingFy?.year_label || 'Auto / Current FY',
-            missing_ledger_count: missingLedgerCount,
-            action,
-            reason
-        };
-    });
-
-    // 5. Report Snapshots (Trial Balance / Balance Sheet / Profit & Loss) -> ledgers + tally_xml_imports
+    // 5. Report Snapshots
     const trialBalancePreview = parsed.trialBalanceRows.map((row) => {
         const lMatch = ledgerByName.get(row.account_name.trim().toLowerCase());
         const gMatch = groupByName.get(row.account_name.trim().toLowerCase());
@@ -1338,8 +1722,6 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
         };
     });
 
-    // If user selected BALANCE_SHEET / PROFIT_AND_LOSS / TRIAL_BALANCE and uploaded a <GROUP>+<LEDGER> XML instead of report tags,
-    // also compute statement summary from parsed ledgers/groups so user sees meaningful report rows!
     const fallbackReportRows = [];
     const fallbackBsRows = [];
     const fallbackPlRows = [];
@@ -1399,19 +1781,18 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
     const tbDebitTotal = +effectiveTbRows.reduce((s, r) => s + Number(r.closing_debit || 0), 0).toFixed(2);
     const tbCreditTotal = +effectiveTbRows.reduce((s, r) => s + Number(r.closing_credit || 0), 0).toFixed(2);
 
-    // Build explicit Module & Database Table Mapping table shown before user confirms insert
     const tableMappings = [];
-    const includeMasters = ['AUTO_DETECT', 'MASTER_DATA', 'TRIAL_BALANCE', 'BALANCE_SHEET', 'PROFIT_AND_LOSS'].includes(resolvedModule);
-    const includeDayBook = ['AUTO_DETECT', 'DAY_BOOK'].includes(resolvedModule);
+    const includeMasters = ['AUTO_DETECT', 'UNIVERSAL_XML', 'COMBINED', 'MASTER_DATA', 'TRIAL_BALANCE', 'BALANCE_SHEET', 'PROFIT_AND_LOSS', 'CUSTOM_XML', 'OPENING_BALANCES', 'CLOSING_VALUATIONS', 'INVENTORY'].includes(resolvedModule);
+    const includeDayBook = ['AUTO_DETECT', 'UNIVERSAL_XML', 'COMBINED', 'DAY_BOOK', 'CUSTOM_XML'].includes(resolvedModule);
 
     if (includeMasters && groupPreview.length > 0) {
         tableMappings.push({
             module: 'Master Data (Chart of Accounts)',
             target_table: 'account_groups',
             total_parsed: groupPreview.length,
-            ready_to_insert: groupPreview.filter((x) => x.action === 'CREATE' || x.action === 'CREATE_UNDER_FALLBACK').length,
+            ready_to_insert: groupPreview.filter((x) => x.action === 'CREATE').length,
             existing_or_skipped: groupPreview.filter((x) => x.action === 'EXISTS' || x.action === 'SKIP_PREDEFINED').length,
-            warnings: 0
+            warnings: groupPreview.filter((x) => x.action.startsWith('ERROR_')).length
         });
     }
     if (includeMasters && ledgerPreview.length > 0) {
@@ -1420,8 +1801,18 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
             target_table: 'ledgers',
             total_parsed: ledgerPreview.length,
             ready_to_insert: ledgerPreview.filter((x) => x.action === 'CREATE').length,
-            existing_or_skipped: ledgerPreview.filter((x) => x.action === 'EXISTS' || x.action === 'EXISTS_OPENING_DIFF').length,
-            warnings: ledgerPreview.filter((x) => x.action === 'EXISTS_OPENING_DIFF').length
+            existing_or_skipped: ledgerPreview.filter((x) => x.action === 'EXISTS' || x.action === 'EXISTS_OPENING_DIFF' || x.action === 'SKIP_RESERVED').length,
+            warnings: ledgerPreview.filter((x) => x.action === 'EXISTS_OPENING_DIFF' || x.action.startsWith('ERROR_')).length
+        });
+    }
+    if (includeMasters && closingValuationPreview.length > 0) {
+        tableMappings.push({
+            module: 'Dated Closing Stock Valuations',
+            target_table: 'ledger_closing_valuations',
+            total_parsed: closingValuationPreview.length,
+            ready_to_insert: closingValuationPreview.filter((x) => x.action === 'CREATE' || x.action === 'UPDATE').length,
+            existing_or_skipped: closingValuationPreview.filter((x) => x.action === 'EXISTS').length,
+            warnings: closingValuationPreview.filter((x) => x.action.startsWith('ERROR_')).length
         });
     }
     if (includeMasters && stockPreview.length > 0) {
@@ -1439,9 +1830,9 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
             module: 'Day Book / Accounting Vouchers',
             target_table: 'vouchers + voucher_lines',
             total_parsed: voucherPreview.length,
-            ready_to_insert: voucherPreview.filter((x) => x.action === 'CREATE' || x.action === 'READY_AUTO_LEDGER').length,
+            ready_to_insert: voucherPreview.filter((x) => ['CREATE', 'READY_AUTO_LEDGER', 'CANCEL_EXISTING'].includes(x.action)).length,
             existing_or_skipped: voucherPreview.filter((x) => x.action.startsWith('SKIP_')).length,
-            warnings: voucherPreview.filter((x) => x.action.startsWith('ERROR_')).length
+            warnings: voucherPreview.filter((x) => x.action.startsWith('ERROR_') || x.action === 'CONFLICT_VOUCHER').length
         });
     }
     if (resolvedModule === 'TRIAL_BALANCE' && effectiveTbRows.length > 0) {
@@ -1475,9 +1866,51 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
         });
     }
 
+    const detectedObjectTypes = [];
+    if (groupPreview.length > 0) detectedObjectTypes.push('GROUPS');
+    if (ledgerPreview.length > 0) detectedObjectTypes.push('LEDGERS');
+    if (closingValuationPreview.length > 0) detectedObjectTypes.push('CLOSING_VALUATIONS');
+    if (stockPreview.length > 0) detectedObjectTypes.push('STOCK_ITEMS');
+    if (voucherPreview.length > 0) detectedObjectTypes.push('VOUCHERS');
+    if (trialBalancePreview.length > 0) detectedObjectTypes.push('TRIAL_BALANCE');
+    if (balanceSheetPreview.length > 0) detectedObjectTypes.push('BALANCE_SHEET');
+    if (profitLossPreview.length > 0) detectedObjectTypes.push('PROFIT_AND_LOSS');
+
+    const warningsList = [];
+    if (hasPostedVouchersInDb && (totalOpeningDr > 0 || totalOpeningCr > 0)) {
+        warningsList.push('Existing posted vouchers exist in database; FY-isolated opening balances will be recorded in ledger_opening_balances without duplicating historical transactions.');
+    }
+    if (Math.abs(totalOpeningDr - totalOpeningCr) > 0.05) {
+        warningsList.push(`Imported Ledger Opening Balances have DR ₹${totalOpeningDr.toFixed(2)} vs CR ₹${totalOpeningCr.toFixed(2)} (Diff: ₹${Math.abs(totalOpeningDr - totalOpeningCr).toFixed(2)}).`);
+    }
+
+    const missingLedgerNames = Array.from(new Set(
+        voucherPreview
+            .flatMap((v) => v.lines)
+            .filter((ln) => !ln.matched_ledger_id && !incomingLedgerMap.has(ln.ledger_name.trim().toLowerCase()))
+            .map((ln) => ln.ledger_name)
+    ));
+
+    const invalidVouchers = voucherPreview.filter((v) => v.action.startsWith('ERROR_'));
+    const conflictVouchers = voucherPreview.filter((v) => v.action === 'CONFLICT_VOUCHER');
+    const duplicateRecordsCount =
+        groupPreview.filter((g) => g.action === 'EXISTS' || g.action === 'SKIP_PREDEFINED').length +
+        ledgerPreview.filter((l) => l.action === 'EXISTS' || l.action === 'SKIP_RESERVED').length +
+        closingValuationPreview.filter((c) => c.action === 'EXISTS').length +
+        voucherPreview.filter((v) => v.action === 'SKIP_EXISTING').length;
+
     return {
         requested_module: moduleType,
         resolved_module: resolvedModule,
+        source_format: parsed.format_info.source_format,
+        source_format_label: parsed.format_info.format_label,
+        requires_mapping: Boolean(parsed.format_info.requires_mapping),
+        structure_signature: parsed.format_info.signature,
+        mapping_candidates: parsed.format_info.candidates || [],
+        matched_mapping_profile: parsed.format_info.mapping_profile
+            ? { profile_id: parsed.format_info.mapping_profile.profile_id, profile_name: parsed.format_info.mapping_profile.profile_name }
+            : null,
+        detected_object_types: detectedObjectTypes,
         header: parsed.header,
         filters_applied: {
             month_filter: monthFilter || null,
@@ -1487,12 +1920,33 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
         },
         available_branches: branchesRes.rows,
         detected_months: parsed.detected_months,
+        detected_financial_years: Array.from(detectedFyMap.values()),
         total_vouchers_in_xml: parsed.total_vouchers_in_xml,
         filtered_out_vouchers_count: parsed.filtered_out_vouchers_count,
         table_mappings: tableMappings,
+        validation: {
+            warnings: warningsList,
+            missing_ledger_references: missingLedgerNames,
+            duplicate_records_count: duplicateRecordsCount,
+            unsupported_or_unmapped_fields: parsed.unmapped_financial_fields || [],
+            invalid_transactions_count: invalidVouchers.length,
+            invalid_transactions: invalidVouchers.slice(0, 25).map((v) => ({
+                voucher_number: v.voucher_number,
+                voucher_date: v.voucher_date,
+                action: v.action,
+                reason: v.reason
+            })),
+            conflicts_count: conflictVouchers.length,
+            conflicts: conflictVouchers.slice(0, 25).map((v) => ({
+                voucher_number: v.voucher_number,
+                voucher_date: v.voucher_date,
+                reason: v.reason
+            }))
+        },
         preview: {
             groups: groupPreview,
             ledgers: ledgerPreview,
+            closing_valuations: closingValuationPreview,
             stock_items: stockPreview,
             vouchers: voucherPreview,
             trial_balance_rows: effectiveTbRows,
@@ -1502,7 +1956,10 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
         totals: {
             groups_count: groupPreview.length,
             ledgers_count: ledgerPreview.length,
-            stock_items_count: stockPreview.length,
+            opening_debit_total: +totalOpeningDr.toFixed(2),
+            opening_credit_total: +totalOpeningCr.toFixed(2),
+            closing_valuations_count: closingValuationPreview.length,
+            closing_valuations_total: +closingValuationPreview.reduce((s, c) => s + Number(c.amount || 0), 0).toFixed(2),
             vouchers_count: voucherPreview.length,
             vouchers_debit_total: +voucherPreview.reduce((s, v) => s + v.total_debit, 0).toFixed(2),
             vouchers_credit_total: +voucherPreview.reduce((s, v) => s + v.total_credit, 0).toFixed(2),
@@ -1517,20 +1974,23 @@ const insertAccountGroupTx = async (client, companyId, payload, userId = null) =
     const prepared = await validateAndPrepareGroupInput(client, companyId, payload);
     const result = await client.query(`
         INSERT INTO account_groups (
-            company_id, parent_group_id, group_name, alias, group_code,
+            company_id, branch_id, parent_group_id, group_name, alias, group_code,
             nature, is_equity_classification, report_type, normal_balance,
             affects_gross_profit, is_sub_ledger, net_balance_reporting,
             used_for_calculation, purchase_allocation_method,
-            is_system_group, is_system_protected, is_active, created_by
+            is_system_group, is_system_protected, is_active, created_by, tally_guid,
+            master_id, remote_id
         ) VALUES (
-            $1, $2, $3, $4, $5,
-            $6, $7, $8, $9,
-            $10, $11, $12,
-            $13, $14,
-            FALSE, FALSE, TRUE, $15
+            $1, $2, $3, $4, $5, $6,
+            $7, $8, $9, $10,
+            $11, $12, $13,
+            $14, $15,
+            FALSE, FALSE, TRUE, $16, $17,
+            $18, $19
         ) RETURNING *
     `, [
         companyId,
+        prepared.branch_id ?? null,
         prepared.parent_group_id,
         prepared.group_name,
         prepared.alias,
@@ -1544,7 +2004,10 @@ const insertAccountGroupTx = async (client, companyId, payload, userId = null) =
         prepared.net_balance_reporting,
         prepared.used_for_calculation,
         prepared.purchase_allocation_method,
-        userId
+        userId,
+        payload.tally_guid || null,
+        payload.master_id || null,
+        payload.remote_id || null
     ]);
     const created = result.rows[0];
     await recordAccountingAudit(client, {
@@ -1558,60 +2021,83 @@ const insertAccountGroupTx = async (client, companyId, payload, userId = null) =
     return created;
 };
 
-const insertLedgerTx = async (client, companyId, payload, userId = null) => {
-    const prepared = await validateAndPrepareLedgerInput(client, companyId, payload, null);
-    const { sanitized } = prepared;
-    const opDate = sanitized.opening_balance_date || new Date().toISOString().split('T')[0];
+/**
+ * Fast cached ledger validator/inserter for high-volume XML imports (eliminates O(N) recursive CTE per ledger).
+ */
+const fastInsertLedgerTx = async (client, companyId, payload, parentGroupInfo, userId = null, skipAudit = false) => {
+    const ledgerName = String(payload.ledger_name || '').trim();
+    if (!ledgerName) throw createServiceError('Ledger Name is required.', 400);
+
+    const caps = parentGroupInfo.capabilities || buildLedgerCapabilities(parentGroupInfo, false);
+    const opBal = Math.max(0, Number(payload.opening_balance || 0));
+    const opType = payload.opening_balance_type === 'CR' ? 'CR' : 'DR';
+    const opDate = payload.opening_balance_date || payload.starting_from || new Date().toISOString().split('T')[0];
+    const taxType = caps.supports_tax_details && ['CGST', 'SGST', 'IGST', 'CESS', 'TDS', 'TCS', 'GST'].includes(String(payload.tax_type || '').toUpperCase())
+        ? String(payload.tax_type).toUpperCase()
+        : 'NONE';
+
+    const maintainBillByBill = caps.supports_bill_by_bill ? Boolean(payload.maintain_bill_by_bill) : false;
+    const isCostCentres = caps.supports_cost_centres ? Boolean(payload.is_cost_centres_applicable) : false;
+    const isReconcil = caps.supports_reconciliation ? Boolean(payload.is_reconciliation_enabled) : false;
+    const mailingDetails = caps.supports_mailing_details && payload.mailing_details ? JSON.stringify(payload.mailing_details) : null;
+    const bankingDetails = caps.supports_banking_details && payload.banking_details ? JSON.stringify(payload.banking_details) : null;
+    const taxDetails = caps.supports_tax_details && payload.tax_details ? JSON.stringify(payload.tax_details) : null;
 
     const result = await client.query(`
         INSERT INTO ledgers (
-            company_id, group_id, ledger_name, alias, ledger_code, currency_code,
-            opening_balance, opening_balance_type, opening_balance_date, notes,
+            company_id, branch_id, group_id, ledger_name, alias, ledger_code, currency_code,
+            opening_balance, opening_balance_type, opening_balance_date, starting_from, notes,
             current_balance, current_balance_type,
             maintain_bill_by_bill, default_credit_period_days, credit_limit,
             tax_type, is_cost_centres_applicable, is_reconciliation_enabled,
             mailing_details, banking_details, tax_details,
-            created_by, updated_by, is_active, is_system_defined
+            created_by, updated_by, is_active, is_system_defined, tally_guid, master_id, remote_id
         ) VALUES (
-            $1, $2, $3, $4, $5, 'INR',
-            $6, $7, $8, $9,
-            $6, $7,
-            $10, $11, $12,
-            $13, $14, $15,
-            $16, $17, $18,
-            $19, $19, $20, FALSE
+            $1, $2, $3, $4, $5, $6, $7,
+            $8, $9, $10, $11, $12,
+            $8, $9,
+            $13, 0, 0,
+            $14, $15, $16,
+            $17, $18, $19,
+            $20, $20, TRUE, FALSE, $21, $22, $23
         ) RETURNING *
     `, [
         companyId,
-        sanitized.group_id,
-        sanitized.ledger_name,
-        sanitized.alias,
-        sanitized.ledger_code,
-        sanitized.opening_balance,
-        sanitized.opening_balance_type,
+        payload.branch_id ?? null,
+        parentGroupInfo.group_id,
+        ledgerName,
+        payload.alias || null,
+        payload.ledger_code,
+        (payload.currency_code || 'INR').slice(0, 3),
+        opBal,
+        opType,
         opDate,
-        sanitized.notes,
-        sanitized.maintain_bill_by_bill,
-        sanitized.default_credit_period_days,
-        sanitized.credit_limit,
-        sanitized.tax_type,
-        sanitized.is_cost_centres_applicable,
-        sanitized.is_reconciliation_enabled,
-        sanitized.mailing_details ? JSON.stringify(sanitized.mailing_details) : null,
-        sanitized.banking_details ? JSON.stringify(sanitized.banking_details) : null,
-        sanitized.tax_details ? JSON.stringify(sanitized.tax_details) : null,
+        payload.starting_from || null,
+        payload.notes || null,
+        maintainBillByBill,
+        taxType,
+        isCostCentres,
+        isReconcil,
+        mailingDetails,
+        bankingDetails,
+        taxDetails,
         userId,
-        sanitized.is_active
+        payload.tally_guid || null,
+        payload.master_id || null,
+        payload.remote_id || null
     ]);
+
     const created = result.rows[0];
-    await recordAccountingAudit(client, {
-        companyId,
-        entityName: 'ledgers',
-        entityId: created.ledger_id,
-        actionType: 'INSERT',
-        postState: created,
-        performedBy: userId
-    });
+    if (!skipAudit) {
+        await recordAccountingAudit(client, {
+            companyId,
+            entityName: 'ledgers',
+            entityId: created.ledger_id,
+            actionType: 'INSERT',
+            postState: created,
+            performedBy: userId
+        });
+    }
     return created;
 };
 
@@ -1651,14 +2137,11 @@ const updateLedgerTx = async (client, companyId, existingLedger, payload, userId
         preState: existingLedger,
         postState: updated.rows[0],
         performedBy: userId,
-        reason: payload.reason || 'Updated via Tally XML Interchange'
+        reason: payload.reason || 'Updated via Universal XML Interchange'
     });
     return updated.rows[0];
 };
 
-/**
- * Resolve or ensure target ledger inside an active transaction during Tally XML import.
- */
 const ensureLedgerForImport = async (
     client,
     companyId,
@@ -1666,7 +2149,9 @@ const ensureLedgerForImport = async (
     ledgerName,
     inferredGroupCode,
     groupMaps,
-    ledgerByName
+    ledgerByName,
+    usedLedgerCodes,
+    branchId = null
 ) => {
     const key = ledgerName.trim().toLowerCase();
     if (ledgerByName.has(key)) {
@@ -1684,34 +2169,51 @@ const ensureLedgerForImport = async (
     }
 
     let codeCandidate = normalizeCodeFromName(ledgerName, 'TLY');
-    const codeExists = await client.query(
-        `SELECT 1 FROM ledgers WHERE company_id = $1 AND ledger_code = $2`,
-        [companyId, codeCandidate]
-    );
-    if (codeExists.rows.length > 0) {
-        codeCandidate = `${codeCandidate.slice(0, 38)}-${Date.now().toString().slice(-5)}`;
+    if (usedLedgerCodes.has(codeCandidate.toUpperCase())) {
+        codeCandidate = `${codeCandidate.slice(0, 36)}-${usedLedgerCodes.size + 1}`;
     }
+    usedLedgerCodes.add(codeCandidate.toUpperCase());
 
-    const created = await insertLedgerTx(
+    const created = await fastInsertLedgerTx(
         client,
         companyId,
         {
-            group_id: targetGroup.group_id,
+            branch_id: branchId,
             ledger_name: ledgerName.trim(),
             ledger_code: codeCandidate,
             opening_balance: 0,
             opening_balance_type: targetGroup.normal_balance || 'DR',
-            is_active: true,
-            notes: 'Auto-created via Tally XML Interchange'
+            notes: 'Auto-created via Universal XML Interchange'
         },
-        userId
+        targetGroup,
+        userId,
+        false
     );
     ledgerByName.set(key, created);
     return created;
 };
 
+const upsertExternalIdTx = async (client, { companyId, branchId, entityType, internalId, sourceSystem, guid, masterId, remoteId, compositeHash, importId }) => {
+    if (!guid && !masterId && !remoteId && !compositeHash) return;
+    await client.query(`
+        INSERT INTO xml_external_identifiers (
+            company_id, branch_id, entity_type, internal_id, source_system,
+            external_guid, external_master_id, external_remote_id, composite_hash, last_import_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), entity_type, internal_id, source_system)
+        DO UPDATE SET
+            external_guid = COALESCE(EXCLUDED.external_guid, xml_external_identifiers.external_guid),
+            external_master_id = COALESCE(EXCLUDED.external_master_id, xml_external_identifiers.external_master_id),
+            external_remote_id = COALESCE(EXCLUDED.external_remote_id, xml_external_identifiers.external_remote_id),
+            composite_hash = COALESCE(EXCLUDED.composite_hash, xml_external_identifiers.composite_hash),
+            last_import_id = EXCLUDED.last_import_id,
+            updated_at = CURRENT_TIMESTAMP
+    `, [companyId, branchId ?? null, entityType, internalId, sourceSystem || 'TALLY', guid || null, masterId || null, remoteId || null, compositeHash || null, importId || null]);
+};
+
 /**
- * Transactional Tally XML Import Execution -> inserts into real SME tables & logs in tally_xml_imports.
+ * Transactional Universal XML Import Execution -> inserts into real SME tables with full
+ * FY isolation, dated closing valuations, duplicate prevention, and reconciliation.
  */
 export const executeTallyXmlImport = async (db, companyId, userId = null, opts = {}) => {
     if (!companyId) throw createServiceError('Company ID is required.', 400);
@@ -1727,12 +2229,16 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
         stockTargetTable = 'products',
         importGroups = true,
         importLedgers = true,
+        importClosingValuations = true,
         importStockItems = true,
         importVouchers = true,
         updateExistingLedgerOpening = false,
-        autoCreateMissingLedgers = true,
+        autoCreateMissingLedgers = false,
         syncReportOpeningBalances = false,
-        allowClosedFy = false
+        allowClosedFy = false,
+        customMapping = null,
+        mappingProfileId = null,
+        saveMappingProfileName = null
     } = opts;
 
     const previewBundle = await previewTallyXmlImport(db, companyId, {
@@ -1742,8 +2248,23 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
         fromDate,
         toDate,
         branchId,
-        stockTargetTable
+        stockTargetTable,
+        autoCreateMissingLedgers,
+        customMapping,
+        mappingProfileId
     });
+
+    if (previewBundle.requires_mapping) {
+        throw createServiceError(
+            'Unrecognized XML accounting schema: please configure or select a field mapping profile before importing.',
+            400,
+            {
+                requires_mapping: true,
+                structure_signature: previewBundle.structure_signature,
+                mapping_candidates: previewBundle.mapping_candidates
+            }
+        );
+    }
 
     const resolvedModule = previewBundle.resolved_module;
     const ownsClient = typeof db.release !== 'function';
@@ -1755,22 +2276,41 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
         ledgers_created: 0,
         ledgers_updated: 0,
         ledgers_skipped: 0,
+        closing_valuations_created: 0,
+        closing_valuations_updated: 0,
+        closing_valuations_skipped: 0,
         stock_items_created: 0,
         stock_items_skipped: 0,
         vouchers_created: 0,
         vouchers_skipped: 0,
+        vouchers_cancelled: 0,
         vouchers_failed: 0,
         report_rows_stored: 0,
-        warnings: [],
+        auto_created_financial_years: [],
+        financial_years_touched: [],
+        warnings: [...(previewBundle.validation?.warnings || [])],
         errors: []
     };
+    const autoCreatedFySet = new Set();
+    const touchedFyMap = new Map();
     const touchedTables = new Set();
+
+    const fileHash = Buffer.isBuffer(xmlContent)
+        ? crypto.createHash('sha256').update(xmlContent).digest('hex')
+        : crypto.createHash('sha256').update(String(xmlContent)).digest('hex');
 
     try {
         await client.query('BEGIN');
 
-        // Resolve target branch (default Head Office or first branch)
-        let resolvedBranchId = branchId ? Number(branchId) : null;
+        // Validate userId exists if passed
+        let validUserId = userId || null;
+        if (validUserId) {
+            const uChk = await client.query(`SELECT employee_id FROM employees WHERE employee_id = $1 LIMIT 1`, [validUserId]);
+            if (uChk.rows.length === 0) validUserId = null;
+        }
+
+        const explicitBranchId = branchId ? Number(branchId) : null;
+        let resolvedBranchId = explicitBranchId;
         if (!resolvedBranchId) {
             const bRes = await client.query(
                 `SELECT branch_id FROM branches WHERE company_id = $1 ORDER BY branch_id ASC LIMIT 1`,
@@ -1778,68 +2318,225 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
             );
             resolvedBranchId = bRes.rows[0]?.branch_id || null;
         }
+        const masterBranchId = explicitBranchId;
 
-        // Load fresh group & ledger maps inside transaction
+        if (masterBranchId) {
+            await ensurePredefinedSystemLedgers(client, companyId, null, masterBranchId);
+        }
+
+        // Save reusable custom mapping profile if requested
+        let savedProfileId = mappingProfileId || previewBundle.matched_mapping_profile?.profile_id || null;
+        if (saveMappingProfileName && customMapping) {
+            const mpRes = await client.query(`
+                INSERT INTO xml_mapping_profiles (
+                    company_id, profile_name, source_format, root_signature, field_mappings, created_by
+                ) VALUES ($1, $2, 'CUSTOM_XML', $3, $4::jsonb, $5)
+                ON CONFLICT (company_id, (LOWER(TRIM(profile_name))))
+                DO UPDATE SET
+                    root_signature = EXCLUDED.root_signature,
+                    field_mappings = EXCLUDED.field_mappings,
+                    is_active = TRUE,
+                    updated_at = CURRENT_TIMESTAMP
+                RETURNING profile_id
+            `, [companyId, String(saveMappingProfileName).trim(), previewBundle.structure_signature, JSON.stringify(customMapping), validUserId]);
+            savedProfileId = mpRes.rows[0]?.profile_id || savedProfileId;
+            touchedTables.add('xml_mapping_profiles');
+        }
+
         const reloadGroupMaps = async () => {
-            const allGroups = await getCompanyGroupsHierarchy(client, companyId, { includeInactive: true });
+            const allGroups = await getCompanyGroupsHierarchy(client, companyId, { includeInactive: true, branchId: masterBranchId });
             return {
                 allGroups,
                 groupByName: new Map(allGroups.map((g) => [g.group_name.trim().toLowerCase(), g])),
+                groupByGuid: new Map(allGroups.filter((g) => g.tally_guid).map((g) => [g.tally_guid, g])),
                 groupByCanonical: new Map(allGroups.filter((g) => g.system_group_code).map((g) => [g.system_group_code, g]))
             };
         };
 
         let groupMaps = await reloadGroupMaps();
         const ledRes = await client.query(
-            `SELECT * FROM ledgers WHERE company_id = $1`,
-            [companyId]
+            `SELECT * FROM ledgers
+             WHERE company_id = $1
+               AND ($2::BIGINT IS NULL OR branch_id = $2::BIGINT OR (is_reserved_system_account = TRUE AND branch_id IS NULL))`,
+            [companyId, masterBranchId]
         );
         const ledgerByName = new Map(ledRes.rows.map((l) => [l.ledger_name.trim().toLowerCase(), l]));
+        const ledgerByGuid = new Map(ledRes.rows.filter((l) => l.tally_guid).map((l) => [l.tally_guid, l]));
+        const usedLedgerCodes = new Set(ledRes.rows.map((l) => String(l.ledger_code || '').toUpperCase()));
+        const cashSystemLed = ledRes.rows.find((l) => l.system_role === 'CASH') || null;
+        if (cashSystemLed && !ledgerByName.has('cash')) {
+            ledgerByName.set('cash', cashSystemLed);
+        }
 
-        // 1. Insert Accounting Groups
+        // Check existing voucher counts per FY so we can enforce Stage 8 FY opening balance safety
+        const existingFyVchRes = await client.query(`
+            SELECT financial_year_id, COUNT(*)::INT AS cnt
+            FROM vouchers
+            WHERE company_id = $1 AND is_posted = TRUE AND COALESCE(is_cancelled, FALSE) = FALSE
+            GROUP BY financial_year_id
+        `, [companyId]);
+        const voucherCountByFy = new Map(existingFyVchRes.rows.map((r) => [String(r.financial_year_id), r.cnt]));
+        const existingFyListRes = await client.query(
+            `SELECT financial_year_id, year_label, TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date, TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date, is_current, is_closed
+             FROM financial_years WHERE company_id = $1 ORDER BY start_date ASC`,
+            [companyId]
+        );
+
+        // 1. Insert Accounting Groups (parent-first, with in-memory map updates to avoid repeated CTE queries!)
+        let groupsCreatedInTx = 0;
         if (importGroups && previewBundle.preview.groups.length > 0 && resolvedModule !== 'DAY_BOOK') {
             for (const g of previewBundle.preview.groups) {
                 const nameKey = g.group_name.trim().toLowerCase();
-                if (g.action === 'SKIP_PREDEFINED' || g.action === 'EXISTS' || groupMaps.groupByName.has(nameKey)) {
+                const existingGrp = (g.guid && groupMaps.groupByGuid.get(g.guid)) || groupMaps.groupByName.get(nameKey);
+                if (g.action === 'ERROR_CIRCULAR_GROUP') {
+                    summary.errors.push(g.reason);
+                    continue;
+                }
+                if (g.action === 'SKIP_PREDEFINED' || g.action === 'EXISTS' || existingGrp) {
+                    if (existingGrp && g.guid && !existingGrp.tally_guid) {
+                        await client.query(`UPDATE account_groups SET tally_guid = $1 WHERE group_id = $2 AND tally_guid IS NULL`, [g.guid, existingGrp.group_id]);
+                    }
                     summary.groups_skipped++;
                     continue;
                 }
 
+                const isRootPrimary = g.parent_name.trim().toLowerCase() === 'primary';
                 const parentCanon = g.parent_canonical_code ? groupMaps.groupByCanonical.get(g.parent_canonical_code) : null;
                 const parentMatch = parentCanon || groupMaps.groupByName.get(g.parent_name.trim().toLowerCase());
-                const inferred = inferGroupNatureAndGp(g.group_name, g.tally_nature_hint);
 
-                await insertAccountGroupTx(
+                if (!isRootPrimary && !parentMatch) {
+                    summary.errors.push(`Group "${g.group_name}": Missing parent group "${g.parent_name}". Skipped instead of flattening under Primary.`);
+                    continue;
+                }
+
+                const inferred = inferGroupNatureAndGp(g.group_name, g.tally_nature_hint, g.is_revenue);
+
+                const createdGrp = await insertAccountGroupTx(
                     client,
                     companyId,
                     {
+                        branch_id: masterBranchId,
                         group_name: g.group_name.trim(),
                         alias: g.alias,
-                        parent_group_id: parentMatch ? parentMatch.group_id : null,
-                        nature: parentMatch ? undefined : inferred.nature,
-                        affects_gross_profit: parentMatch ? undefined : inferred.affects_gross_profit,
+                        tally_guid: g.guid || null,
+                        master_id: g.master_id || null,
+                        remote_id: g.remote_id || null,
+                        parent_group_id: isRootPrimary ? null : parentMatch.group_id,
+                        nature: isRootPrimary ? inferred.nature : undefined,
+                        affects_gross_profit: isRootPrimary ? inferred.affects_gross_profit : undefined,
                         is_sub_ledger: g.is_sub_ledger,
                         net_balance_reporting: g.net_balance_reporting
                     },
-                    userId
+                    validUserId
                 );
+
+                // Immediately register in in-memory groupMaps (no expensive CTE query inside loop!)
+                const parentCaps = parentMatch?.capabilities || {};
+                const effNature = isRootPrimary ? createdGrp.nature : (parentMatch.effective_nature || parentMatch.nature);
+                const enrichedCreated = {
+                    ...createdGrp,
+                    effective_nature: effNature,
+                    effective_affects_gross_profit: Boolean(createdGrp.affects_gross_profit),
+                    capabilities: isRootPrimary ? {} : parentCaps
+                };
+                groupMaps.groupByName.set(nameKey, enrichedCreated);
+                if (createdGrp.tally_guid) groupMaps.groupByGuid.set(createdGrp.tally_guid, enrichedCreated);
+
                 summary.groups_created++;
+                groupsCreatedInTx++;
                 touchedTables.add('account_groups');
+            }
+            if (groupsCreatedInTx > 0) {
                 groupMaps = await reloadGroupMaps();
             }
         }
 
-        // 2. Insert / Update Ledgers
-        const touchedLedgerIds = new Set();
+        // Resolve target FY for ledger opening balances if header/ledger starting_from specifies a date
+        const openingRefDate = previewBundle.header.period_from ||
+            previewBundle.preview.ledgers.find((l) => l.starting_from)?.starting_from ||
+            null;
+        let openingFyContext = null;
+        if (openingRefDate) {
+            openingFyContext = await resolveFinancialYearForDate(client, companyId, openingRefDate, {
+                enforceOpen: false,
+                autoCreateMissingYear: true
+            });
+            if (openingFyContext.auto_created) {
+                autoCreatedFySet.add(openingFyContext.year_label);
+                touchedTables.add('financial_years');
+            }
+        } else if (existingFyListRes.rows.length > 0) {
+            const curr = existingFyListRes.rows.find((f) => f.is_current) || existingFyListRes.rows[0];
+            openingFyContext = { financial_year_id: curr.financial_year_id, year_label: curr.year_label, financialYear: curr };
+        }
+
+        // Check if openingFyContext is strictly AFTER another FY that already has vouchers
+        const hasEarlierFyWithVouchers = Boolean(
+            openingFyContext &&
+            existingFyListRes.rows.some((f) =>
+                String(f.financial_year_id) !== String(openingFyContext.financial_year_id) &&
+                f.start_date < (openingFyContext.financialYear?.start_date || '9999-12-31') &&
+                (voucherCountByFy.get(String(f.financial_year_id)) || 0) > 0
+            )
+        );
+
+        // 2. Insert / Update Ledgers (fast cached group resolution + FY-isolated opening balances)
+        const touchedLedgerIdsNeedingRecalc = new Set();
+        const ledgerVoucherCountMap = new Map();
         if (importLedgers && previewBundle.preview.ledgers.length > 0 && resolvedModule !== 'DAY_BOOK') {
+            const vCntRes = await client.query(
+                `SELECT vl.ledger_id, COUNT(*)::INT AS cnt
+                 FROM voucher_lines vl JOIN vouchers v ON v.voucher_id = vl.voucher_id
+                 WHERE v.company_id = $1 AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
+                 GROUP BY vl.ledger_id`,
+                [companyId]
+            );
+            for (const r of vCntRes.rows) ledgerVoucherCountMap.set(String(r.ledger_id), r.cnt);
+
+            const useBulkFastAudit = previewBundle.preview.ledgers.length > 50;
+
             for (const l of previewBundle.preview.ledgers) {
+                if (l.action === 'SKIP_RESERVED' || l.is_reserved_pnl) {
+                    const existingRes = ledgerByName.get(l.ledger_name.trim().toLowerCase()) || ledRes.rows.find((x) => x.system_role === 'PROFIT_AND_LOSS');
+                    if (existingRes && l.guid && !existingRes.tally_guid) {
+                        await client.query(`UPDATE ledgers SET tally_guid = $1 WHERE ledger_id = $2 AND tally_guid IS NULL`, [l.guid, existingRes.ledger_id]);
+                    }
+                    summary.ledgers_skipped++;
+                    continue;
+                }
+
                 const key = l.ledger_name.trim().toLowerCase();
-                const existing = ledgerByName.get(key);
+                const existing = (l.guid && ledgerByGuid.get(l.guid)) || ledgerByName.get(key);
 
                 if (existing) {
-                    if (updateExistingLedgerOpening && !existing.is_reserved_system_account) {
+                    if (l.guid && !existing.tally_guid) {
+                        await client.query(`UPDATE ledgers SET tally_guid = $1 WHERE ledger_id = $2 AND tally_guid IS NULL`, [l.guid, existing.ledger_id]);
+                    }
+
+                    // Record FY-specific opening balance in ledger_opening_balances
+                    if (openingFyContext && !l.opening_is_missing) {
+                        await client.query(`
+                            INSERT INTO ledger_opening_balances (
+                                company_id, branch_id, financial_year_id, ledger_id,
+                                opening_balance, opening_balance_type, effective_date, source_type
+                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'MIGRATION')
+                            ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), financial_year_id, ledger_id)
+                            DO UPDATE SET
+                                opening_balance = CASE WHEN $8 THEN EXCLUDED.opening_balance ELSE ledger_opening_balances.opening_balance END,
+                                opening_balance_type = CASE WHEN $8 THEN EXCLUDED.opening_balance_type ELSE ledger_opening_balances.opening_balance_type END,
+                                updated_at = CURRENT_TIMESTAMP
+                        `, [
+                            companyId, masterBranchId, openingFyContext.financial_year_id, existing.ledger_id,
+                            l.opening_balance, l.opening_balance_type, l.starting_from || openingRefDate || null,
+                            Boolean(updateExistingLedgerOpening)
+                        ]);
+                        touchedTables.add('ledger_opening_balances');
+                    }
+
+                    // Only overwrite ledgers.opening_balance if authorized AND safe against multi-year double-counting
+                    if (updateExistingLedgerOpening && !existing.is_reserved_system_account && !hasEarlierFyWithVouchers) {
                         const prevOp = parseFloat(existing.opening_balance || 0);
-                        const differs = Math.abs(prevOp - l.opening_balance) > 0.01 || existing.opening_balance_type !== l.opening_balance_type;
+                        const differs = Math.abs(prevOp - l.opening_balance) > 0.005 || existing.opening_balance_type !== l.opening_balance_type;
                         if (differs) {
                             await updateLedgerTx(
                                 client,
@@ -1850,15 +2547,23 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                                     ledger_name: existing.ledger_name,
                                     opening_balance: l.opening_balance,
                                     opening_balance_type: l.opening_balance_type,
+                                    opening_balance_date: l.starting_from || existing.opening_balance_date,
                                     mailing_details: l.mailing_details || existing.mailing_details,
                                     banking_details: l.banking_details || existing.banking_details,
                                     tax_details: l.tax_details || existing.tax_details,
-                                    reason: 'Updated via Tally XML Interchange'
+                                    reason: 'Updated via Universal XML Interchange'
                                 },
-                                userId
+                                validUserId
                             );
                             summary.ledgers_updated++;
-                            touchedLedgerIds.add(existing.ledger_id);
+                            if ((ledgerVoucherCountMap.get(String(existing.ledger_id)) || 0) > 0) {
+                                touchedLedgerIdsNeedingRecalc.add(existing.ledger_id);
+                            } else {
+                                await client.query(
+                                    `UPDATE ledgers SET current_balance = $1, current_balance_type = $2 WHERE ledger_id = $3`,
+                                    [l.opening_balance, l.opening_balance_type, existing.ledger_id]
+                                );
+                            }
                             touchedTables.add('ledgers');
                         } else {
                             summary.ledgers_skipped++;
@@ -1872,49 +2577,135 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                 const canonParent = l.parent_canonical_code ? groupMaps.groupByCanonical.get(l.parent_canonical_code) : null;
                 const parentGroup =
                     canonParent ||
-                    groupMaps.groupByName.get(l.parent_group_name.trim().toLowerCase()) ||
-                    groupMaps.groupByCanonical.get(guessTallyGroupForMissingLedger(l.ledger_name)) ||
-                    groupMaps.groupByCanonical.get('SUSPENSE_ACCOUNT');
+                    (l.parent_group_name ? groupMaps.groupByName.get(l.parent_group_name.trim().toLowerCase()) : null);
 
-                let ledgerCode = normalizeCodeFromName(l.ledger_name, 'LED');
-                const codeCheck = await client.query(
-                    `SELECT 1 FROM ledgers WHERE company_id = $1 AND ledger_code = $2`,
-                    [companyId, ledgerCode]
-                );
-                if (codeCheck.rows.length > 0) {
-                    ledgerCode = `${ledgerCode.slice(0, 38)}-${Date.now().toString().slice(-4)}`;
+                if (!parentGroup) {
+                    summary.errors.push(`Ledger "${l.ledger_name}": Missing accounting group "${l.parent_group_name || '(none)'}". Skipped instead of assigning a dummy group.`);
+                    continue;
                 }
 
-                const created = await insertLedgerTx(
+                let ledgerCode = normalizeCodeFromName(l.ledger_name, 'LED');
+                if (usedLedgerCodes.has(ledgerCode.toUpperCase())) {
+                    ledgerCode = `${ledgerCode.slice(0, 36)}-${usedLedgerCodes.size + 1}`;
+                }
+                usedLedgerCodes.add(ledgerCode.toUpperCase());
+
+                const created = await fastInsertLedgerTx(
                     client,
                     companyId,
                     {
-                        group_id: parentGroup.group_id,
+                        branch_id: masterBranchId,
                         ledger_name: l.ledger_name.trim(),
                         alias: l.alias,
+                        tally_guid: l.guid || null,
+                        master_id: l.master_id || null,
+                        remote_id: l.remote_id || null,
                         ledger_code: ledgerCode,
-                        opening_balance: l.opening_balance,
+                        currency_code: l.currency_code || 'INR',
+                        opening_balance: hasEarlierFyWithVouchers ? 0 : l.opening_balance,
                         opening_balance_type: l.opening_balance_type,
+                        opening_balance_date: l.starting_from || openingRefDate || null,
+                        starting_from: l.starting_from || null,
                         maintain_bill_by_bill: l.maintain_bill_by_bill,
                         is_cost_centres_applicable: l.is_cost_centres_applicable,
-                        tax_type: ['CGST', 'SGST', 'IGST', 'CESS', 'TDS', 'TCS', 'GST'].includes(l.tax_type) ? l.tax_type : 'NONE',
+                        tax_type: l.tax_type || 'NONE',
                         mailing_details: l.mailing_details,
                         banking_details: l.banking_details,
                         tax_details: l.tax_details,
-                        is_active: true,
-                        notes: `Imported from Tally XML (${fileName})`
+                        notes: `Imported from XML (${fileName})`
                     },
-                    userId
+                    parentGroup,
+                    validUserId,
+                    useBulkFastAudit
                 );
+
+                if (openingFyContext && !l.opening_is_missing) {
+                    await client.query(`
+                        INSERT INTO ledger_opening_balances (
+                            company_id, branch_id, financial_year_id, ledger_id,
+                            opening_balance, opening_balance_type, effective_date, source_type
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'MIGRATION')
+                        ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), financial_year_id, ledger_id)
+                        DO NOTHING
+                    `, [
+                        companyId, masterBranchId, openingFyContext.financial_year_id, created.ledger_id,
+                        l.opening_balance, l.opening_balance_type, l.starting_from || openingRefDate || null
+                    ]);
+                    touchedTables.add('ledger_opening_balances');
+                }
+
                 ledgerByName.set(key, created);
+                if (created.tally_guid) ledgerByGuid.set(created.tally_guid, created);
                 summary.ledgers_created++;
-                touchedLedgerIds.add(created.ledger_id);
                 touchedTables.add('ledgers');
             }
         }
 
-        // 3. Insert Stock Items (if Master Data)
-        if (importStockItems && previewBundle.preview.stock_items.length > 0 && ['AUTO_DETECT', 'MASTER_DATA'].includes(resolvedModule)) {
+        // 2b. Dated Closing Stock / Ledger Valuations (<LEDGERCLOSINGVALUES.LIST>)
+        if (importClosingValuations && previewBundle.preview.closing_valuations.length > 0) {
+            for (const cv of previewBundle.preview.closing_valuations) {
+                const lKey = cv.ledger_name.trim().toLowerCase();
+                const targetLedger = (cv.ledger_guid && ledgerByGuid.get(cv.ledger_guid)) || ledgerByName.get(lKey);
+                if (!targetLedger) {
+                    summary.errors.push(`Closing valuation (${cv.valuation_date}) for "${cv.ledger_name}": Ledger not found.`);
+                    continue;
+                }
+
+                const fyCtx = await resolveFinancialYearForDate(client, companyId, cv.valuation_date, {
+                    enforceOpen: false,
+                    autoCreateMissingYear: true
+                });
+                if (fyCtx.auto_created) {
+                    autoCreatedFySet.add(fyCtx.year_label);
+                    touchedTables.add('financial_years');
+                }
+                touchedFyMap.set(String(fyCtx.financial_year_id), {
+                    financial_year_id: fyCtx.financial_year_id,
+                    year_label: fyCtx.year_label
+                });
+
+                if (cv.action === 'EXISTS') {
+                    summary.closing_valuations_skipped++;
+                    continue;
+                }
+
+                const valRes = await client.query(`
+                    INSERT INTO ledger_closing_valuations (
+                        company_id, branch_id, financial_year_id, ledger_id,
+                        valuation_type, valuation_date, amount, balance_type,
+                        source_format, source_guid
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                    ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), ledger_id, valuation_type, valuation_date)
+                    DO UPDATE SET
+                        financial_year_id = EXCLUDED.financial_year_id,
+                        amount = EXCLUDED.amount,
+                        balance_type = EXCLUDED.balance_type,
+                        source_format = EXCLUDED.source_format,
+                        source_guid = COALESCE(EXCLUDED.source_guid, ledger_closing_valuations.source_guid),
+                        is_active = TRUE,
+                        updated_at = CURRENT_TIMESTAMP
+                    RETURNING (xmax = 0) AS inserted
+                `, [
+                    companyId,
+                    masterBranchId,
+                    fyCtx.financial_year_id,
+                    targetLedger.ledger_id,
+                    cv.valuation_type || 'CLOSING_STOCK',
+                    cv.valuation_date,
+                    cv.amount,
+                    cv.balance_type || 'DR',
+                    previewBundle.source_format,
+                    cv.ledger_guid || null
+                ]);
+
+                if (valRes.rows[0]?.inserted) summary.closing_valuations_created++;
+                else summary.closing_valuations_updated++;
+                touchedTables.add('ledger_closing_valuations');
+            }
+        }
+
+        // 3. Insert Stock Items
+        if (importStockItems && previewBundle.preview.stock_items.length > 0 && ['AUTO_DETECT', 'UNIVERSAL_XML', 'COMBINED', 'MASTER_DATA', 'INVENTORY', 'CUSTOM_XML'].includes(resolvedModule)) {
             const targetTbl = stockTargetTable === 'raw_materials' ? 'raw_materials' : 'products';
             for (const s of previewBundle.preview.stock_items) {
                 if (s.action === 'EXISTS') {
@@ -1928,8 +2719,8 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                     await client.query(`
                         INSERT INTO raw_materials (
                             company_id, branch_id, material_code, material_name, category,
-                            unit_of_measure, hsn_code, gst_rate, unit_price, status, is_active, created_by
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Active', TRUE, $10)
+                            unit_of_measure, hsn_code, gst_rate, unit_price, status, is_active, created_by, tally_guid
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Active', TRUE, $10, $11)
                     `, [
                         companyId,
                         resolvedBranchId,
@@ -1940,7 +2731,8 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                         s.hsn_code || '0000',
                         s.gst_rate,
                         s.unit_rate,
-                        userId
+                        validUserId,
+                        s.guid || null
                     ]);
                 } else {
                     let prodCode = normalizeCodeFromName(s.item_name, 'PRD');
@@ -1949,8 +2741,8 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                     await client.query(`
                         INSERT INTO products (
                             company_id, branch_id, product_code, product_name, category,
-                            unit_of_measure, selling_price, cost_price, hsn_code, gst_rate, status, is_active, created_by
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, 'Active', TRUE, $10)
+                            unit_of_measure, selling_price, cost_price, hsn_code, gst_rate, status, is_active, created_by, tally_guid
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, 'Active', TRUE, $10, $11)
                     `, [
                         companyId,
                         resolvedBranchId,
@@ -1961,7 +2753,8 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                         s.unit_rate,
                         s.hsn_code || '0000',
                         s.gst_rate,
-                        userId
+                        validUserId,
+                        s.guid || null
                     ]);
                 }
                 summary.stock_items_created++;
@@ -1969,8 +2762,8 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
             }
         }
 
-        // 4. Insert Double-Entry Vouchers (Day Book / Auto-Detect)
-        if (importVouchers && previewBundle.preview.vouchers.length > 0 && ['AUTO_DETECT', 'DAY_BOOK'].includes(resolvedModule)) {
+        // 4. Insert Double-Entry Vouchers
+        if (importVouchers && previewBundle.preview.vouchers.length > 0 && ['AUTO_DETECT', 'UNIVERSAL_XML', 'COMBINED', 'DAY_BOOK', 'CUSTOM_XML'].includes(resolvedModule)) {
             const vtRes = await client.query(
                 `SELECT voucher_type_id, base_category, voucher_type_code FROM voucher_types WHERE company_id = $1 OR company_id IS NULL ORDER BY (company_id = $1) DESC`,
                 [companyId]
@@ -1983,15 +2776,50 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                 if (codeKey && !vtMap.has(codeKey)) vtMap.set(codeKey, row.voucher_type_id);
             }
 
-            for (const v of previewBundle.preview.vouchers) {
+            const sortedVouchers = previewBundle.preview.vouchers
+                .slice()
+                .sort((a, b) => String(a.voucher_date || '').localeCompare(String(b.voucher_date || '')));
+
+            const fyCache = new Map();
+
+            for (const v of sortedVouchers) {
+                if (v.action === 'CANCEL_EXISTING' && v.guid) {
+                    const cancelUpd = await client.query(`
+                        UPDATE vouchers
+                        SET is_cancelled = TRUE, cancelled_at = CURRENT_TIMESTAMP, cancellation_reason = 'Cancelled via XML sync'
+                        WHERE company_id = $1 AND tally_guid = $2 AND COALESCE(is_cancelled, FALSE) = FALSE
+                        RETURNING voucher_id
+                    `, [companyId, v.guid]);
+                    if (cancelUpd.rows.length > 0) {
+                        const lineLids = await client.query(`SELECT DISTINCT ledger_id FROM voucher_lines WHERE voucher_id = $1`, [cancelUpd.rows[0].voucher_id]);
+                        for (const lr of lineLids.rows) touchedLedgerIdsNeedingRecalc.add(lr.ledger_id);
+                        summary.vouchers_cancelled++;
+                        touchedTables.add('vouchers');
+                    } else {
+                        summary.vouchers_skipped++;
+                    }
+                    continue;
+                }
+
                 if (['SKIP_EXISTING', 'SKIP_CANCELLED', 'SKIP_OPTIONAL'].includes(v.action)) {
+                    if (v.action === 'SKIP_EXISTING' && v.guid && v.voucher_date) {
+                        await client.query(
+                            `UPDATE vouchers SET tally_guid = $1 WHERE company_id = $2 AND voucher_number = $3 AND voucher_date = $4 AND ($5::BIGINT IS NULL OR branch_id = $5::BIGINT) AND tally_guid IS NULL`,
+                            [v.guid, companyId, v.voucher_number.slice(0, 100), v.voucher_date, resolvedBranchId]
+                        );
+                    }
                     summary.vouchers_skipped++;
                     continue;
                 }
-                if (v.action === 'ERROR_UNBALANCED' || v.action === 'ERROR_DATE') {
+
+                if (['ERROR_UNBALANCED', 'ERROR_DATE', 'ERROR_CLOSED_FY', 'CONFLICT_VOUCHER'].includes(v.action)) {
                     summary.vouchers_failed++;
                     summary.errors.push(`Voucher ${v.voucher_number}: ${v.reason}`);
-                    continue;
+                    if (v.action === 'ERROR_CLOSED_FY' && allowClosedFy) {
+                        // Fall through only when user explicitly enabled allowClosedFy
+                    } else {
+                        continue;
+                    }
                 }
 
                 const vtId = vtMap.get(v.voucher_type_code) || vtMap.get('JOURNAL');
@@ -2001,11 +2829,27 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                     continue;
                 }
 
-                const fyContext = await resolveFinancialYearForDate(client, companyId, v.voucher_date, { enforceOpen: !allowClosedFy });
+                const fyCacheKey = `${v.voucher_date}::${allowClosedFy}`;
+                let fyContext = fyCache.get(fyCacheKey);
+                if (!fyContext) {
+                    fyContext = await resolveFinancialYearForDate(client, companyId, v.voucher_date, {
+                        enforceOpen: !allowClosedFy,
+                        autoCreateMissingYear: true
+                    });
+                    fyCache.set(fyCacheKey, fyContext);
+                }
+                if (fyContext.auto_created) {
+                    autoCreatedFySet.add(fyContext.year_label);
+                    touchedTables.add('financial_years');
+                }
+                touchedFyMap.set(String(fyContext.financial_year_id), {
+                    financial_year_id: fyContext.financial_year_id,
+                    year_label: fyContext.year_label
+                });
 
-                // Resolve all line ledgers
                 const resolvedLinePayloads = [];
                 let missingLedgerAbort = false;
+                let hasClosingPnlJournal = false;
                 for (const line of v.lines) {
                     let targetLedger = ledgerByName.get(line.ledger_name.trim().toLowerCase());
                     if (!targetLedger) {
@@ -2018,22 +2862,27 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                         targetLedger = await ensureLedgerForImport(
                             client,
                             companyId,
-                            userId,
+                            validUserId,
                             line.ledger_name,
                             line.inferred_group_code,
                             groupMaps,
-                            ledgerByName
+                            ledgerByName,
+                            usedLedgerCodes,
+                            masterBranchId
                         );
                         summary.ledgers_created++;
                         touchedTables.add('ledgers');
                     }
 
-                    // Ensure reserved system Profit & Loss A/c is never posted by Tally import
                     if (targetLedger.is_reserved_system_account || targetLedger.system_role === 'PROFIT_AND_LOSS') {
-                        missingLedgerAbort = true;
-                        summary.vouchers_failed++;
-                        summary.errors.push(`Voucher ${v.voucher_number}: Routine posting to reserved Profit & Loss A/c is not permitted.`);
-                        break;
+                        if (v.voucher_type_code === 'JOURNAL') {
+                            hasClosingPnlJournal = true;
+                        } else {
+                            missingLedgerAbort = true;
+                            summary.vouchers_failed++;
+                            summary.errors.push(`Voucher ${v.voucher_number}: Routine non-journal posting to reserved Profit & Loss A/c is not permitted.`);
+                            break;
+                        }
                     }
 
                     resolvedLinePayloads.push({
@@ -2043,23 +2892,27 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                 }
                 if (missingLedgerAbort) continue;
 
-                const sourceModule = ['SALES', 'PURCHASE', 'RECEIPT', 'PAYMENT', 'CREDIT_NOTE', 'DEBIT_NOTE'].includes(v.voucher_type_code)
-                    ? (v.voucher_type_code === 'SALES' ? 'SALES_INVOICE' : v.voucher_type_code === 'PURCHASE' ? 'PURCHASE_INVOICE' : v.voucher_type_code)
-                    : 'MANUAL';
+                const sourceModule = hasClosingPnlJournal
+                    ? 'YEAR_END_CLOSING'
+                    : ['SALES', 'PURCHASE', 'RECEIPT', 'PAYMENT', 'CREDIT_NOTE', 'DEBIT_NOTE'].includes(v.voucher_type_code)
+                        ? (v.voucher_type_code === 'SALES' ? 'SALES_INVOICE' : v.voucher_type_code === 'PURCHASE' ? 'PURCHASE_INVOICE' : v.voucher_type_code)
+                        : 'MANUAL';
 
                 const idempKey = v.guid
                     ? `tally-guid:${v.guid}`
-                    : `tally-vch:${v.voucher_type_code}:${v.voucher_date}:${v.voucher_number}`;
+                    : `tally-vch:${v.voucher_type_code}:${v.voucher_date}:${v.voucher_number}:${(v.composite_hash || '').slice(0, 12)}`;
 
                 const vIns = await client.query(`
                     INSERT INTO vouchers (
                         company_id, branch_id, financial_year_id, voucher_type_id,
-                        voucher_number, voucher_date, narration, reference_number, reference_date,
-                        source_module, is_posted, idempotency_key, created_by, posted_by, posted_at
+                        voucher_number, voucher_date, effective_date, narration, reference_number, reference_date,
+                        source_module, is_posted, idempotency_key, tally_guid, master_id, alter_id, remote_id, source_format,
+                        created_by, posted_by, posted_at
                     ) VALUES (
                         $1, $2, $3, $4,
-                        $5, $6, $7, $8, $9,
-                        $10, TRUE, $11, $12, $12, CURRENT_TIMESTAMP
+                        $5, $6, $7, $8, $9, $10,
+                        $11, TRUE, $12, $13, $14, $15, $16, $17,
+                        $18, $18, CURRENT_TIMESTAMP
                     ) RETURNING voucher_id
                 `, [
                     companyId,
@@ -2068,12 +2921,18 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                     vtId,
                     v.voucher_number.slice(0, 100),
                     v.voucher_date,
+                    v.effective_date || v.voucher_date,
                     v.narration,
                     v.reference_number ? v.reference_number.slice(0, 100) : null,
                     v.reference_date || null,
                     sourceModule,
                     idempKey.slice(0, 120),
-                    userId
+                    v.guid ? String(v.guid).slice(0, 120) : null,
+                    v.master_id ? String(v.master_id).slice(0, 100) : null,
+                    v.alter_id ? String(v.alter_id).slice(0, 100) : null,
+                    v.remote_id ? String(v.remote_id).slice(0, 160) : null,
+                    previewBundle.source_format,
+                    validUserId
                 ]);
                 const voucherId = vIns.rows[0].voucher_id;
 
@@ -2081,8 +2940,9 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                     const line = resolvedLinePayloads[idx];
                     const lIns = await client.query(`
                         INSERT INTO voucher_lines (
-                            voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration
-                        ) VALUES ($1, $2, $3, $4, $5, $6)
+                            voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration,
+                            effective_date, cost_centre_allocations, bank_allocations, inventory_allocations
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb)
                         RETURNING line_id
                     `, [
                         voucherId,
@@ -2090,7 +2950,11 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                         line.ledger_id,
                         line.debit_amount,
                         line.credit_amount,
-                        v.narration
+                        v.narration,
+                        v.effective_date || v.voucher_date,
+                        line.cost_centre_allocations?.length ? JSON.stringify(line.cost_centre_allocations) : null,
+                        line.bank_allocations?.length ? JSON.stringify(line.bank_allocations) : null,
+                        line.inventory_allocations?.length ? JSON.stringify(line.inventory_allocations) : null
                     ]);
 
                     for (const alloc of line.bill_allocations || []) {
@@ -2110,8 +2974,20 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                             touchedTables.add('bill_allocations');
                         }
                     }
-                    touchedLedgerIds.add(line.ledger_id);
+                    touchedLedgerIdsNeedingRecalc.add(line.ledger_id);
                 }
+
+                await upsertExternalIdTx(client, {
+                    companyId,
+                    branchId: resolvedBranchId,
+                    entityType: 'VOUCHER',
+                    internalId: voucherId,
+                    sourceSystem: previewBundle.source_format,
+                    guid: v.guid,
+                    masterId: v.master_id,
+                    remoteId: v.remote_id,
+                    compositeHash: v.composite_hash
+                });
 
                 summary.vouchers_created++;
                 touchedTables.add('vouchers');
@@ -2119,7 +2995,7 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
             }
         }
 
-        // 5. Optional Opening Balance sync when importing Trial Balance / BS / P&L Reports
+        // 5. Optional Report Snapshots (TB / BS / P&L)
         let snapshotPayload = null;
         if (['TRIAL_BALANCE', 'BALANCE_SHEET', 'PROFIT_AND_LOSS'].includes(resolvedModule)) {
             if (resolvedModule === 'TRIAL_BALANCE') {
@@ -2129,15 +3005,14 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                     for (const r of tbRows) {
                         if (!r.matched_ledger_id && r.match_type === 'NEW_LEDGER' && autoCreateMissingLedgers) {
                             const created = await ensureLedgerForImport(
-                                client, companyId, userId, r.account_name,
+                                client, companyId, validUserId, r.account_name,
                                 guessTallyGroupForMissingLedger(r.account_name, '', false, r.closing_debit >= r.closing_credit),
-                                groupMaps, ledgerByName
+                                groupMaps, ledgerByName, usedLedgerCodes, masterBranchId
                             );
                             await client.query(
-                                `UPDATE ledgers SET opening_balance = $1, opening_balance_type = $2 WHERE ledger_id = $3`,
+                                `UPDATE ledgers SET opening_balance = $1, opening_balance_type = $2, current_balance = $1, current_balance_type = $2 WHERE ledger_id = $3`,
                                 [r.net_balance, r.net_side, created.ledger_id]
                             );
-                            touchedLedgerIds.add(created.ledger_id);
                             summary.ledgers_created++;
                             touchedTables.add('ledgers');
                         } else if (r.matched_ledger_id && updateExistingLedgerOpening) {
@@ -2147,7 +3022,7 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                                 `UPDATE ledgers SET opening_balance = $1, opening_balance_type = $2 WHERE ledger_id = $3 AND COALESCE(is_reserved_system_account, FALSE) = FALSE`,
                                 [+net.toFixed(2), side, r.matched_ledger_id]
                             );
-                            touchedLedgerIds.add(r.matched_ledger_id);
+                            touchedLedgerIdsNeedingRecalc.add(r.matched_ledger_id);
                             summary.ledgers_updated++;
                             touchedTables.add('ledgers');
                         }
@@ -2181,17 +3056,21 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
             }
         }
 
-        // Recalculate running current_balance for every touched ledger
-        for (const lId of touchedLedgerIds) {
+        // Recalculate running current_balance ONLY for ledgers with voucher activity or modified opening balances
+        for (const lId of touchedLedgerIdsNeedingRecalc) {
             await recalculateLedgerBalanceCentral(client, lId, companyId);
         }
 
+        summary.auto_created_financial_years = Array.from(autoCreatedFySet);
+        summary.financial_years_touched = Array.from(touchedFyMap.values());
         touchedTables.add('tally_xml_imports');
 
         const periodFromToSave = fromDate || previewBundle.header.period_from || null;
         const periodToToSave = toDate || previewBundle.header.period_to || null;
+        const createdCount = summary.vouchers_created + summary.ledgers_created + summary.groups_created +
+            summary.closing_valuations_created + summary.closing_valuations_updated + summary.report_rows_stored;
         const importStatus = summary.errors.length > 0
-            ? ((summary.vouchers_created + summary.ledgers_created + summary.groups_created + summary.report_rows_stored) > 0 ? 'PARTIAL' : 'FAILED')
+            ? (createdCount > 0 ? 'PARTIAL' : 'FAILED')
             : 'COMPLETED';
 
         const logRes = await client.query(`
@@ -2199,13 +3078,15 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                 company_id, branch_id, module_type, file_name,
                 period_month, from_date, to_date,
                 target_tables, summary_counts, snapshot_payload,
+                source_format, mapping_profile_id, validation_summary, file_hash,
                 status, imported_by
             ) VALUES (
                 $1, $2, $3, $4,
                 $5, $6, $7,
                 $8::jsonb, $9::jsonb, $10::jsonb,
-                $11, $12
-            ) RETURNING import_id, module_type, file_name, period_month, status, target_tables, summary_counts, created_at
+                $11, $12, $13::jsonb, $14,
+                $15, $16
+            ) RETURNING import_id, module_type, file_name, period_month, source_format, status, target_tables, summary_counts, created_at
         `, [
             companyId,
             resolvedBranchId,
@@ -2217,8 +3098,12 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
             JSON.stringify(Array.from(touchedTables)),
             JSON.stringify(summary),
             snapshotPayload ? JSON.stringify(snapshotPayload) : null,
+            previewBundle.source_format,
+            savedProfileId,
+            JSON.stringify(previewBundle.validation),
+            fileHash,
             importStatus,
-            userId
+            validUserId
         ]);
 
         await client.query('COMMIT');
@@ -2226,6 +3111,7 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
         return {
             import_record: logRes.rows[0],
             resolved_module: resolvedModule,
+            source_format: previewBundle.source_format,
             target_tables: Array.from(touchedTables),
             summary
         };
@@ -2240,48 +3126,70 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
 };
 
 /**
- * Generate genuine TallyPrime XML (<ENVELOPE>) for exporting Masters, Day Book, TB, BS, or P&L.
+ * Generate genuine TallyPrime-compatible XML (<ENVELOPE>) preserving full fidelity:
+ * GUIDs, hierarchy, opening balances, dated closing stock valuations, mailing/banking/tax details,
+ * and voucher lines with bill/bank/cost-centre allocations for lossless round-trip interchange.
  */
-export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA', fromDate = null, toDate = null } = {}) => {
+export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA', fromDate = null, toDate = null, branchId = null } = {}) => {
     if (!companyId) throw createServiceError('Company ID is required.', 400);
+    const resolvedBranchId = branchId ? Number(branchId) : null;
 
     const compRes = await db.query(`SELECT company_name FROM companies WHERE company_id = $1 LIMIT 1`, [companyId]);
     const companyName = compRes.rows[0]?.company_name || 'TectumSME Company';
 
     const tallyMessages = [];
 
-    if (['MASTER_DATA', 'AUTO_DETECT'].includes(moduleType)) {
-        const [groupsRes, ledgersRes, productsRes] = await Promise.all([
+    if (['MASTER_DATA', 'AUTO_DETECT', 'UNIVERSAL_XML', 'COMBINED'].includes(moduleType)) {
+        const [groupsRes, ledgersRes, valuationsRes, productsRes] = await Promise.all([
             db.query(`
-                SELECT ag.group_name, pg.group_name AS parent_name, ag.is_sub_ledger, ag.affects_gross_profit
+                SELECT ag.group_name, ag.alias, ag.tally_guid, pg.group_name AS parent_name, ag.is_sub_ledger, ag.affects_gross_profit, ag.net_balance_reporting
                 FROM account_groups ag
                 LEFT JOIN account_groups pg ON pg.group_id = ag.parent_group_id
                 WHERE ag.company_id = $1 AND ag.is_active = TRUE
+                  AND ($2::BIGINT IS NULL OR ag.branch_id IS NULL OR ag.branch_id = $2::BIGINT)
                 ORDER BY ag.parent_group_id NULLS FIRST, ag.group_name ASC
-            `, [companyId]),
+            `, [companyId, resolvedBranchId]),
             db.query(`
-                SELECT l.ledger_name, ag.group_name AS parent_name, l.opening_balance, l.opening_balance_type,
-                       l.maintain_bill_by_bill, l.tax_type, l.mailing_details
+                SELECT l.ledger_id, l.ledger_name, l.alias, l.tally_guid, ag.group_name AS parent_name,
+                       l.opening_balance, l.opening_balance_type, l.starting_from, l.opening_balance_date,
+                       l.maintain_bill_by_bill, l.is_cost_centres_applicable, l.tax_type,
+                       l.mailing_details, l.banking_details, l.tax_details
                 FROM ledgers l
                 LEFT JOIN account_groups ag ON ag.group_id = l.group_id
                 WHERE l.company_id = $1 AND l.is_active = TRUE AND COALESCE(l.is_reserved_system_account, FALSE) = FALSE
+                  AND ($2::BIGINT IS NULL OR l.branch_id = $2::BIGINT)
                 ORDER BY l.ledger_name ASC
-            `, [companyId]),
+            `, [companyId, resolvedBranchId]),
             db.query(`
-                SELECT product_name, category, unit_of_measure, hsn_code, gst_rate, selling_price
-                FROM products WHERE company_id = $1 AND is_active = TRUE ORDER BY product_name ASC
-            `, [companyId])
+                SELECT ledger_id, TO_CHAR(valuation_date, 'YYYYMMDD') AS tally_date, amount, balance_type
+                FROM ledger_closing_valuations
+                WHERE company_id = $1 AND is_active = TRUE
+                  AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)
+                ORDER BY ledger_id ASC, valuation_date ASC
+            `, [companyId, resolvedBranchId]),
+            db.query(`
+                SELECT product_name, category, unit_of_measure, hsn_code, gst_rate, selling_price, tally_guid
+                FROM products WHERE company_id = $1 AND is_active = TRUE AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT) ORDER BY product_name ASC
+            `, [companyId, resolvedBranchId])
         ]);
 
+        const valsByLedger = new Map();
+        for (const v of valuationsRes.rows) {
+            if (!valsByLedger.has(String(v.ledger_id))) valsByLedger.set(String(v.ledger_id), []);
+            valsByLedger.get(String(v.ledger_id)).push(v);
+        }
+
         for (const g of groupsRes.rows) {
-            const parentTag = g.parent_name || '&#4; Primary';
+            const parentTag = g.parent_name ? escapeXml(g.parent_name) : '&#4; Primary';
             tallyMessages.push(`
     <TALLYMESSAGE xmlns:UDF="TallyUDF">
       <GROUP NAME="${escapeXml(g.group_name)}" ACTION="Create">
+        ${g.tally_guid ? `<GUID>${escapeXml(g.tally_guid)}</GUID>` : ''}
         <NAME>${escapeXml(g.group_name)}</NAME>
-        <PARENT>${g.parent_name ? escapeXml(parentTag) : '&#4; Primary'}</PARENT>
+        <PARENT>${parentTag}</PARENT>
         <ISSUBLEDGER>${g.is_sub_ledger ? 'Yes' : 'No'}</ISSUBLEDGER>
         <AFFECTSGROSSPROFIT>${g.affects_gross_profit ? 'Yes' : 'No'}</AFFECTSGROSSPROFIT>
+        <NETTBALANCES>${g.net_balance_reporting ? 'Yes' : 'No'}</NETTBALANCES>
       </GROUP>
     </TALLYMESSAGE>`);
         }
@@ -2289,13 +3197,42 @@ export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA'
         for (const l of ledgersRes.rows) {
             const opVal = parseFloat(l.opening_balance || 0);
             const signedTallyOp = opVal === 0 ? 0 : (l.opening_balance_type === 'DR' ? -opVal : opVal);
+            const mail = l.mailing_details || {};
+            const bank = l.banking_details || {};
+            const tax = l.tax_details || {};
+            const startDate = l.starting_from || l.opening_balance_date;
+            const startDateStr = startDate ? String(startDate).slice(0, 10).replace(/-/g, '') : '';
+
+            const closingValsXml = (valsByLedger.get(String(l.ledger_id)) || []).map((cv) => {
+                const cvAmt = parseFloat(cv.amount || 0);
+                const signedCv = cvAmt === 0 ? 0 : (cv.balance_type === 'DR' ? -cvAmt : cvAmt);
+                return `
+        <LEDGERCLOSINGVALUES.LIST>
+          <DATE>${cv.tally_date}</DATE>
+          <AMOUNT>${signedCv.toFixed(2)}</AMOUNT>
+        </LEDGERCLOSINGVALUES.LIST>`;
+            }).join('');
+
             tallyMessages.push(`
     <TALLYMESSAGE xmlns:UDF="TallyUDF">
       <LEDGER NAME="${escapeXml(l.ledger_name)}" ACTION="Create">
+        ${l.tally_guid ? `<GUID>${escapeXml(l.tally_guid)}</GUID>` : ''}
+        ${startDateStr ? `<STARTINGFROM>${startDateStr}</STARTINGFROM>` : ''}
         <NAME>${escapeXml(l.ledger_name)}</NAME>
         <PARENT>${escapeXml(l.parent_name || 'Suspense A/c')}</PARENT>
         <ISBILLWISEON>${l.maintain_bill_by_bill ? 'Yes' : 'No'}</ISBILLWISEON>
-        <OPENINGBALANCE>${signedTallyOp.toFixed(2)}</OPENINGBALANCE>
+        <ISCOSTCENTRESON>${l.is_cost_centres_applicable ? 'Yes' : 'No'}</ISCOSTCENTRESON>
+        ${mail.gstin || tax.gstin ? `<PARTYGSTIN>${escapeXml(mail.gstin || tax.gstin)}</PARTYGSTIN>` : ''}
+        ${mail.pan || tax.pan ? `<INCOMETAXNUMBER>${escapeXml(mail.pan || tax.pan)}</INCOMETAXNUMBER>` : ''}
+        ${mail.state ? `<LEDSTATENAME>${escapeXml(mail.state)}</LEDSTATENAME>` : ''}
+        ${mail.pincode ? `<PINCODE>${escapeXml(mail.pincode)}</PINCODE>` : ''}
+        ${mail.phone ? `<LEDGERPHONE>${escapeXml(mail.phone)}</LEDGERPHONE>` : ''}
+        ${mail.email ? `<EMAIL>${escapeXml(mail.email)}</EMAIL>` : ''}
+        ${mail.address ? `<ADDRESS.LIST><ADDRESS>${escapeXml(mail.address)}</ADDRESS></ADDRESS.LIST>` : ''}
+        ${bank.account_number ? `<ACCOUNTNUMBER>${escapeXml(bank.account_number)}</ACCOUNTNUMBER>` : ''}
+        ${bank.ifsc ? `<IFSCODE>${escapeXml(bank.ifsc)}</IFSCODE>` : ''}
+        ${bank.bank_name ? `<BANKNAME>${escapeXml(bank.bank_name)}</BANKNAME>` : ''}
+        <OPENINGBALANCE>${signedTallyOp.toFixed(2)}</OPENINGBALANCE>${closingValsXml}
       </LEDGER>
     </TALLYMESSAGE>`);
         }
@@ -2304,6 +3241,7 @@ export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA'
             tallyMessages.push(`
     <TALLYMESSAGE xmlns:UDF="TallyUDF">
       <STOCKITEM NAME="${escapeXml(p.product_name)}" ACTION="Create">
+        ${p.tally_guid ? `<GUID>${escapeXml(p.tally_guid)}</GUID>` : ''}
         <NAME>${escapeXml(p.product_name)}</NAME>
         <PARENT>${escapeXml(p.category || 'Primary')}</PARENT>
         <BASEUNITS>${escapeXml(p.unit_of_measure || 'PCS')}</BASEUNITS>
@@ -2315,9 +3253,13 @@ export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA'
         }
     }
 
-    if (['DAY_BOOK', 'AUTO_DETECT'].includes(moduleType)) {
+    if (['DAY_BOOK', 'AUTO_DETECT', 'UNIVERSAL_XML', 'COMBINED'].includes(moduleType)) {
         const vParams = [companyId];
         let dateFilter = '';
+        if (resolvedBranchId) {
+            vParams.push(resolvedBranchId);
+            dateFilter += ` AND v.branch_id = $${vParams.length}::BIGINT`;
+        }
         if (fromDate) {
             vParams.push(fromDate);
             dateFilter += ` AND v.voucher_date >= $${vParams.length}::DATE`;
@@ -2330,12 +3272,17 @@ export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA'
         const vRes = await db.query(`
             SELECT
                 v.voucher_id, v.voucher_number, TO_CHAR(v.voucher_date, 'YYYYMMDD') AS tally_date,
-                v.narration, v.reference_number, vt.voucher_type_name,
+                TO_CHAR(COALESCE(v.effective_date, v.voucher_date), 'YYYYMMDD') AS tally_eff_date,
+                v.narration, v.reference_number, TO_CHAR(v.reference_date, 'YYYYMMDD') AS tally_ref_date,
+                v.tally_guid, vt.voucher_type_name,
                 json_agg(
                     json_build_object(
+                        'line_id', vl.line_id,
                         'ledger_name', l.ledger_name,
                         'debit_amount', vl.debit_amount,
-                        'credit_amount', vl.credit_amount
+                        'credit_amount', vl.credit_amount,
+                        'bank_allocations', vl.bank_allocations,
+                        'cost_centre_allocations', vl.cost_centre_allocations
                     ) ORDER BY vl.line_number ASC
                 ) AS lines
             FROM vouchers v
@@ -2348,26 +3295,64 @@ export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA'
             ORDER BY v.voucher_date ASC, v.voucher_id ASC
         `, vParams);
 
+        const vIds = vRes.rows.map((r) => r.voucher_id);
+        const billsByLine = new Map();
+        if (vIds.length > 0) {
+            const billRes = await db.query(`
+                SELECT ba.voucher_line_id, ba.reference_type, ba.bill_reference_no, ba.amount, ba.dr_cr
+                FROM bill_allocations ba
+                JOIN voucher_lines vl ON vl.line_id = ba.voucher_line_id
+                WHERE vl.voucher_id = ANY($1::BIGINT[])
+            `, [vIds]);
+            for (const b of billRes.rows) {
+                if (!billsByLine.has(String(b.voucher_line_id))) billsByLine.set(String(b.voucher_line_id), []);
+                billsByLine.get(String(b.voucher_line_id)).push(b);
+            }
+        }
+
         for (const v of vRes.rows) {
             const entriesXml = (v.lines || []).map((line) => {
                 const isDr = parseFloat(line.debit_amount || 0) > 0;
                 const amt = isDr ? -parseFloat(line.debit_amount) : parseFloat(line.credit_amount);
+                const bills = billsByLine.get(String(line.line_id)) || [];
+                const billsXml = bills.map((b) => {
+                    const bSigned = b.dr_cr === 'DR' ? -Number(b.amount) : Number(b.amount);
+                    return `
+          <BILLALLOCATIONS.LIST>
+            <NAME>${escapeXml(b.bill_reference_no)}</NAME>
+            <BILLTYPE>${b.reference_type === 'AGST_REF' ? 'Agst Ref' : 'New Ref'}</BILLTYPE>
+            <AMOUNT>${bSigned.toFixed(2)}</AMOUNT>
+          </BILLALLOCATIONS.LIST>`;
+                }).join('');
+
+                const banksXml = (line.bank_allocations || []).map((bk) => `
+          <BANKALLOCATIONS.LIST>
+            ${bk.instrument_date ? `<INSTRUMENTDATE>${String(bk.instrument_date).replace(/-/g, '')}</INSTRUMENTDATE>` : ''}
+            ${bk.transaction_type ? `<TRANSACTIONTYPE>${escapeXml(bk.transaction_type)}</TRANSACTIONTYPE>` : ''}
+            ${bk.transfer_mode ? `<TRANSFERMODE>${escapeXml(bk.transfer_mode)}</TRANSFERMODE>` : ''}
+            ${bk.instrument_number ? `<UNIQUEREFERENCENUMBER>${escapeXml(bk.instrument_number)}</UNIQUEREFERENCENUMBER>` : ''}
+            <AMOUNT>${(isDr ? -Number(bk.amount || 0) : Number(bk.amount || 0)).toFixed(2)}</AMOUNT>
+          </BANKALLOCATIONS.LIST>`).join('');
+
                 return `
         <ALLLEDGERENTRIES.LIST>
           <LEDGERNAME>${escapeXml(line.ledger_name)}</LEDGERNAME>
           <ISDEEMEDPOSITIVE>${isDr ? 'Yes' : 'No'}</ISDEEMEDPOSITIVE>
-          <AMOUNT>${amt.toFixed(2)}</AMOUNT>
+          <AMOUNT>${amt.toFixed(2)}</AMOUNT>${billsXml}${banksXml}
         </ALLLEDGERENTRIES.LIST>`;
             }).join('');
 
             tallyMessages.push(`
     <TALLYMESSAGE xmlns:UDF="TallyUDF">
       <VOUCHER VCHTYPE="${escapeXml(v.voucher_type_name)}" ACTION="Create">
+        ${v.tally_guid ? `<GUID>${escapeXml(v.tally_guid)}</GUID>` : ''}
         <DATE>${v.tally_date}</DATE>
+        <EFFECTIVEDATE>${v.tally_eff_date || v.tally_date}</EFFECTIVEDATE>
         <VOUCHERTYPENAME>${escapeXml(v.voucher_type_name)}</VOUCHERTYPENAME>
         <VOUCHERNUMBER>${escapeXml(v.voucher_number)}</VOUCHERNUMBER>
         <NARRATION>${escapeXml(v.narration || '')}</NARRATION>
-        ${v.reference_number ? `<REFERENCE>${escapeXml(v.reference_number)}</REFERENCE>` : ''}${entriesXml}
+        ${v.reference_number ? `<REFERENCE>${escapeXml(v.reference_number)}</REFERENCE>` : ''}
+        ${v.tally_ref_date ? `<REFERENCEDATE>${v.tally_ref_date}</REFERENCEDATE>` : ''}${entriesXml}
       </VOUCHER>
     </TALLYMESSAGE>`);
         }
@@ -2378,9 +3363,10 @@ export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA'
             SELECT ledger_name, current_balance, current_balance_type
             FROM ledgers
             WHERE company_id = $1 AND is_active = TRUE AND COALESCE(is_reserved_system_account, FALSE) = FALSE
+              AND ($2::BIGINT IS NULL OR branch_id = $2::BIGINT)
               AND current_balance <> 0
             ORDER BY ledger_name ASC
-        `, [companyId]);
+        `, [companyId, resolvedBranchId]);
 
         const rowsXml = ledRes.rows.map((l) => {
             const bal = parseFloat(l.current_balance || 0);
@@ -2405,7 +3391,7 @@ export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA'
     }
 
     if (moduleType === 'BALANCE_SHEET' || moduleType === 'PROFIT_AND_LOSS') {
-        const grpBundle = await getRecursiveGroupBalances(db, companyId, { fromDate, toDate });
+        const grpBundle = await getRecursiveGroupBalances(db, companyId, { fromDate, toDate, branchId: resolvedBranchId });
         const primaries = (grpBundle.groups || []).filter((g) => g.parent_group_id === null);
         const filtered = moduleType === 'BALANCE_SHEET'
             ? primaries.filter((g) => ['ASSET', 'LIABILITY'].includes(g.effective_nature))
@@ -2433,6 +3419,8 @@ export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA'
     }
 
     const reportId = moduleType === 'DAY_BOOK' ? 'All Vouchers' : 'All Masters';
+    const svFrom = fromDate ? `<SVFROMDATE>${String(fromDate).replace(/-/g, '')}</SVFROMDATE>` : '';
+    const svTo = toDate ? `<SVTODATE>${String(toDate).replace(/-/g, '')}</SVTODATE>` : '';
     return `<ENVELOPE>
   <HEADER>
     <TALLYREQUEST>Import Data</TALLYREQUEST>
@@ -2442,7 +3430,7 @@ export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA'
       <REQUESTDESC>
         <REPORTNAME>${reportId}</REPORTNAME>
         <STATICVARIABLES>
-          <SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY>
+          <SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY>${svFrom}${svTo}
         </STATICVARIABLES>
       </REQUESTDESC>
       <REQUESTDATA>${tallyMessages.join('')}

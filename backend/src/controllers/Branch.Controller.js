@@ -1,12 +1,21 @@
 import pool from '../config/database.js';
 import bcrypt from 'bcrypt';
+import { ensurePredefinedTallyGroups } from '../services/AccountGroupService.js';
+import { ensurePredefinedSystemLedgers } from '../services/LedgerService.js';
 
 export const createBranch = async (req, res) => {
     const client = await pool.connect();
     
     try {
+        if (req.user?.branch_id) {
+            return res.status(403).json({
+                success: false,
+                message: 'Branch users cannot create branches.'
+            });
+        }
+
+        const company_id = req.scopeCompanyId || req.body?.company_id;
         const {
-            company_id,
             branch_name,
             branch_code,
             address,
@@ -89,6 +98,10 @@ export const createBranch = async (req, res) => {
 
         const employeeResult = await client.query(employeeQuery, employeeValues);
 
+        // 4. Initialize strict branch-isolated zero-balance system ledgers (Cash & Profit & Loss A/c)
+        const groupInit = await ensurePredefinedTallyGroups(client, company_id);
+        await ensurePredefinedSystemLedgers(client, company_id, groupInit?.groups_by_code || null, newBranch.branch_id);
+
         // Commit transaction
         await client.query('COMMIT');
 
@@ -123,10 +136,12 @@ export const createBranch = async (req, res) => {
     }
 };
 
-// Get all branches (company_id is optional here for general listing)
+// Get all branches (strictly scoped by company and branch for non-super-admins)
 export const getBranches = async (req, res) => {
     try {
-        const { company_id } = req.query;
+        const isSuper = Boolean(req.user?.is_super_admin || req.user?.role === 'super_admin');
+        const companyId = isSuper ? (req.query.company_id || null) : (req.scopeCompanyId || req.user?.company_id);
+        const branchId = isSuper ? (req.query.branch_id || null) : (req.scopeBranchId || req.user?.branch_id || null);
 
         let query = `
             SELECT 
@@ -136,12 +151,19 @@ export const getBranches = async (req, res) => {
             LEFT JOIN companies c ON b.company_id = c.company_id
         `;
         
+        const conditions = [];
         const values = [];
         
-        // Optional filter by company_id
-        if (company_id) {
-            query += ` WHERE b.company_id = $1`;
-            values.push(company_id);
+        if (companyId) {
+            values.push(companyId);
+            conditions.push(`b.company_id = $${values.length}`);
+        }
+        if (branchId) {
+            values.push(branchId);
+            conditions.push(`b.branch_id = $${values.length}`);
+        }
+        if (conditions.length > 0) {
+            query += ` WHERE ${conditions.join(' AND ')}`;
         }
         
         query += ` ORDER BY b.created_at DESC`;
@@ -163,12 +185,20 @@ export const getBranches = async (req, res) => {
     }
 };
 
-// Get single branch by ID
+// Get single branch by ID (enforces company & branch isolation)
 export const getBranchById = async (req, res) => {
     try {
         const { id } = req.params;
+        const isSuper = Boolean(req.user?.is_super_admin || req.user?.role === 'super_admin');
+        const scopeCompany = isSuper ? null : (req.scopeCompanyId || req.user?.company_id);
+        const scopeBranch = isSuper ? null : (req.scopeBranchId || req.user?.branch_id || null);
 
-        const query = `
+        if (scopeBranch && String(scopeBranch) !== String(id)) {
+            return res.status(403).json({ success: false, message: 'Access denied: cannot view another branch.' });
+        }
+
+        const params = [id];
+        let query = `
             SELECT 
                 b.*,
                 c.company_name
@@ -176,8 +206,12 @@ export const getBranchById = async (req, res) => {
             LEFT JOIN companies c ON b.company_id = c.company_id
             WHERE b.branch_id = $1
         `;
+        if (scopeCompany) {
+            params.push(scopeCompany);
+            query += ` AND b.company_id = $${params.length}`;
+        }
 
-        const result = await pool.query(query, [id]);
+        const result = await pool.query(query, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({
@@ -203,7 +237,12 @@ export const getBranchById = async (req, res) => {
 // Update branch by ID
 export const updateBranch = async (req, res) => {
     try {
+        if (req.user?.branch_id) {
+            return res.status(403).json({ success: false, message: 'Branch users cannot modify branch settings.' });
+        }
         const { id } = req.params;
+        const isSuper = Boolean(req.user?.is_super_admin || req.user?.role === 'super_admin');
+        const scopeCompany = isSuper ? null : (req.scopeCompanyId || req.user?.company_id);
         const {
             company_id,
             branch_name,
@@ -213,9 +252,11 @@ export const updateBranch = async (req, res) => {
             email_id
         } = req.body;
 
-        // Check if branch exists
-        const checkQuery = 'SELECT * FROM branches WHERE branch_id = $1';
-        const checkResult = await pool.query(checkQuery, [id]);
+        // Check if branch exists within tenant scope
+        const checkQuery = scopeCompany
+            ? 'SELECT * FROM branches WHERE branch_id = $1 AND company_id = $2'
+            : 'SELECT * FROM branches WHERE branch_id = $1';
+        const checkResult = await pool.query(checkQuery, scopeCompany ? [id, scopeCompany] : [id]);
         
         if (checkResult.rows.length === 0) {
             return res.status(404).json({
@@ -303,11 +344,18 @@ export const updateBranch = async (req, res) => {
 // Delete branch by ID
 export const deleteBranch = async (req, res) => {
     try {
+        if (req.user?.branch_id) {
+            return res.status(403).json({ success: false, message: 'Branch users cannot delete branches.' });
+        }
         const { id } = req.params;
+        const isSuper = Boolean(req.user?.is_super_admin || req.user?.role === 'super_admin');
+        const scopeCompany = isSuper ? null : (req.scopeCompanyId || req.user?.company_id);
 
-        // Check if branch exists
-        const checkQuery = 'SELECT * FROM branches WHERE branch_id = $1';
-        const checkResult = await pool.query(checkQuery, [id]);
+        // Check if branch exists within tenant scope
+        const checkQuery = scopeCompany
+            ? 'SELECT * FROM branches WHERE branch_id = $1 AND company_id = $2'
+            : 'SELECT * FROM branches WHERE branch_id = $1';
+        const checkResult = await pool.query(checkQuery, scopeCompany ? [id, scopeCompany] : [id]);
         
         if (checkResult.rows.length === 0) {
             return res.status(404).json({
@@ -337,7 +385,9 @@ export const deleteBranch = async (req, res) => {
 // DISPLAY FUNCTION: Get branches by company ID - company_id is REQUIRED
 export const getBranchesByCompany = async (req, res) => {
     try {
-        const { company_id } = req.query;
+        const isSuper = Boolean(req.user?.is_super_admin || req.user?.role === 'super_admin');
+        const company_id = isSuper ? req.query.company_id : (req.scopeCompanyId || req.user?.company_id || req.query.company_id);
+        const scopeBranch = isSuper ? null : (req.scopeBranchId || req.user?.branch_id || null);
 
         // COMPANY_ID IS REQUIRED - Validation
         if (!company_id) {
@@ -355,7 +405,8 @@ export const getBranchesByCompany = async (req, res) => {
             });
         }
 
-        const query = `
+        const params = [company_id];
+        let query = `
             SELECT 
                 branch_id,
                 branch_name,
@@ -366,10 +417,14 @@ export const getBranchesByCompany = async (req, res) => {
                 created_at
             FROM branches
             WHERE company_id = $1
-            ORDER BY branch_name ASC
         `;
+        if (scopeBranch) {
+            params.push(scopeBranch);
+            query += ` AND branch_id = $${params.length}`;
+        }
+        query += ` ORDER BY branch_name ASC`;
 
-        const result = await pool.query(query, [company_id]);
+        const result = await pool.query(query, params);
 
         res.status(200).json({
             success: true,
@@ -391,6 +446,9 @@ export const getBranchesByCompany = async (req, res) => {
 export const bulkImportBranches = async (req, res) => {
     const client = await pool.connect();
     try {
+        if (req.user?.branch_id) {
+            return res.status(403).json({ success: false, message: 'Branch users cannot bulk import branches.' });
+        }
         const companyId = req.scopeCompanyId || req.body.company_id || req.user?.company_id;
         if (!companyId) {
             return res.status(400).json({ success: false, message: 'Company ID is required.' });
@@ -440,10 +498,13 @@ export const bulkImportBranches = async (req, res) => {
                 `, [branchName, address, phone, email, existing.rows[0].branch_id]);
                 updatedCount++;
             } else {
-                await client.query(`
+                const insertedBranch = await client.query(`
                     INSERT INTO branches (company_id, branch_name, branch_code, address, phone_number, email_id)
                     VALUES ($1, $2, $3, $4, $5, $6)
+                    RETURNING branch_id
                 `, [companyId, branchName, branchCode, address, phone, email]);
+                await ensurePredefinedTallyGroups(client, companyId, req.user?.employee_id || null);
+                await ensurePredefinedSystemLedgers(client, companyId, req.user?.employee_id || null, insertedBranch.rows[0].branch_id);
                 insertedCount++;
             }
         }

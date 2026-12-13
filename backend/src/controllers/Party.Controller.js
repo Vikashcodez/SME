@@ -20,7 +20,7 @@ const resolveGroup = async (client, companyId, code, name, nature) => {
     const created = await client.query(`
         INSERT INTO account_groups (company_id, group_name, group_code, system_group_code, nature, affects_gross_profit, is_system_group, is_system_protected, is_active)
         VALUES ($1, $2, $3, $3, $4, FALSE, TRUE, TRUE, TRUE)
-        ON CONFLICT (company_id, group_code) DO UPDATE SET group_name = EXCLUDED.group_name
+        ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), group_code) DO UPDATE SET group_name = EXCLUDED.group_name
         RETURNING group_id
     `, [companyId, name, sysCode, nature]);
     return created.rows[0].group_id;
@@ -140,7 +140,7 @@ export const createParty = async (req, res) => {
                     opening_balance_type, current_balance, current_balance_type,
                     maintain_bill_by_bill, default_credit_period_days, credit_limit, is_active
                 ) VALUES ($1,$2,$3,$4,$5,$6,$5,$6,TRUE,$7,$8,TRUE)
-                ON CONFLICT (company_id, ledger_code) DO UPDATE SET ledger_name = EXCLUDED.ledger_name
+                ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), ledger_code) DO UPDATE SET ledger_name = EXCLUDED.ledger_name
                 RETURNING ledger_id
             `, [companyId, debtorGroupId, party_name.trim(), code, balance, normalizedOpeningType, Number(credit_period_days) || 0, Number(credit_limit) || 0]);
             customerLedgerId = customerLedger.rows[0].ledger_id;
@@ -180,7 +180,7 @@ export const createParty = async (req, res) => {
                     opening_balance_type, current_balance, current_balance_type,
                     maintain_bill_by_bill, is_active
                 ) VALUES ($1,$2,$3,$4,$5,'CR',$5,'CR',TRUE,TRUE)
-                ON CONFLICT (company_id, ledger_code) DO UPDATE SET ledger_name = EXCLUDED.ledger_name
+                ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), ledger_code) DO UPDATE SET ledger_name = EXCLUDED.ledger_name
                 RETURNING ledger_id
             `, [companyId, creditorGroupId, supplierLedgerName, supplierLedgerCode, balance]);
             supplierLedgerId = supplierLedger.rows[0].ledger_id;
@@ -493,7 +493,7 @@ export const bulkImportParties = async (req, res) => {
                         opening_balance_type, current_balance, current_balance_type,
                         maintain_bill_by_bill, default_credit_period_days, credit_limit, is_active
                     ) VALUES ($1,$2,$3,$4,$5,$6,$5,$6,TRUE,$7,$8,TRUE)
-                    ON CONFLICT (company_id, ledger_code) DO UPDATE SET ledger_name = EXCLUDED.ledger_name
+                    ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), ledger_code) DO UPDATE SET ledger_name = EXCLUDED.ledger_name
                     RETURNING ledger_id
                 `, [companyId, debtorGroupId, name, code, balance, openingType, creditPeriod, creditLimit]);
                 customerLedgerId = customerLedger.rows[0].ledger_id;
@@ -527,7 +527,7 @@ export const bulkImportParties = async (req, res) => {
                         opening_balance_type, current_balance, current_balance_type,
                         maintain_bill_by_bill, default_credit_period_days, credit_limit, is_active
                     ) VALUES ($1,$2,$3,$4,$5,$6,$5,$6,TRUE,$7,$8,TRUE)
-                    ON CONFLICT (company_id, ledger_code) DO UPDATE SET ledger_name = EXCLUDED.ledger_name
+                    ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), ledger_code) DO UPDATE SET ledger_name = EXCLUDED.ledger_name
                     RETURNING ledger_id
                 `, [companyId, creditorGroupId, `${name} (Supplier)`, supplierLedgerCode, balance, openingType, creditPeriod, creditLimit]);
                 supplierLedgerId = supplierLedger.rows[0].ledger_id;

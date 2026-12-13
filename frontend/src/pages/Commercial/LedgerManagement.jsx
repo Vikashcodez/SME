@@ -18,7 +18,6 @@ import {
   Info,
   FileSpreadsheet,
   FolderTree,
-  ArrowLeft,
   CheckCircle2
 } from 'lucide-react';
 import ExcelImportModal from '../../components/ExcelImportModal';
@@ -284,23 +283,41 @@ const LedgerManagement = () => {
     return groups.find((g) => String(g.group_id) === String(ledgerForm.group_id)) || null;
   }, [groups, ledgerForm.group_id]);
 
-  // URL parameter integration (?action=create)
+  // URL parameter integration (?action=create, ?groupId=..., ?ledgerId=...)
   useEffect(() => {
     const actionParam = searchParams.get('action');
-    if (actionParam !== 'create') return undefined;
+    const groupIdParam = searchParams.get('groupId');
+    const ledgerIdParam = searchParams.get('ledgerId');
+    if (!actionParam && !groupIdParam && !ledgerIdParam) return undefined;
 
     const timer = setTimeout(() => {
-      setEditingLedger(null);
-      setAlterWarning(null);
-      setConfirmImpact(false);
-      setLedgerForm(emptyLedger);
-      setShowLedgerForm(true);
+      if (ledgerIdParam && ledgers.length > 0) {
+        const target = ledgers.find((l) => String(l.ledger_id) === String(ledgerIdParam));
+        if (target) {
+          setEditingLedger(target);
+          setAlterWarning(null);
+          setConfirmImpact(false);
+          setLedgerForm(mapLedgerToForm(target));
+          setShowLedgerForm(true);
+        }
+      } else if (actionParam === 'create' || groupIdParam) {
+        setEditingLedger(null);
+        setAlterWarning(null);
+        setConfirmImpact(false);
+        setLedgerForm({
+          ...emptyLedger,
+          group_id: groupIdParam ? String(groupIdParam) : emptyLedger.group_id
+        });
+        setShowLedgerForm(true);
+      }
       const next = new URLSearchParams(searchParams);
       next.delete('action');
+      next.delete('groupId');
+      next.delete('ledgerId');
       setSearchParams(next, { replace: true });
     }, 0);
     return () => clearTimeout(timer);
-  }, [searchParams, setSearchParams]);
+  }, [searchParams, setSearchParams, ledgers]);
 
   // Scroll highlighted row into view
   useEffect(() => {
@@ -317,7 +334,7 @@ const LedgerManagement = () => {
       const inInput = Boolean(target?.closest?.('input, textarea, select') || target?.isContentEditable);
       const isMasterOpen = Boolean(showLedgerForm || editingLedger);
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && isMasterOpen) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         ledgerFormRef.current?.requestSubmit?.();
         return;
@@ -382,7 +399,7 @@ const LedgerManagement = () => {
 
       if (e.altKey && e.key.toLowerCase() === 'g') {
         e.preventDefault();
-        navigate(`${routePrefix}/chart-of-accounts?action=create-group`);
+        navigate(`${routePrefix}/groups`);
         return;
       }
 
@@ -396,13 +413,27 @@ const LedgerManagement = () => {
 
       if (e.key === 'ArrowDown' && visibleLedgers.length > 0) {
         e.preventDefault();
-        setSelectedLedgerIdx((prev) => Math.min(visibleLedgers.length - 1, prev + 1));
+        const nextIdx = Math.min(visibleLedgers.length - 1, activeLedgerIndex + 1);
+        setSelectedLedgerIdx(nextIdx);
+        if (visibleLedgers[nextIdx]) {
+          setEditingLedger(visibleLedgers[nextIdx]);
+          setAlterWarning(null);
+          setConfirmImpact(false);
+          setLedgerForm(mapLedgerToForm(visibleLedgers[nextIdx]));
+        }
         return;
       }
 
       if (e.key === 'ArrowUp' && visibleLedgers.length > 0) {
         e.preventDefault();
-        setSelectedLedgerIdx((prev) => Math.max(0, prev - 1));
+        const prevIdx = Math.max(0, activeLedgerIndex - 1);
+        setSelectedLedgerIdx(prevIdx);
+        if (visibleLedgers[prevIdx]) {
+          setEditingLedger(visibleLedgers[prevIdx]);
+          setAlterWarning(null);
+          setConfirmImpact(false);
+          setLedgerForm(mapLedgerToForm(visibleLedgers[prevIdx]));
+        }
         return;
       }
 
@@ -634,314 +665,255 @@ const LedgerManagement = () => {
         ))}
       </div>
 
-      {/* Main Ledger Table Card */}
-      <section className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
-        {/* Filter and Search Bar */}
-        <div className="p-4 border-b border-slate-200/80 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {['ALL', 'ASSET', 'LIABILITY', 'EQUITY', 'INCOME', 'EXPENSE'].map((nature) => (
-              <button
-                key={nature}
-                onClick={() => setActiveNature(nature)}
-                className={`px-3 py-1.5 rounded-md text-xs font-semibold border transition ${
-                  activeNature === nature
-                    ? 'bg-[#e0f2fe] text-[#0369a1] border-[#bae6fd]'
-                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-[#f0f7ff]'
-                }`}
-              >
-                {nature}
-              </button>
-            ))}
-          </div>
-
-          <div className="flex items-center gap-2">
-            <select
-              value={activeGroup}
-              onChange={(e) => setActiveGroup(e.target.value)}
-              className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-            >
-              <option value="ALL">All Account Groups</option>
-              {groups.map((g) => (
-                <option key={g.group_id} value={g.group_id}>
-                  {g.group_name} ({g.nature})
-                </option>
-              ))}
-            </select>
-
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                ref={searchInputRef}
-                value={search}
-                onChange={(e) => {
-                  setSearch(e.target.value);
-                  setSelectedLedgerIdx(0);
-                }}
-                placeholder="Search ledger or code (/)..."
-                className="w-52 pl-8 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#1d6ce0]/25 focus:border-[#1d6ce0]"
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* Tally-Style Inline Two-Column Ledger Master Creation / Alteration Sheet */}
-        {(showLedgerForm || editingLedger) ? (
-          <form
-            ref={ledgerFormRef}
-            onSubmit={editingLedger ? handleUpdateLedger : saveLedger}
-            className="p-5 sm:p-6 bg-[#f8fbff] space-y-5 animate-in fade-in duration-150"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#dce7f5]">
-              <div>
-                <p className="text-[11px] font-bold uppercase tracking-wider text-[#1d6ce0]">
-                  {editingLedger ? 'Ledger Alteration · Master' : 'Ledger Creation · Master'}
-                </p>
-                <h2 className="text-lg font-bold text-[#0f2544]">
-                  {editingLedger ? `Alter Ledger: ${editingLedger.ledger_name}` : 'Create New Ledger Account'}
-                </h2>
-              </div>
-              <div className="flex items-center gap-2">
+      {/* Split Workspace: Existing Ledgers List (Left) + Unified Create/Modify Form (Right) */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+        <section className="xl:col-span-7 bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+          {/* Filter and Search Bar */}
+          <div className="p-4 border-b border-slate-200/80 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {['ALL', 'ASSET', 'LIABILITY', 'EQUITY', 'INCOME', 'EXPENSE'].map((nature) => (
                 <button
-                  type="button"
-                  onClick={() => {
-                    setShowLedgerForm(false);
-                    setEditingLedger(null);
-                    setAlterWarning(null);
-                    setConfirmImpact(false);
-                  }}
-                  className="px-3.5 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition"
+                  key={nature}
+                  onClick={() => setActiveNature(nature)}
+                  className={`px-2.5 py-1.5 rounded-md text-xs font-semibold border transition ${
+                    activeNature === nature
+                      ? 'bg-[#e0f2fe] text-[#0369a1] border-[#bae6fd]'
+                      : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-[#f0f7ff]'
+                  }`}
                 >
-                  <ArrowLeft className="w-3.5 h-3.5" /> Back to List (Esc)
+                  {nature}
                 </button>
-              </div>
+              ))}
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-              {/* Left Column: Main Tally Ledger Fields */}
-              <div className="lg:col-span-8 bg-white rounded-2xl border border-[#dce7f5] p-5 shadow-xs">
-                <LedgerFormFields
-                  form={ledgerForm}
-                  setForm={setLedgerForm}
-                  groups={groups}
-                  companyId={companyId}
-                  editingLedger={editingLedger}
-                  alterWarning={alterWarning}
-                  confirmImpact={confirmImpact}
-                  onToggleConfirmImpact={setConfirmImpact}
-                  unconstrained
-                  onGroupCreated={async () => {
-                    const grpRes = await accountingApi.getGroups({ company_id: companyId });
-                    setGroups(grpRes.data?.data || []);
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={activeGroup}
+                onChange={(e) => setActiveGroup(e.target.value)}
+                className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 max-w-[200px]"
+              >
+                <option value="ALL">All Account Groups</option>
+                {groups.map((g) => (
+                  <option key={g.group_id} value={g.group_id}>
+                    {g.hierarchy_path || g.group_name} ({g.nature})
+                  </option>
+                ))}
+              </select>
+
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  ref={searchInputRef}
+                  value={search}
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    setSelectedLedgerIdx(0);
                   }}
+                  placeholder="Search ledger or code (/)..."
+                  className="w-48 pl-8 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#1d6ce0]/25 focus:border-[#1d6ce0]"
                 />
               </div>
-
-              {/* Right Column: Live Group Classification & Double-Entry Inheritance Summary */}
-              <div className="lg:col-span-4 space-y-4">
-                <div className="bg-white rounded-2xl border border-[#dce7f5] p-5 shadow-xs space-y-3">
-                  <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
-                    <h3 className="text-xs font-bold uppercase tracking-wider text-[#0f2544]">
-                      Group Inheritance &amp; Behaviour
-                    </h3>
-                    <FolderTree className="w-4 h-4 text-[#1d6ce0]" />
-                  </div>
-
-                  {selectedMasterGroup ? (
-                    <div className="space-y-2.5 text-xs">
-                      <div className="p-2.5 rounded-xl bg-[#f0f7ff] border border-[#bae6fd]">
-                        <p className="text-[10px] font-bold uppercase text-[#0369a1]">Group Path</p>
-                        <p className="font-semibold text-[#0f2544] mt-0.5">
-                          {selectedMasterGroup.hierarchy_path || selectedMasterGroup.group_name}
-                        </p>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
-                          <span className="text-[10px] uppercase font-bold text-slate-500 block">Nature</span>
-                          <span className="font-bold text-slate-900">
-                            {selectedMasterGroup.effective_nature || selectedMasterGroup.nature}
-                          </span>
-                        </div>
-                        <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
-                          <span className="text-[10px] uppercase font-bold text-slate-500 block">Report</span>
-                          <span className="font-bold text-slate-900">
-                            {selectedMasterGroup.report_type === 'PROFIT_AND_LOSS' ? 'Profit & Loss' : 'Balance Sheet'}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1">
-                        <div className="flex items-center justify-between">
-                          <span className="text-slate-500">Primary Group</span>
-                          <span className="font-semibold text-slate-800">{selectedMasterGroup.primary_group_name || selectedMasterGroup.group_name}</span>
-                        </div>
-                        <div className="flex items-center justify-between">
-                          <span className="text-slate-500">Affects Gross Profit</span>
-                          <span className="font-semibold text-slate-800">
-                            {selectedMasterGroup.effective_affects_gross_profit ? 'Yes' : 'No'}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between">
-                          <span className="text-slate-500">Opening Balance</span>
-                          <span className="font-bold font-mono text-[#1d6ce0] tabular-nums">
-                            {money(ledgerForm.opening_balance || 0)} {ledgerForm.opening_balance_type}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="p-3 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-xs text-slate-500">
-                      Select an accounting group in <strong>Under</strong> to inherit accounting nature, financial report placement, and voucher rules automatically.
-                    </div>
-                  )}
-
-                  <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-                    <span>Inline group create</span>
-                    <kbd className="px-1.5 py-0.5 rounded bg-[#f0f7ff] border border-[#dce7f5] font-mono text-[10px] text-[#0f2544]">Alt+C</kbd>
-                  </div>
-                </div>
-
-                <div className="bg-white rounded-2xl border border-[#dce7f5] p-4 shadow-xs flex flex-col gap-2">
-                  <button
-                    type="submit"
-                    disabled={saving}
-                    className="w-full py-2.5 px-4 bg-[#1d6ce0] hover:bg-[#1558bc] text-white rounded-xl text-xs font-bold shadow-sm transition flex items-center justify-center gap-2 disabled:opacity-50"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>{saving ? 'Saving...' : editingLedger ? 'Accept & Update Ledger (Ctrl+S)' : 'Accept & Save Ledger (Ctrl+S)'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowLedgerForm(false);
-                      setEditingLedger(null);
-                      setAlterWarning(null);
-                      setConfirmImpact(false);
-                    }}
-                    className="w-full py-2 px-4 border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold transition"
-                  >
-                    Cancel / Back to List (Esc)
-                  </button>
-                </div>
-              </div>
             </div>
-          </form>
-        ) : (
-        /* Ledgers Table */
-        <div ref={ledgerTableRef} className="overflow-x-auto">
-          <table className="w-full text-xs text-left">
-            <thead className="bg-slate-50/80 text-[10px] uppercase font-bold text-slate-500 tracking-wider border-b border-slate-200/80">
-              <tr>
-                <th className="px-5 py-3">Ledger Name</th>
-                <th className="px-5 py-3">Account Group</th>
-                <th className="px-5 py-3">Nature</th>
-                <th className="px-5 py-3 text-right">Opening Balance</th>
-                <th className="px-5 py-3 text-right">Current Balance</th>
-                <th className="px-5 py-3 text-center">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {loading ? (
+          </div>
+
+          {/* Ledgers Table */}
+          <div ref={ledgerTableRef} className="overflow-x-auto max-h-[720px] overflow-y-auto">
+            <table className="w-full text-xs text-left">
+              <thead className="sticky top-0 bg-slate-50 text-[10px] uppercase font-bold text-slate-500 tracking-wider border-b border-slate-200/80 z-10">
                 <tr>
-                  <td colSpan={6} className="text-center py-10 text-slate-400">
-                    Loading accounts...
-                  </td>
+                  <th className="px-4 py-3">Ledger Name</th>
+                  <th className="px-4 py-3">Group Hierarchy</th>
+                  <th className="px-4 py-3 text-right">Opening</th>
+                  <th className="px-4 py-3 text-right">Current Balance</th>
+                  <th className="px-4 py-3 text-center">Actions</th>
                 </tr>
-              ) : visibleLedgers.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="text-center py-10 text-slate-400">
-                    No ledgers match this view.
-                  </td>
-                </tr>
-              ) : (
-                visibleLedgers.map((ledger, idx) => {
-                  const isSystem = ledger.is_system_defined;
-                  const isRowSelected = idx === activeLedgerIndex;
-                  const isOppositeCash = Boolean(ledger.capabilities?.is_cash) && ledger.current_balance_type === 'CR' && Number(ledger.current_balance || 0) > 0;
-                  return (
-                    <tr
-                      key={ledger.ledger_id}
-                      data-ledger-active={isRowSelected ? 'true' : undefined}
-                      onClick={() => setSelectedLedgerIdx(idx)}
-                      onDoubleClick={() => openStatement(ledger)}
-                      className={`cursor-pointer transition group border-l-3 ${
-                        isRowSelected
-                          ? 'bg-[#e8f2ff] border-l-[#1d6ce0]'
-                          : 'border-l-transparent hover:bg-[#f0f7ff]'
-                      }`}
-                    >
-                      <td className="px-5 py-3">
-                        <div className="font-semibold text-slate-900 flex items-center gap-1.5">
-                          {ledger.ledger_name}
-                          {isSystem && (
-                            <span className="px-1.5 py-0.2 bg-slate-100 text-slate-500 border border-slate-200 rounded text-[9px] font-mono">
-                              SYSTEM
-                            </span>
-                          )}
-                          {isOppositeCash && (
-                            <span className="px-1.5 py-0.5 bg-rose-50 text-rose-700 border border-rose-200 rounded text-[9px] font-semibold">
-                              Negative Cash (CR)
-                            </span>
-                          )}
-                        </div>
-                        <span className="text-[10px] text-slate-400 font-mono">{ledger.ledger_code}</span>
-                      </td>
-                      <td className="px-5 py-3 text-slate-600 font-medium">{ledger.hierarchy_path || ledger.group_name}</td>
-                      <td className="px-5 py-3">
-                        <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${NATURE_COLORS[ledger.effective_nature || ledger.nature] || 'bg-slate-100 text-slate-600'}`}>
-                          {ledger.effective_nature || ledger.nature}
-                        </span>
-                      </td>
-                      <td className="px-5 py-3 text-right font-mono text-slate-500 tabular-nums">
-                        {money(ledger.opening_balance)}{' '}
-                        <span className="text-[10px] font-bold">{ledger.opening_balance_type}</span>
-                      </td>
-                      <td className="px-5 py-3 text-right font-mono font-bold text-slate-900 tabular-nums">
-                        {money(ledger.current_balance)}{' '}
-                        <span className={`text-[10px] font-bold ${ledger.current_balance_type === 'DR' ? 'text-indigo-600' : 'text-emerald-600'}`}>
-                          {ledger.current_balance_type}
-                        </span>
-                      </td>
-                      <td className="px-5 py-3" onClick={(e) => e.stopPropagation()}>
-                        <div className="flex items-center justify-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => openStatement(ledger)}
-                            className="px-2.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold text-[11px] flex items-center gap-1 transition"
-                            title="View Statement (Enter)"
-                          >
-                            <Eye className="w-3.5 h-3.5" /> Statement
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openEditLedger(ledger)}
-                            className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 transition"
-                            title="Alter Ledger (A)"
-                          >
-                            <Edit2 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDeletingLedger(ledger)}
-                            disabled={isSystem}
-                            className={`p-1.5 rounded-lg transition ${
-                              isSystem
-                                ? 'text-slate-300 cursor-not-allowed'
-                                : 'hover:bg-rose-50 text-rose-600'
-                            }`}
-                            title={isSystem ? 'System accounts cannot be deleted' : 'Delete Ledger'}
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-        )}
-      </section>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {loading ? (
+                  <tr>
+                    <td colSpan={5} className="text-center py-10 text-slate-400">
+                      Loading accounts...
+                    </td>
+                  </tr>
+                ) : visibleLedgers.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="text-center py-10 text-slate-400">
+                      No ledgers match this view.
+                    </td>
+                  </tr>
+                ) : (
+                  visibleLedgers.map((ledger, idx) => {
+                    const isSystem = ledger.is_system_defined;
+                    const isRowSelected =
+                      (editingLedger && String(editingLedger.ledger_id) === String(ledger.ledger_id)) ||
+                      (!editingLedger && idx === activeLedgerIndex);
+                    const isOppositeCash =
+                      Boolean(ledger.capabilities?.is_cash) &&
+                      ledger.current_balance_type === 'CR' &&
+                      Number(ledger.current_balance || 0) > 0;
+                    return (
+                      <tr
+                        key={ledger.ledger_id}
+                        data-ledger-active={isRowSelected ? 'true' : undefined}
+                        onClick={() => {
+                          setSelectedLedgerIdx(idx);
+                          openEditLedger(ledger);
+                        }}
+                        onDoubleClick={() => openStatement(ledger)}
+                        className={`cursor-pointer transition group border-l-3 ${
+                          isRowSelected
+                            ? 'bg-[#e8f2ff] border-l-[#1d6ce0]'
+                            : 'border-l-transparent hover:bg-[#f0f7ff]'
+                        }`}
+                      >
+                        <td className="px-4 py-2.5">
+                          <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                            {ledger.ledger_name}
+                            {isSystem && (
+                              <span className="px-1.5 py-0.2 bg-slate-100 text-slate-500 border border-slate-200 rounded text-[9px] font-mono">
+                                SYSTEM
+                              </span>
+                            )}
+                            {isOppositeCash && (
+                              <span className="px-1.5 py-0.5 bg-rose-50 text-rose-700 border border-rose-200 rounded text-[9px] font-semibold">
+                                Negative Cash (CR)
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[10px] text-slate-400 font-mono">{ledger.ledger_code}</span>
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-600 font-medium">
+                          <div>{ledger.hierarchy_path || ledger.group_name}</div>
+                          <span className={`inline-block mt-0.5 px-1.5 py-0.2 rounded-full border text-[9px] font-bold ${NATURE_COLORS[ledger.effective_nature || ledger.nature] || 'bg-slate-100 text-slate-600'}`}>
+                            {ledger.effective_nature || ledger.nature}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono text-slate-500 tabular-nums">
+                          {money(ledger.opening_balance)}{' '}
+                          <span className="text-[10px] font-bold">{ledger.opening_balance_type}</span>
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                          {money(ledger.current_balance)}{' '}
+                          <span className={`text-[10px] font-bold ${ledger.current_balance_type === 'DR' ? 'text-indigo-600' : 'text-emerald-600'}`}>
+                            {ledger.current_balance_type}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5" onClick={(e) => e.stopPropagation()}>
+                          <div className="flex items-center justify-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => openStatement(ledger)}
+                              className="px-2 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold text-[11px] flex items-center gap-1 transition"
+                              title="View Statement (Enter)"
+                            >
+                              <Eye className="w-3 h-3" /> Statement
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeletingLedger(ledger)}
+                              disabled={isSystem}
+                              className={`p-1.5 rounded-lg transition ${
+                                isSystem
+                                  ? 'text-slate-300 cursor-not-allowed'
+                                  : 'hover:bg-rose-50 text-rose-600'
+                              }`}
+                              title={isSystem ? 'System accounts cannot be deleted' : 'Delete Ledger'}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {/* Right: Single-Page Create / Modify Ledger Form */}
+        <form
+          ref={ledgerFormRef}
+          onSubmit={editingLedger ? handleUpdateLedger : saveLedger}
+          className="xl:col-span-5 bg-white rounded-2xl border border-[#d6e2f0] p-5 shadow-sm space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#e5eef9]">
+            <div>
+              <p className="text-[10.5px] font-bold uppercase tracking-wider text-[#1d6ce0]">
+                {editingLedger ? 'Modify Existing Ledger' : 'Create New Ledger'}
+              </p>
+              <h2 className="text-base font-bold text-[#0f2544]">
+                {editingLedger ? editingLedger.ledger_name : 'New General Ledger Account'}
+              </h2>
+            </div>
+            {editingLedger && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowLedgerForm(false);
+                  setEditingLedger(null);
+                  setAlterWarning(null);
+                  setConfirmImpact(false);
+                  setLedgerForm(createEmptyLedgerForm());
+                }}
+                className="px-3 py-1.5 bg-[#f0f7ff] border border-[#bfd7f2] hover:bg-[#e2effe] text-[#0b5ed7] rounded-lg text-xs font-semibold flex items-center gap-1 transition"
+              >
+                <Plus className="w-3.5 h-3.5" /> Create New
+              </button>
+            )}
+          </div>
+
+          <LedgerFormFields
+            form={ledgerForm}
+            setForm={setLedgerForm}
+            groups={groups}
+            companyId={companyId}
+            editingLedger={editingLedger}
+            alterWarning={alterWarning}
+            confirmImpact={confirmImpact}
+            onToggleConfirmImpact={setConfirmImpact}
+            unconstrained
+            onGroupCreated={async () => {
+              const grpRes = await accountingApi.getGroups({ company_id: companyId });
+              setGroups(grpRes.data?.data || []);
+            }}
+          />
+
+          <div className="bg-[#f8fbff] rounded-xl border border-[#dce7f5] p-3 space-y-1.5 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-[#0f2544]">Inherited Classification</span>
+              <span className="text-[11px] text-slate-500">Auto-driven from Under Group</span>
+            </div>
+            {selectedMasterGroup ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-slate-600">
+                  Nature: <strong className="text-[#0f2544]">{selectedMasterGroup.effective_nature || selectedMasterGroup.nature}</strong> ·{' '}
+                  Report: <strong className="text-[#0f2544]">{selectedMasterGroup.report_type === 'PROFIT_AND_LOSS' ? 'Profit & Loss' : 'Balance Sheet'}</strong>
+                </span>
+                <span className="font-mono font-bold text-[#1d6ce0] tabular-nums">
+                  {money(ledgerForm.opening_balance || 0)} {ledgerForm.opening_balance_type}
+                </span>
+              </div>
+            ) : (
+              <p className="text-[11px] text-slate-500">
+                Select any group or nested subgroup above to inherit nature, report placement &amp; voucher rules.
+              </p>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 pt-1">
+            <button
+              type="submit"
+              disabled={saving}
+              className="flex-1 py-2.5 px-4 bg-[#1d6ce0] hover:bg-[#1558bc] text-white rounded-xl text-xs font-bold shadow-sm transition flex items-center justify-center gap-2 disabled:opacity-50"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>{saving ? 'Saving...' : editingLedger ? 'Accept & Update Ledger (Ctrl+S)' : 'Accept & Create Ledger (Ctrl+S)'}</span>
+            </button>
+          </div>
+        </form>
+      </div>
 
       {/* Bank Accounts Master List */}
       <section className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">

@@ -99,7 +99,7 @@ const getStockLedger = async (client, companyId, code, name) => {
             company_id, group_id, ledger_name, ledger_code,
             opening_balance_type, current_balance_type, is_active
         ) VALUES ($1, $2, $3, $4, 'DR', 'DR', TRUE)
-        ON CONFLICT (company_id, ledger_code) DO UPDATE SET ledger_name = EXCLUDED.ledger_name
+        ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), ledger_code) DO UPDATE SET ledger_name = EXCLUDED.ledger_name
         RETURNING ledger_id
     `, [companyId, group.rows[0].group_id, name, code]);
     return created.rows[0].ledger_id;
@@ -261,7 +261,7 @@ export const createPurchaseInvoice = async (req, res) => {
                 const createdGroup = await client.query(`
                     INSERT INTO account_groups (company_id, group_name, group_code, nature, affects_gross_profit, is_system_group)
                     VALUES ($1, 'Sundry Creditors', 'GRP-CREDITORS', 'LIABILITY', FALSE, TRUE)
-                    ON CONFLICT (company_id, group_code) DO UPDATE SET group_name = EXCLUDED.group_name
+                    ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), group_code) DO UPDATE SET group_name = EXCLUDED.group_name
                     RETURNING group_id
                 `, [companyId]);
                 creditorGroupId = createdGroup.rows[0].group_id;
@@ -271,7 +271,7 @@ export const createPurchaseInvoice = async (req, res) => {
                     company_id, group_id, ledger_name, ledger_code,
                     opening_balance_type, current_balance_type, maintain_bill_by_bill, is_active
                 ) VALUES ($1,$2,$3,$4,'CR','CR',TRUE,TRUE)
-                ON CONFLICT (company_id, ledger_code) DO UPDATE SET
+                ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), ledger_code) DO UPDATE SET
                     ledger_name = EXCLUDED.ledger_name,
                     group_id = EXCLUDED.group_id
                 RETURNING ledger_id

@@ -123,8 +123,9 @@ export const buildLedgerCapabilities = (classification, isReservedSystemAccount 
  * 1. Cash (under Cash-in-hand) - reuses existing cash ledger if already present (e.g. LED-CASH-MAIN).
  * 2. Profit & Loss A/c - reserved system ledger directly under Primary (group_id = NULL, no extra group).
  */
-export const ensurePredefinedSystemLedgers = async (client, companyId, groupsByCode = null) => {
+export const ensurePredefinedSystemLedgers = async (client, companyId, groupsByCode = null, branchId = null) => {
     if (!companyId) throw createServiceError('Company ID is required to initialize system ledgers.', 400);
+    const resolvedBranchId = branchId ? Number(branchId) : null;
 
     let cashGroupId = groupsByCode?.CASH_IN_HAND || null;
     if (!cashGroupId) {
@@ -133,21 +134,24 @@ export const ensurePredefinedSystemLedgers = async (client, companyId, groupsByC
             FROM account_groups
             WHERE company_id = $1
               AND COALESCE(is_active, TRUE) = TRUE
+              AND (branch_id IS NULL OR branch_id = $2::BIGINT)
               AND (system_group_code = 'CASH_IN_HAND' OR group_code IN ('CASH_IN_HAND', 'GRP-CASH'))
             ORDER BY (system_group_code = 'CASH_IN_HAND') DESC, group_id ASC
             LIMIT 1
-        `, [companyId]);
+        `, [companyId, resolvedBranchId]);
         cashGroupId = cashGroupRes.rows[0]?.group_id || null;
     }
 
-    // 1. System Cash Ledger (reuse equivalent existing ledger without creating duplicates)
+    // 1. System Cash Ledger (scoped per company + branch partition without creating duplicates)
     let cashLedgerRes = await client.query(`
-        SELECT ledger_id, ledger_name, ledger_code, group_id, system_role
+        SELECT ledger_id, ledger_name, ledger_code, group_id, system_role, branch_id
         FROM ledgers
-        WHERE company_id = $1 AND system_role = 'CASH'
+        WHERE company_id = $1
+          AND COALESCE(branch_id, 0::BIGINT) = COALESCE($2::BIGINT, 0::BIGINT)
+          AND system_role = 'CASH'
         ORDER BY ledger_id ASC
         LIMIT 1
-    `, [companyId]);
+    `, [companyId, resolvedBranchId]);
 
     let cashLedger = cashLedgerRes.rows[0] || null;
     if (!cashLedger && cashGroupId) {
@@ -156,6 +160,7 @@ export const ensurePredefinedSystemLedgers = async (client, companyId, groupsByC
             FROM ledgers l
             LEFT JOIN account_groups ag ON ag.group_id = l.group_id
             WHERE l.company_id = $1
+              AND COALESCE(l.branch_id, 0::BIGINT) = COALESCE($2::BIGINT, 0::BIGINT)
               AND (
                   l.ledger_code = 'LED-CASH-MAIN'
                   OR LOWER(TRIM(l.ledger_name)) IN ('cash', 'cash account', 'cash in hand', 'cash-in-hand')
@@ -168,7 +173,7 @@ export const ensurePredefinedSystemLedgers = async (client, companyId, groupsByC
                 (LOWER(TRIM(l.ledger_name)) = 'cash account') DESC,
                 l.ledger_id ASC
             LIMIT 1
-        `, [companyId]);
+        `, [companyId, resolvedBranchId]);
 
         if (existingCashCandidate.rows.length > 0) {
             const candidate = existingCashCandidate.rows[0];
@@ -178,40 +183,42 @@ export const ensurePredefinedSystemLedgers = async (client, companyId, groupsByC
                     is_system_defined = TRUE,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE ledger_id = $1
-                RETURNING ledger_id, ledger_name, ledger_code, group_id, system_role
+                RETURNING ledger_id, ledger_name, ledger_code, group_id, system_role, branch_id
             `, [candidate.ledger_id]);
             cashLedger = updatedCash.rows[0];
         } else {
             const insertedCash = await client.query(`
                 INSERT INTO ledgers (
-                    company_id, group_id, ledger_name, ledger_code,
+                    company_id, branch_id, group_id, ledger_name, ledger_code,
                     opening_balance, opening_balance_type,
                     current_balance, current_balance_type,
                     tax_type, is_active, is_system_defined,
                     system_role, is_reserved_system_account,
                     notes
                 ) VALUES (
-                    $1, $2, 'Cash', 'LED-CASH-MAIN',
+                    $1, $2, $3, 'Cash', 'LED-CASH-MAIN',
                     0.0000, 'DR',
                     0.0000, 'DR',
                     'NONE', TRUE, TRUE,
                     'CASH', FALSE,
                     'Predefined Tally system Cash ledger under Cash-in-hand'
                 )
-                RETURNING ledger_id, ledger_name, ledger_code, group_id, system_role
-            `, [companyId, cashGroupId]);
+                RETURNING ledger_id, ledger_name, ledger_code, group_id, system_role, branch_id
+            `, [companyId, resolvedBranchId, cashGroupId]);
             cashLedger = insertedCash.rows[0];
         }
     }
 
-    // 2. Reserved Profit & Loss A/c System Ledger (under Primary, group_id = NULL)
+    // 2. Reserved Profit & Loss A/c System Ledger (under Primary, group_id = NULL, isolated per branch)
     let pnlLedgerRes = await client.query(`
-        SELECT ledger_id, ledger_name, ledger_code, group_id, system_role, is_reserved_system_account
+        SELECT ledger_id, ledger_name, ledger_code, group_id, system_role, is_reserved_system_account, branch_id
         FROM ledgers
-        WHERE company_id = $1 AND system_role = 'PROFIT_AND_LOSS'
+        WHERE company_id = $1
+          AND COALESCE(branch_id, 0::BIGINT) = COALESCE($2::BIGINT, 0::BIGINT)
+          AND system_role = 'PROFIT_AND_LOSS'
         ORDER BY ledger_id ASC
         LIMIT 1
-    `, [companyId]);
+    `, [companyId, resolvedBranchId]);
 
     let pnlLedger = pnlLedgerRes.rows[0] || null;
     if (!pnlLedger) {
@@ -219,13 +226,14 @@ export const ensurePredefinedSystemLedgers = async (client, companyId, groupsByC
             SELECT ledger_id, ledger_name, ledger_code
             FROM ledgers
             WHERE company_id = $1
+              AND COALESCE(branch_id, 0::BIGINT) = COALESCE($2::BIGINT, 0::BIGINT)
               AND (
                   ledger_code = 'LED-PNL-SYS'
                   OR LOWER(TRIM(ledger_name)) IN ('profit & loss a/c', 'profit and loss a/c', 'profit & loss account', 'profit and loss')
               )
             ORDER BY (ledger_code = 'LED-PNL-SYS') DESC, ledger_id ASC
             LIMIT 1
-        `, [companyId]);
+        `, [companyId, resolvedBranchId]);
 
         if (existingPnlCandidate.rows.length > 0) {
             const candidate = existingPnlCandidate.rows[0];
@@ -238,28 +246,28 @@ export const ensurePredefinedSystemLedgers = async (client, companyId, groupsByC
                     is_active = TRUE,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE ledger_id = $1
-                RETURNING ledger_id, ledger_name, ledger_code, group_id, system_role, is_reserved_system_account
+                RETURNING ledger_id, ledger_name, ledger_code, group_id, system_role, is_reserved_system_account, branch_id
             `, [candidate.ledger_id]);
             pnlLedger = updatedPnl.rows[0];
         } else {
             const insertedPnl = await client.query(`
                 INSERT INTO ledgers (
-                    company_id, group_id, ledger_name, ledger_code,
+                    company_id, branch_id, group_id, ledger_name, ledger_code,
                     opening_balance, opening_balance_type,
                     current_balance, current_balance_type,
                     tax_type, is_active, is_system_defined,
                     system_role, is_reserved_system_account,
                     notes
                 ) VALUES (
-                    $1, NULL, 'Profit & Loss A/c', 'LED-PNL-SYS',
+                    $1, $2, NULL, 'Profit & Loss A/c', 'LED-PNL-SYS',
                     0.0000, 'CR',
                     0.0000, 'CR',
                     'NONE', TRUE, TRUE,
                     'PROFIT_AND_LOSS', TRUE,
                     'Reserved system ledger under Primary for Profit & Loss'
                 )
-                RETURNING ledger_id, ledger_name, ledger_code, group_id, system_role, is_reserved_system_account
-            `, [companyId]);
+                RETURNING ledger_id, ledger_name, ledger_code, group_id, system_role, is_reserved_system_account, branch_id
+            `, [companyId, resolvedBranchId]);
             pnlLedger = insertedPnl.rows[0];
         }
     }
@@ -270,9 +278,9 @@ export const ensurePredefinedSystemLedgers = async (client, companyId, groupsByC
 /**
  * Enrich ledger rows with full group ancestry classification and capabilities.
  */
-export const enrichLedgersWithAncestry = async (db, companyId, ledgerRows = []) => {
+export const enrichLedgersWithAncestry = async (db, companyId, ledgerRows = [], branchId = null) => {
     if (!Array.isArray(ledgerRows) || ledgerRows.length === 0) return [];
-    const groups = await getCompanyGroupsHierarchy(db, companyId, { includeInactive: true });
+    const groups = await getCompanyGroupsHierarchy(db, companyId, { includeInactive: true, branchId });
     const byId = new Map(groups.map((g) => [Number(g.group_id), g]));
 
     return ledgerRows.map((row) => {
@@ -490,17 +498,26 @@ export const validateAndPrepareLedgerInput = async (db, companyId, payload = {},
         throw createServiceError('System Cash ledger must remain under Cash-in-hand or a descendant subgroup.', 400);
     }
 
-    // Duplicate name check (exclude self on update)
+    const resolvedBranchId = existingLedger
+        ? (existingLedger.branch_id ? Number(existingLedger.branch_id) : null)
+        : (payload.branch_id ? Number(payload.branch_id) : null);
+
+    if (classification.branch_id !== null && classification.branch_id !== undefined && String(classification.branch_id) !== String(resolvedBranchId || '')) {
+        throw createServiceError(`Accounting group "${classification.group_name}" belongs to another branch.`, 403);
+    }
+
+    // Duplicate name check (exclude self on update, scoped per company + branch)
     const dupCheck = await db.query(`
         SELECT ledger_id
         FROM ledgers
         WHERE company_id = $1
+          AND COALESCE(branch_id, 0::BIGINT) = COALESCE($4::BIGINT, 0::BIGINT)
           AND LOWER(TRIM(ledger_name)) = LOWER(TRIM($2))
           AND ($3::BIGINT IS NULL OR ledger_id <> $3)
         LIMIT 1
-    `, [companyId, ledgerName, existingLedger?.ledger_id || null]);
+    `, [companyId, ledgerName, existingLedger?.ledger_id || null, resolvedBranchId]);
     if (dupCheck.rows.length > 0) {
-        throw createServiceError(`A ledger named "${ledgerName}" already exists in this company.`, 409);
+        throw createServiceError(`A ledger named "${ledgerName}" already exists in this branch.`, 409);
     }
 
     const maintainBillByBill = payload.maintain_bill_by_bill !== undefined
@@ -671,6 +688,7 @@ export const validateAndPrepareLedgerInput = async (db, companyId, payload = {},
 
     return {
         sanitized: {
+            branch_id: resolvedBranchId,
             group_id: targetGroupId,
             ledger_name: ledgerName,
             alias,
@@ -703,14 +721,14 @@ export const validateAndPrepareLedgerInput = async (db, companyId, payload = {},
  * Prevent routine voucher posting to reserved system accounts (e.g. Profit & Loss A/c).
  * Only dedicated YEAR_END_CLOSING postings are exempt.
  */
-export const validateVoucherLedgersForPosting = async (db, companyId, ledgerIds = [], sourceModule = 'MANUAL') => {
+export const validateVoucherLedgersForPosting = async (db, companyId, ledgerIds = [], sourceModule = 'MANUAL', branchId = null) => {
     const uniqueIds = Array.from(new Set(ledgerIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)));
     if (uniqueIds.length === 0) {
         throw createServiceError('Valid ledger references are required on every voucher line.', 400);
     }
 
     const { rows } = await db.query(`
-        SELECT ledger_id, ledger_name, company_id, group_id, is_active, is_reserved_system_account, system_role
+        SELECT ledger_id, ledger_name, company_id, branch_id, group_id, is_active, is_reserved_system_account, system_role
         FROM ledgers
         WHERE company_id = $1 AND ledger_id = ANY($2::BIGINT[])
     `, [companyId, uniqueIds]);
@@ -721,7 +739,14 @@ export const validateVoucherLedgersForPosting = async (db, companyId, ledgerIds 
         throw createServiceError(`Ledger ID(s) [${missing.join(', ')}] do not belong to the active company.`, 400);
     }
 
+    const resolvedBranch = branchId ? Number(branchId) : null;
     for (const row of rows) {
+        if (resolvedBranch && row.branch_id !== null && Number(row.branch_id) !== resolvedBranch) {
+            throw createServiceError(
+                `Cross-branch ledger posting is prohibited: ledger "${row.ledger_name}" belongs to another branch.`,
+                403
+            );
+        }
         if (!row.is_active) {
             throw createServiceError(`Ledger "${row.ledger_name}" is inactive and cannot be used in vouchers.`, 400);
         }

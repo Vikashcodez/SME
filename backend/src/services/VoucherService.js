@@ -156,21 +156,23 @@ export const isLedgerEligibleForVoucherCategory = (ledger, voucherCategory, role
 export const getEligibleLedgersForVoucher = async (
     db,
     companyId,
-    { voucherType = 'JOURNAL', role = 'ANY', search = '' } = {}
+    { voucherType = 'JOURNAL', role = 'ANY', search = '', branchId = null } = {}
 ) => {
     if (!companyId) throw createServiceError('Company ID is required.', 400);
+    const resolvedBranchId = branchId ? Number(branchId) : null;
 
     const { rows } = await db.query(`
         SELECT l.*, ag.group_name, ag.group_code, ag.system_group_code, ag.nature
         FROM ledgers l
         LEFT JOIN account_groups ag ON l.group_id = ag.group_id
         WHERE l.company_id = $1
+          AND ($2::BIGINT IS NULL OR l.branch_id = $2::BIGINT)
           AND l.is_active = TRUE
           AND COALESCE(l.is_reserved_system_account, FALSE) = FALSE
         ORDER BY l.ledger_name ASC
-    `, [companyId]);
+    `, [companyId, resolvedBranchId]);
 
-    const enriched = await enrichLedgersWithAncestry(db, companyId, rows);
+    const enriched = await enrichLedgersWithAncestry(db, companyId, rows, resolvedBranchId);
     const category = normalizeVoucherBaseCategory(voucherType);
     const q = String(search || '').trim().toLowerCase();
 
@@ -201,7 +203,8 @@ export const validateVoucherPayload = async (
         billAllocations = [],
         sourceModule = 'MANUAL',
         originalVoucherId = null,
-        existingVoucherId = null
+        existingVoucherId = null,
+        branchId = null
     } = {}
 ) => {
     if (!companyId) throw createServiceError('Company ID is required.', 400);
@@ -244,12 +247,12 @@ export const validateVoucherPayload = async (
         );
     }
 
-    // 1. Validate company ownership, active status, and block routine posting to Profit & Loss A/c
+    // 1. Validate company & branch ownership, active status, and block routine posting to Profit & Loss A/c
     const ledgerIds = lines.map((l) => Number(l.ledger_id));
-    const ledgerRows = await validateVoucherLedgersForPosting(db, companyId, ledgerIds, sourceModule);
+    const ledgerRows = await validateVoucherLedgersForPosting(db, companyId, ledgerIds, sourceModule, branchId);
 
     // 2. Enrich ledgers with full recursive group ancestry & capabilities
-    const enrichedLedgers = await enrichLedgersWithAncestry(db, companyId, ledgerRows);
+    const enrichedLedgers = await enrichLedgersWithAncestry(db, companyId, ledgerRows, branchId);
     const enrichedById = new Map(enrichedLedgers.map((l) => [Number(l.ledger_id), l]));
 
     // 3. Enforce group-aware voucher category rules

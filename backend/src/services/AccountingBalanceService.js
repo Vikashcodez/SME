@@ -211,7 +211,8 @@ export const getCompanyLedgerBalances = async (
         toDate,
         asOnDate
     });
-    const hierarchy = await getCompanyGroupsHierarchy(db, companyId, { includeInactive: true });
+    const resolvedBranchId = branchId ? Number(branchId) : null;
+    const hierarchy = await getCompanyGroupsHierarchy(db, companyId, { includeInactive: true, branchId: resolvedBranchId });
     const groupById = new Map(hierarchy.map((g) => [Number(g.group_id), g]));
 
     const effFrom = periodCtx.effective_from_date;
@@ -325,6 +326,9 @@ export const getCompanyLedgerBalances = async (
         )
         SELECT
             l.*,
+            lob.opening_balance AS fy_opening_balance,
+            lob.opening_balance_type AS fy_opening_balance_type,
+            (lob.opening_balance_id IS NOT NULL) AS has_fy_opening_override,
             COALESCE(ag.group_name, 'Primary') AS group_name,
             COALESCE(ag.group_code, 'PRIMARY') AS group_code,
             ag.system_group_code,
@@ -342,12 +346,20 @@ export const getCompanyLedgerBalances = async (
         FROM ledgers l
         LEFT JOIN account_groups ag ON ag.group_id = l.group_id
         LEFT JOIN aggregated_lines al ON al.ledger_id = l.ledger_id
+        LEFT JOIN ledger_opening_balances lob
+               ON lob.ledger_id = l.ledger_id
+              AND lob.company_id = $1
+              AND lob.financial_year_id = ${periodCtx.financial_year_id ? Number(periodCtx.financial_year_id) : 'NULL::BIGINT'}
+              AND COALESCE(lob.branch_id, 0::BIGINT) = COALESCE($5::BIGINT, lob.branch_id, 0::BIGINT)
         WHERE l.company_id = $1
+          AND ($5::BIGINT IS NULL OR l.branch_id = $5::BIGINT)
           ${activeClause}
           ${reservedClause}
           ${groupClause}
         ORDER BY COALESCE(ag.group_name, 'Primary') ASC, l.ledger_name ASC
     `, params);
+
+    const includeBranchOpening = !costCentreId;
 
     const ledgers = rows.map((row) => {
         const isReserved = Boolean(row.is_reserved_system_account) || row.system_role === 'PROFIT_AND_LOSS';
@@ -358,17 +370,27 @@ export const getCompanyLedgerBalances = async (
         const isNominal = ['INCOME', 'EXPENSE'].includes(effectiveNature) && !isReserved;
         const caps = groupInfo?.capabilities || {};
 
-        // Base opening balance on nominal ledgers only applies if this reporting period belongs to books-opening FY
-        // or no FY boundary excludes it; movement before fromDate respects FY start for nominal ledgers.
-        const useFyNominalFilter = isNominal && nominalScopeFromFyStart && fyStart;
-        const priorDr = useFyNominalFilter ? row.nom_prior_dr : row.perm_prior_dr;
-        const priorCr = useFyNominalFilter ? row.nom_prior_cr : row.perm_prior_cr;
-        const perDr = useFyNominalFilter ? row.nom_period_dr : row.perm_period_dr;
-        const perCr = useFyNominalFilter ? row.nom_period_cr : row.perm_period_cr;
+        // Use FY-scoped opening balance override when present (prevents multi-FY carry-forward double counting)
+        const effectiveBaseOpening = row.has_fy_opening_override ? row.fy_opening_balance : row.opening_balance;
+        const effectiveBaseOpeningType = row.has_fy_opening_override ? row.fy_opening_balance_type : row.opening_balance_type;
+        const useFyScopedPrior = Boolean(row.has_fy_opening_override) || (isNominal && nominalScopeFromFyStart && fyStart);
+
+        const priorDr = useFyScopedPrior ? row.nom_prior_dr : row.perm_prior_dr;
+        const priorCr = useFyScopedPrior ? row.nom_prior_cr : row.perm_prior_cr;
+        const perDr = useFyScopedPrior ? row.nom_period_dr : row.perm_period_dr;
+        const perCr = useFyScopedPrior ? row.nom_period_cr : row.perm_period_cr;
+
+        // Strictly pre-FY nominal activity (vouchers before current FY start) when no explicit FY opening override exists
+        const priorFyDr = (!row.has_fy_opening_override && isNominal && nominalScopeFromFyStart && fyStart)
+            ? Math.max(0, round2((Number(row.perm_prior_dr || 0) + Number(row.perm_period_dr || 0)) - (Number(row.nom_prior_dr || 0) + Number(row.nom_period_dr || 0))))
+            : 0;
+        const priorFyCr = (!row.has_fy_opening_override && isNominal && nominalScopeFromFyStart && fyStart)
+            ? Math.max(0, round2((Number(row.perm_prior_cr || 0) + Number(row.perm_period_cr || 0)) - (Number(row.nom_prior_cr || 0) + Number(row.nom_period_cr || 0))))
+            : 0;
 
         const computed = computeSignedLedgerBalance({
-            openingBalance: (branchId || costCentreId) ? 0 : row.opening_balance,
-            openingBalanceType: row.opening_balance_type,
+            openingBalance: includeBranchOpening ? effectiveBaseOpening : 0,
+            openingBalanceType: effectiveBaseOpeningType,
             priorDebit: effFrom ? priorDr : 0,
             priorCredit: effFrom ? priorCr : 0,
             periodDebit: perDr,
@@ -396,6 +418,8 @@ export const getCompanyLedgerBalances = async (
             predefined_ancestor_codes: groupInfo?.predefined_ancestor_codes || [],
             capabilities: caps,
             voucher_count: row.total_voucher_count,
+            prior_fy_debit: priorFyDr,
+            prior_fy_credit: priorFyCr,
             signed_closing_balance: computed.signed_closing,
             ...computed
         };
@@ -404,7 +428,8 @@ export const getCompanyLedgerBalances = async (
     return {
         period_context: periodCtx,
         hierarchy,
-        ledgers
+        ledgers,
+        opening_balances_excluded: !includeBranchOpening
     };
 };
 
@@ -594,7 +619,15 @@ export const getGroupLedgers = async (
     db,
     companyId,
     groupId,
-    { includeDescendants = true, financialYearId = null, fromDate = null, toDate = null, branchId = null, costCentreId = null } = {}
+    {
+        includeDescendants = true,
+        financialYearId = null,
+        fromDate = null,
+        toDate = null,
+        asOnDate = null,
+        branchId = null,
+        costCentreId = null
+    } = {}
 ) => {
     const cls = await resolveGroupClassification(db, companyId, groupId);
     const targetIds = includeDescendants ? cls.descendant_group_ids : [cls.group.group_id];
@@ -603,6 +636,7 @@ export const getGroupLedgers = async (
         financialYearId,
         fromDate,
         toDate,
+        asOnDate,
         branchId,
         costCentreId,
         groupIds: targetIds
@@ -628,13 +662,23 @@ export const getGroupLedgers = async (
 export const getGroupSummary = async (
     db,
     companyId,
-    { groupId = null, financialYearId = null, fromDate = null, toDate = null, branchId = null, costCentreId = null } = {}
+    {
+        groupId = null,
+        financialYearId = null,
+        fromDate = null,
+        toDate = null,
+        asOnDate = null,
+        branchId = null,
+        costCentreId = null,
+        includeDescendants = null
+    } = {}
 ) => {
     const res = await getRecursiveGroupBalances(db, companyId, {
         groupId,
         financialYearId,
         fromDate,
         toDate,
+        asOnDate,
         branchId,
         costCentreId
     });
@@ -642,11 +686,15 @@ export const getGroupSummary = async (
     if (groupId) {
         const target = res.groups.find((s) => String(s.group_id) === String(groupId));
         if (!target) throw createServiceError(`Accounting group ${groupId} not found.`, 404);
+        const resolveDesc = includeDescendants === null || includeDescendants === undefined
+            ? Boolean(target.is_sub_ledger)
+            : Boolean(includeDescendants);
         const directLedgers = await getGroupLedgers(db, companyId, groupId, {
-            includeDescendants: Boolean(target.is_sub_ledger),
+            includeDescendants: resolveDesc,
             financialYearId,
             fromDate,
             toDate,
+            asOnDate,
             branchId,
             costCentreId
         });
@@ -825,6 +873,225 @@ export const reconcileCompanyLedgerBalances = async (db, companyId, { repair = f
     };
 };
 
+/**
+ * Resolve authoritative Opening Stock & Closing Stock Valuations across:
+ * 1. Integrated physical inventory (`raw_material_inventory` + `product_inventory`)
+ * 2. Generic dated stock ledger valuations (`ledger_closing_valuations` via `STOCK_IN_HAND` group hierarchy)
+ * 3. Perpetual stock ledger balances (where stock ledgers have posted vouchers without manual valuations)
+ *
+ * Strictly distinguishes Missing vs Explicit Zero vs Positive vs Negative valuations,
+ * never hardcodes ledger names, and never double-counts inventory.
+ */
+export const resolvePeriodStockValuation = async (
+    db,
+    companyId,
+    {
+        financialYearId = null,
+        fromDate = null,
+        toDate = null,
+        asOnDate = null,
+        branchId = null,
+        balanceBundle = null
+    } = {}
+) => {
+    if (!companyId) throw createServiceError('Company ID is required.', 400);
+    const resolvedBranchId = branchId ? Number(branchId) : null;
+
+    const bundle = balanceBundle || await getCompanyLedgerBalances(db, companyId, {
+        financialYearId,
+        fromDate,
+        toDate,
+        asOnDate,
+        branchId: resolvedBranchId,
+        includeInactive: true,
+        includeReserved: false,
+        nominalScopeFromFyStart: true
+    });
+
+    const periodCtx = bundle.period_context || {};
+    const effFrom = periodCtx.effective_from_date || fromDate || periodCtx.fy_start_date || null;
+    const effTo = periodCtx.effective_to_date || toDate || asOnDate || new Date().toISOString().split('T')[0];
+
+    const [rawStockRes, fgStockRes, valuationsRes] = await Promise.all([
+        db.query(
+            `SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(18,4) AS val
+             FROM raw_material_inventory
+             WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id = $2::BIGINT) AND available_quantity > 0`,
+            [companyId, resolvedBranchId]
+        ),
+        db.query(
+            `SELECT COALESCE(SUM(available_quantity * unit_cost), 0)::NUMERIC(18,4) AS val
+             FROM product_inventory
+             WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id = $2::BIGINT) AND available_quantity > 0`,
+            [companyId, resolvedBranchId]
+        ),
+        db.query(
+            `SELECT valuation_id, ledger_id, financial_year_id, valuation_type,
+                    TO_CHAR(valuation_date, 'YYYY-MM-DD') AS valuation_date,
+                    amount, balance_type, source_format
+             FROM ledger_closing_valuations
+             WHERE company_id = $1
+               AND is_active = TRUE
+               AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)
+               AND valuation_date <= $3::DATE
+             ORDER BY valuation_date DESC, valuation_id DESC`,
+            [companyId, resolvedBranchId, effTo]
+        )
+    ]);
+
+    const rawVal = round2(rawStockRes.rows[0]?.val || 0);
+    const fgVal = round2(fgStockRes.rows[0]?.val || 0);
+    const integratedVal = round2(rawVal + fgVal);
+
+    const stockLedgers = (bundle.ledgers || []).filter(
+        (l) => l.capabilities?.is_stock ||
+            (l.predefined_ancestor_codes || []).includes('STOCK_IN_HAND') ||
+            ['GRP-STOCK', 'STOCK_IN_HAND'].includes(l.group_code)
+    );
+
+    // Group valuations by ledger_id (already ordered valuation_date DESC)
+    const stockPeriodStart = effFrom || periodCtx.fy_start_date || null;
+    const fyStartBoundary = periodCtx.fy_start_date || effFrom || null;
+    const latestValByLedger = new Map();
+    const priorValByLedger = new Map();
+    const fyEntryValByLedger = new Map();
+    for (const v of valuationsRes.rows) {
+        const lid = String(v.ledger_id);
+        if (!latestValByLedger.has(lid)) {
+            latestValByLedger.set(lid, v);
+        }
+        if (stockPeriodStart && v.valuation_date < stockPeriodStart) {
+            if (!priorValByLedger.has(lid)) priorValByLedger.set(lid, v);
+        }
+        if (fyStartBoundary && v.valuation_date < fyStartBoundary) {
+            if (!fyEntryValByLedger.has(lid)) fyEntryValByLedger.set(lid, v);
+        }
+    }
+
+    let openingStock = 0;
+    let baseOpeningStock = 0;
+    let fyEntryStock = 0;
+    let manualClosingStock = 0;
+    let perpetualClosingStock = 0;
+    const closingStockLedgers = [];
+    const missingValuationLedgers = [];
+    const explicitZeroLedgers = [];
+
+    if (rawVal !== 0) {
+        closingStockLedgers.push({
+            ledger_id: 'rm-stock',
+            ledger_name: 'Raw material inventory',
+            source_type: 'INTEGRATED_INVENTORY',
+            amount: rawVal.toFixed(2)
+        });
+    }
+    if (fgVal !== 0) {
+        closingStockLedgers.push({
+            ledger_id: 'fg-stock',
+            ledger_name: 'Finished goods inventory',
+            source_type: 'INTEGRATED_INVENTORY',
+            amount: fgVal.toFixed(2)
+        });
+    }
+
+    for (const l of stockLedgers) {
+        const lid = String(l.ledger_id);
+        const lBaseOpen = Number(l.signed_opening || 0);
+        baseOpeningStock += lBaseOpen;
+
+        const fyEntryVal = fyEntryValByLedger.get(lid);
+        if (fyEntryVal && !l.has_fy_opening_override) {
+            const feSigned = fyEntryVal.balance_type === 'CR' ? -Number(fyEntryVal.amount) : Number(fyEntryVal.amount);
+            fyEntryStock += feSigned;
+        } else {
+            fyEntryStock += lBaseOpen;
+        }
+
+        const priorVal = priorValByLedger.get(lid);
+        if (priorVal) {
+            const pSigned = priorVal.balance_type === 'CR' ? -Number(priorVal.amount) : Number(priorVal.amount);
+            openingStock += pSigned;
+        } else {
+            openingStock += lBaseOpen;
+        }
+
+        const latestVal = latestValByLedger.get(lid);
+        if (latestVal) {
+            const valAmt = round2(latestVal.amount);
+            const signedVal = latestVal.balance_type === 'CR' ? -valAmt : valAmt;
+            manualClosingStock += signedVal;
+            if (valAmt === 0) {
+                explicitZeroLedgers.push({
+                    ledger_id: l.ledger_id,
+                    ledger_name: l.ledger_name,
+                    valuation_date: latestVal.valuation_date
+                });
+            }
+            closingStockLedgers.push({
+                ledger_id: l.ledger_id,
+                ledger_name: l.ledger_name,
+                group_name: l.group_name,
+                valuation_date: latestVal.valuation_date,
+                valuation_type: latestVal.valuation_type,
+                source_type: 'MANUAL_STOCK_VALUATION',
+                is_explicit_zero: valAmt === 0,
+                amount: signedVal.toFixed(2)
+            });
+        } else if (l.ledger_code === 'LED-STOCK-RAW' || l.ledger_code === 'LED-STOCK-FG') {
+            // Covered by integrated physical inventory (rawVal + fgVal)
+            continue;
+        } else if ((l.total_voucher_count || 0) > 0) {
+            const bookStock = round2(l.signed_closing || 0);
+            perpetualClosingStock += bookStock;
+            if (bookStock !== 0) {
+                closingStockLedgers.push({
+                    ledger_id: l.ledger_id,
+                    ledger_name: l.ledger_name,
+                    group_name: l.group_name,
+                    source_type: 'PERPETUAL_LEDGER_BALANCE',
+                    amount: bookStock.toFixed(2)
+                });
+            }
+        } else {
+            missingValuationLedgers.push({
+                ledger_id: l.ledger_id,
+                ledger_name: l.ledger_name,
+                opening_balance: round2(l.signed_opening || 0)
+            });
+        }
+    }
+
+    openingStock = round2(openingStock);
+    baseOpeningStock = round2(baseOpeningStock);
+    fyEntryStock = round2(fyEntryStock);
+    const priorFyStockAdjustment = round2(fyEntryStock - baseOpeningStock);
+    manualClosingStock = round2(manualClosingStock);
+    perpetualClosingStock = round2(perpetualClosingStock);
+    const closingStockTotal = round2(integratedVal + manualClosingStock + perpetualClosingStock);
+
+    let valuationStatus = 'NOT_APPLICABLE';
+    if (closingStockLedgers.length > 0 && missingValuationLedgers.length === 0) valuationStatus = 'VALUED';
+    else if (closingStockLedgers.length > 0 && missingValuationLedgers.length > 0) valuationStatus = 'PARTIAL';
+    else if (explicitZeroLedgers.length > 0) valuationStatus = 'EXPLICIT_ZERO';
+    else if (missingValuationLedgers.length > 0) valuationStatus = 'MISSING_VALUATION';
+
+    return {
+        opening_stock: openingStock,
+        base_opening_stock: baseOpeningStock,
+        prior_fy_stock_adjustment: priorFyStockAdjustment,
+        closing_stock: closingStockTotal,
+        raw_materials: rawVal,
+        finished_goods: fgVal,
+        manual_valuations: manualClosingStock,
+        perpetual_ledger_stock: perpetualClosingStock,
+        closing_stock_ledgers: closingStockLedgers,
+        missing_valuation_ledgers: missingValuationLedgers,
+        explicit_zero_ledgers: explicitZeroLedgers,
+        valuation_status: valuationStatus,
+        as_on_date: effTo
+    };
+};
+
 export default {
     computeSignedLedgerBalance,
     resolveReportingPeriodContext,
@@ -834,5 +1101,6 @@ export default {
     getGroupSummary,
     recalculateLedgerBalanceCentral,
     applyLedgerDeltaCentral,
-    reconcileCompanyLedgerBalances
+    reconcileCompanyLedgerBalances,
+    resolvePeriodStockValuation
 };

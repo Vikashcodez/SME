@@ -132,7 +132,7 @@ export const resolveProductId = async (client, companyId, identifier) => {
     return res.rows[0]?.product_id || null;
 };
 
-export const resolveAccountGroupId = async (client, companyId, identifier) => {
+export const resolveAccountGroupId = async (client, companyId, identifier, branchId = null) => {
     if (!identifier) return null;
     const key = String(identifier).trim();
     if (!key || key === 'null' || key === 'undefined') return null;
@@ -140,6 +140,7 @@ export const resolveAccountGroupId = async (client, companyId, identifier) => {
     const res = await client.query(`
         SELECT group_id FROM account_groups
         WHERE (company_id = $1 OR company_id IS NULL)
+          AND (branch_id IS NULL OR ($3::BIGINT IS NOT NULL AND branch_id = $3::BIGINT))
           AND COALESCE(is_active, TRUE) = TRUE
           AND (
               group_id::TEXT = $2
@@ -149,11 +150,12 @@ export const resolveAccountGroupId = async (client, companyId, identifier) => {
               OR COALESCE(alias, '') ILIKE $2
           )
         ORDER BY (company_id = $1) DESC NULLS LAST,
+                 (branch_id = $3) DESC NULLS LAST,
                  (UPPER(group_code) = UPPER($2)) DESC,
                  (UPPER(COALESCE(system_group_code, '')) = UPPER($2)) DESC,
                  group_id ASC
         LIMIT 1
-    `, [companyId, key]);
+    `, [companyId, key, branchId]);
 
     return res.rows[0]?.group_id || null;
 };

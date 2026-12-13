@@ -1,350 +1,1240 @@
-import { Fragment, useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useFinancialYear } from '../../context/FinancialYearContext';
 import { accounting as accountingApi } from '../../services/api';
-import TectumBreadcrumb from '../../components/layout/TectumBreadcrumb';
 import TectumFooter from '../../components/layout/TectumFooter';
-import LedgerStatementModal from '../../components/LedgerStatementModal';
 import { formatINR, formatAmount, formatDisplayDate, downloadCsv } from '../../utils/formatters';
 import toast from 'react-hot-toast';
 import {
-  AlertTriangle,
+  ArrowLeft,
   Calendar,
   CalendarRange,
-  ChevronDown,
-  ChevronRight,
-  Printer,
+  Check,
   Download,
   Edit2,
-  Eye,
-  X,
-  Info,
-  RefreshCw
+  Plus,
+  Printer,
+  Save,
+  Trash2,
+  X
 } from 'lucide-react';
 
 const SEGMENT_COLORS = ['#1d6ce0', '#5eb5f7', '#9dd3fb', '#cbe6fc', '#e2effd'];
+const CURSOR_STORAGE_KEY = 'tectum_tb_cursors_v2';
+
+const MAIN_FOUR_GROUPS = [
+  { key: 'ASSET', label: 'Assets' },
+  { key: 'LIABILITY', label: 'Liabilities' },
+  { key: 'INCOME', label: 'Income' },
+  { key: 'EXPENSE', label: 'Expenses' }
+];
+
+const TALLY_PRIMARY_ORDER = [
+  'capital account',
+  'loans (liability)',
+  'loans & advances (liability)',
+  'current liabilities',
+  'fixed assets',
+  'investments',
+  'current assets',
+  'branch / divisions',
+  'misc. expenses (asset)',
+  'suspense a/c',
+  'sales accounts',
+  'purchase accounts',
+  'direct incomes',
+  'direct expenses',
+  'indirect incomes',
+  'indirect expenses'
+];
+
+const getPrimarySortRank = (name = '') => {
+  const idx = TALLY_PRIMARY_ORDER.indexOf(String(name || '').trim().toLowerCase());
+  return idx === -1 ? 999 : idx;
+};
+
+const readStoredCursors = () => {
+  try {
+    const raw = sessionStorage.getItem(CURSOR_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+};
+
+const writeStoredCursor = (levelKey, index) => {
+  try {
+    const map = readStoredCursors();
+    map[levelKey] = index;
+    sessionStorage.setItem(CURSOR_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+};
+
+const parsePathIds = (rawPath) =>
+  String(rawPath || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+const isEditableElement = (el) => {
+  if (!el) return false;
+  const tag = el.tagName?.toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+};
+
+const normalizeBucketKey = (nature) => {
+  const n = String(nature || '').toUpperCase();
+  if (n === 'EQUITY' || n === 'LIABILITIES') return 'LIABILITY';
+  if (n === 'ASSETS') return 'ASSET';
+  if (n === 'REVENUE') return 'INCOME';
+  if (n === 'EXPENSES') return 'EXPENSE';
+  return ['ASSET', 'LIABILITY', 'INCOME', 'EXPENSE'].includes(n) ? n : 'LIABILITY';
+};
+
+const natureDisplayLabel = (key) =>
+  MAIN_FOUR_GROUPS.find((m) => m.key === key)?.label || key;
 
 const TrialBalance = () => {
   const { user, isBranchAdmin } = useAuth();
   const { financialYears, activeFY, switchFinancialYear, getDefaultRangeForFY } = useFinancialYear();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const companyId = user?.company_id;
+
   const homePath = isBranchAdmin ? '/branch-dashboard' : '/company-dashboard';
+  const routePrefix = isBranchAdmin ? '/branch' : '';
+  const companyId = user?.company_id;
+  const branchIdParam = user?.branch_id || undefined;
 
-  const [asOnDate, setAsOnDate] = useState(() => searchParams.get('date') || getDefaultRangeForFY().asOnDate);
-  useEffect(() => {
-    if (activeFY && !searchParams.get('date')) {
-      setAsOnDate(getDefaultRangeForFY(activeFY).asOnDate);
-    }
-  }, [activeFY?.financial_year_id]);
-
-  const [reportData, setReportData] = useState({
-    rows: [],
-    totals: { total_debit: '0.00', total_credit: '0.00', difference: '0.00', is_balanced: true }
-  });
-  const [loading, setLoading] = useState(false);
-  const [selectedGroupName, setSelectedGroupName] = useState(
-    () => searchParams.get('group') || sessionStorage.getItem('tectum_tb_group') || ''
+  const todayISO = useMemo(() => new Date().toISOString().split('T')[0], []);
+  const defaultAsOnDate = useMemo(
+    () => (activeFY?.end_date ? String(activeFY.end_date).slice(0, 10) : todayISO),
+    [activeFY, todayISO]
   );
-  const [expandedGroups, setExpandedGroups] = useState({});
+  const defaultFromDate = useMemo(
+    () => (activeFY?.start_date ? String(activeFY.start_date).slice(0, 10) : ''),
+    [activeFY]
+  );
 
-  // Drill-down Group / Ledger Detail modal state
-  const [detailModalOpen, setDetailModalOpen] = useState(false);
-  const [statementLedger, setStatementLedger] = useState(null);
+  // URL-driven Tally drill-down state:
+  // Level 1: trial-balance (4 main groups: Assets, Liabilities, Income, Expenses)
+  // Level 2: nature (Primary groups inside selected main group)
+  // Level 3..N: group (Immediate child subgroups + direct ledgers inside selected group)
+  // Level N+1: ledger (Ledger transactions / vouchers)
+  // Level N+2: voucher (Voucher detail & authorized alteration)
+  const viewMode = searchParams.get('view') || 'trial-balance';
+  const currentNature = searchParams.get('nature') || '';
+  const currentGroupId = searchParams.get('groupId') || '';
+  const currentLedgerId = searchParams.get('ledgerId') || '';
+  const currentVoucherId = searchParams.get('voucherId') || '';
+  const pathGroupIds = useMemo(() => parsePathIds(searchParams.get('path')), [searchParams]);
+
+  const asOnDate = searchParams.get('asOnDate') || defaultAsOnDate;
+  const fromDate = searchParams.get('fromDate') || defaultFromDate;
+
+  const [showZeroRows, setShowZeroRows] = useState(false);
+
+  // Data states
+  const [tbData, setTbData] = useState(null);
+  const [tbLoading, setTbLoading] = useState(false);
+
+  const [groupData, setGroupData] = useState(null);
+  const [groupLoading, setGroupLoading] = useState(false);
+  const [groupMetaMap, setGroupMetaMap] = useState({});
+
+  // Cache preview details for hovered/selected Level 3+ group in right panel
+  const [previewGroupCache, setPreviewGroupCache] = useState({});
+
   const [statementData, setStatementData] = useState(null);
   const [statementLoading, setStatementLoading] = useState(false);
 
-  // Edit Ledger modal state
-  const [editingLedger, setEditingLedger] = useState(null);
-  const [groups, setGroups] = useState([]);
-  const [editForm, setEditForm] = useState({
-    group_id: '',
-    ledger_name: '',
-    ledger_code: '',
-    opening_balance: 0,
-    opening_balance_type: 'DR',
-    notes: ''
+  const [voucherDetail, setVoucherDetail] = useState(null);
+  const [voucherLoading, setVoucherLoading] = useState(false);
+  const [editingVoucher, setEditingVoucher] = useState(false);
+  const [savingVoucher, setSavingVoucher] = useState(false);
+  const [voucherLedgers, setVoucherLedgers] = useState([]);
+  const [voucherForm, setVoucherForm] = useState({
+    voucher_date: '',
+    reference_number: '',
+    narration: '',
+    lines: []
   });
-  const [savingEdit, setSavingEdit] = useState(false);
 
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [cursorByLevel, setCursorByLevel] = useState(readStoredCursors);
   const dateInputRef = useRef(null);
+  const rowRefs = useRef([]);
+  const prevActiveFyIdRef = useRef(activeFY?.financial_year_id ? String(activeFY.financial_year_id) : '');
 
-  const fetchGroups = async () => {
-    if (groups.length > 0 || !companyId) return;
-    try {
-      const res = await accountingApi.getGroups({ company_id: companyId });
-      setGroups(res.data?.data || []);
-    } catch (err) {
-      console.error('Failed to load groups:', err);
-    }
-  };
+  const levelKey = useMemo(() => {
+    if (viewMode === 'nature' && currentNature) return `N:${currentNature}`;
+    if (viewMode === 'group' && currentGroupId) return `G:${currentGroupId}`;
+    if (viewMode === 'ledger' && currentLedgerId) return `L:${currentLedgerId}`;
+    if (viewMode === 'voucher' && currentVoucherId) return `V:${currentVoucherId}`;
+    return 'L1';
+  }, [viewMode, currentNature, currentGroupId, currentLedgerId, currentVoucherId]);
 
-  const openEditModal = async (ledger) => {
-    if (!ledger || ledger.is_balancing_account) return;
-    setEditingLedger(ledger);
-    setEditForm({
-      group_id: ledger.group_id || '',
-      ledger_name: ledger.ledger_name || '',
-      ledger_code: ledger.ledger_code || '',
-      opening_balance: parseFloat(ledger.opening_balance) || 0,
-      opening_balance_type: ledger.opening_balance_type || 'DR',
-      notes: ledger.notes || ''
-    });
-    await fetchGroups();
-  };
+  const buildParams = useCallback(
+    (overrides = {}) => {
+      const next = new URLSearchParams();
+      const targetAsOn = overrides.asOnDate ?? asOnDate;
+      const targetFrom = overrides.fromDate ?? fromDate;
+      if (targetAsOn) next.set('asOnDate', targetAsOn);
+      if (targetFrom) next.set('fromDate', targetFrom);
 
-  const openLedgerStatement = async (ledger) => {
-    if (!ledger || ledger.is_balancing_account) return;
-    setStatementLedger(ledger);
-    setStatementData(null);
-    try {
-      setStatementLoading(true);
-      const res = await accountingApi.getLedgerStatement(ledger.ledger_id, { company_id: companyId });
-      setStatementData(res.data?.data || null);
-    } catch (err) {
-      console.error(err);
-      toast.error('Failed to load ledger statement');
-    } finally {
-      setStatementLoading(false);
-    }
-  };
-
-  const fetchTrialBalance = useCallback(async () => {
-    if (!companyId) return;
-    try {
-      setLoading(true);
-      const res = await accountingApi.getTrialBalance({
-        company_id: companyId,
-        as_on_date: asOnDate
-      });
-      setReportData(res.data?.data || { rows: [], totals: {} });
-    } catch (err) {
-      console.error(err);
-      toast.error('Failed to load Trial Balance');
-    } finally {
-      setLoading(false);
-    }
-  }, [companyId, asOnDate]);
-
-  useEffect(() => {
-    fetchTrialBalance();
-  }, [fetchTrialBalance]);
-
-  const handleUpdateLedger = async (e) => {
-    e.preventDefault();
-    if (!editingLedger) return;
-    try {
-      setSavingEdit(true);
-      await accountingApi.updateLedger(editingLedger.ledger_id, {
-        company_id: companyId,
-        group_id: editForm.group_id || editingLedger.group_id,
-        ledger_name: editForm.ledger_name.trim(),
-        ledger_code: editForm.ledger_code ? editForm.ledger_code.trim().toUpperCase() : '',
-        opening_balance: parseFloat(editForm.opening_balance) || 0,
-        opening_balance_type: editForm.opening_balance_type,
-        notes: editForm.notes
-      });
-      toast.success(`Ledger "${editForm.ledger_name}" updated successfully!`);
-      setEditingLedger(null);
-      fetchTrialBalance();
-    } catch (err) {
-      console.error(err);
-      toast.error(err.response?.data?.message || 'Error updating ledger');
-    } finally {
-      setSavingEdit(false);
-    }
-  };
-
-  // Aggregate ledgers into Account Group rows preserving exact Debit & Credit totals
-  const groupedRows = useMemo(() => {
-    const map = new Map();
-    for (const r of reportData.rows || []) {
-      const gName = r.group_name || 'Ungrouped';
-      if (!map.has(gName)) {
-        map.set(gName, {
-          group_name: gName,
-          nature: r.nature,
-          debit: 0,
-          credit: 0,
-          ledgers: []
-        });
+      const targetView = overrides.view ?? viewMode;
+      if (targetView && targetView !== 'trial-balance') {
+        next.set('view', targetView);
       }
-      const entry = map.get(gName);
-      entry.debit += parseFloat(r.closing_debit) || 0;
-      entry.credit += parseFloat(r.closing_credit) || 0;
-      entry.ledgers.push(r);
-    }
-    return Array.from(map.values()).map((g) => ({
-      ...g,
-      debit: Math.round((g.debit + Number.EPSILON) * 100) / 100,
-      credit: Math.round((g.credit + Number.EPSILON) * 100) / 100,
-      net: Math.round((Math.abs(g.debit - g.credit) + Number.EPSILON) * 100) / 100,
-      netSide: g.debit >= g.credit ? 'DR' : 'CR'
-    }));
-  }, [reportData.rows]);
 
-  const selectGroup = useCallback(
-    (groupName) => {
-      setSelectedGroupName(groupName);
-      sessionStorage.setItem('tectum_tb_group', groupName);
-      const next = new URLSearchParams(searchParams);
-      next.set('group', groupName);
-      next.set('date', asOnDate);
-      setSearchParams(next, { replace: true });
+      const targetNature = overrides.nature !== undefined ? overrides.nature : currentNature;
+      if (targetNature && targetView !== 'trial-balance') {
+        next.set('nature', targetNature);
+      }
+
+      const targetPath = overrides.path !== undefined ? overrides.path : pathGroupIds;
+      if (Array.isArray(targetPath) && targetPath.length > 0 && ['group', 'ledger', 'voucher'].includes(targetView)) {
+        next.set('path', targetPath.join(','));
+      }
+
+      const targetGroupId = overrides.groupId !== undefined ? overrides.groupId : currentGroupId;
+      if (targetGroupId && targetView === 'group') {
+        next.set('groupId', String(targetGroupId));
+      }
+
+      const targetLedgerId = overrides.ledgerId !== undefined ? overrides.ledgerId : currentLedgerId;
+      if (targetLedgerId && (targetView === 'ledger' || targetView === 'voucher')) {
+        next.set('ledgerId', String(targetLedgerId));
+      }
+
+      const targetVoucherId = overrides.voucherId !== undefined ? overrides.voucherId : currentVoucherId;
+      if (targetVoucherId && targetView === 'voucher') {
+        next.set('voucherId', String(targetVoucherId));
+      }
+
+      return next;
     },
-    [searchParams, setSearchParams, asOnDate]
+    [asOnDate, fromDate, viewMode, currentNature, pathGroupIds, currentGroupId, currentLedgerId, currentVoucherId]
   );
 
-  const selectedGroup = useMemo(
-    () => groupedRows.find((g) => g.group_name === selectedGroupName) || groupedRows[0] || null,
-    [groupedRows, selectedGroupName]
-  );
-
-  // Ledgers inside the selected group sorted by magnitude for breakdown bar + list
-  const selectedGroupBreakdown = useMemo(() => {
-    if (!selectedGroup) return { items: [], totalAbs: 0 };
-    const items = selectedGroup.ledgers
-      .map((l) => {
-        const dr = parseFloat(l.closing_debit) || 0;
-        const cr = parseFloat(l.closing_credit) || 0;
-        const amount = Math.max(dr, cr);
-        return {
-          ...l,
-          amount,
-          side: dr >= cr ? 'DR' : 'CR'
-        };
-      })
-      .filter((l) => l.amount > 0)
-      .sort((a, b) => b.amount - a.amount);
-
-    const totalAbs = items.reduce((sum, l) => sum + l.amount, 0);
-    return { items, totalAbs };
-  }, [selectedGroup]);
-
-  const handleExport = useCallback(() => {
-    const headers = ['Account Group', 'Ledger Code', 'Ledger Name', 'Nature', 'Opening Balance', 'Closing Debit (INR)', 'Closing Credit (INR)'];
-    const rows = (reportData.rows || []).map((r) => [
-      r.group_name,
-      r.ledger_code,
-      r.ledger_name,
-      r.nature,
-      `${parseFloat(r.opening_balance || 0).toFixed(2)} ${r.opening_balance_type || 'DR'}`,
-      parseFloat(r.closing_debit || 0).toFixed(2),
-      parseFloat(r.closing_credit || 0).toFixed(2)
-    ]);
-    downloadCsv(`trial-balance-${asOnDate}.csv`, headers, rows);
-    toast.success('Trial Balance exported');
-  }, [reportData.rows, asOnDate]);
-
-  // Close top-most modal on Escape
+  // When top-bar Financial Year changes, align Trial Balance dates to that FY
   useEffect(() => {
-    if (!editingLedger && !statementLedger && !detailModalOpen) return;
-    const onEsc = (e) => {
-      if (e.key !== 'Escape') return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (editingLedger) setEditingLedger(null);
-      else if (statementLedger) setStatementLedger(null);
-      else if (detailModalOpen) setDetailModalOpen(false);
-    };
-    window.addEventListener('keydown', onEsc);
-    return () => window.removeEventListener('keydown', onEsc);
-  }, [editingLedger, statementLedger, detailModalOpen]);
-
-  // Auto-scroll highlighted group row into view instantly (no smooth-scroll lag)
-  useEffect(() => {
-    const selectedEl = document.querySelector('.tectum-row-selected');
-    if (selectedEl) {
-      selectedEl.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+    const nextFyId = activeFY?.financial_year_id ? String(activeFY.financial_year_id) : '';
+    if (!nextFyId) return;
+    if (!prevActiveFyIdRef.current) {
+      prevActiveFyIdRef.current = nextFyId;
+      return;
     }
-  }, [selectedGroupName]);
+    if (prevActiveFyIdRef.current !== nextFyId) {
+      prevActiveFyIdRef.current = nextFyId;
+      const range = getDefaultRangeForFY(activeFY);
+      setSearchParams(
+        buildParams({
+          fromDate: range.fromDate,
+          asOnDate: range.asOnDate
+        })
+      );
+    }
+  }, [activeFY, getDefaultRangeForFY, setSearchParams, buildParams]);
 
-  // Keyboard navigation: ↑/↓ select group, →/← or Backspace inline expand/collapse, Enter view all ledgers, Shift+E export, Shift+D date
+  // Fetch authoritative Trial Balance bundle (used for Level 1 & Level 2 instant navigation)
+  useEffect(() => {
+    if (!companyId) return;
+    let cancelled = false;
+    Promise.resolve()
+      .then(() => {
+        if (cancelled) return null;
+        setTbLoading(true);
+        return accountingApi.getTrialBalance({
+          company_id: companyId,
+          as_on_date: asOnDate,
+          financial_year_id: activeFY?.financial_year_id || undefined,
+          branch_id: branchIdParam
+        });
+      })
+      .then((res) => {
+        if (cancelled || !res) return;
+        const payload = res.data?.data || res.data || null;
+        setTbData(payload);
+        if (payload?.group_summary?.length) {
+          setGroupMetaMap((prev) => {
+            const next = { ...prev };
+            for (const g of payload.group_summary) {
+              next[String(g.group_id)] = {
+                group_id: g.group_id,
+                group_name: g.group_name,
+                nature: g.nature,
+                parent_group_id: g.parent_group_id
+              };
+            }
+            return next;
+          });
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          toast.error(err.response?.data?.message || 'Failed to load Trial Balance');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setTbLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [companyId, asOnDate, activeFY?.financial_year_id, branchIdParam, refreshTick]);
+
+  // Level 3..N: Fetch immediate child subgroups + direct ledgers ONLY
+  useEffect(() => {
+    if (!companyId || viewMode !== 'group' || !currentGroupId) {
+      return;
+    }
+    let cancelled = false;
+    Promise.resolve()
+      .then(() => {
+        if (cancelled) return null;
+        setGroupLoading(true);
+        return accountingApi.getGroupById(currentGroupId, {
+          company_id: companyId,
+          as_on_date: asOnDate,
+          financial_year_id: activeFY?.financial_year_id || undefined,
+          branch_id: branchIdParam,
+          include_descendants: 'false'
+        });
+      })
+      .then((res) => {
+        if (cancelled || !res) return;
+        const payload = res.data?.data || res.data || null;
+        setGroupData(payload);
+        if (payload?.group) {
+          setGroupMetaMap((prev) => ({
+            ...prev,
+            [String(payload.group.group_id)]: {
+              group_id: payload.group.group_id,
+              group_name: payload.group.group_name,
+              nature: payload.group.effective_nature || payload.group.nature,
+              parent_group_id: payload.group.parent_group_id
+            }
+          }));
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          toast.error(err.response?.data?.message || 'Failed to load Group Summary');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setGroupLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [companyId, viewMode, currentGroupId, asOnDate, activeFY?.financial_year_id, branchIdParam, refreshTick]);
+
+  // Level N+1: Fetch Ledger Transactions
+  useEffect(() => {
+    if (!companyId || viewMode !== 'ledger' || !currentLedgerId) {
+      return;
+    }
+    let cancelled = false;
+    Promise.resolve()
+      .then(() => {
+        if (cancelled) return null;
+        setStatementLoading(true);
+        return accountingApi.getLedgerStatement(currentLedgerId, {
+          company_id: companyId,
+          financial_year_id: activeFY?.financial_year_id || undefined,
+          from_date: fromDate || undefined,
+          to_date: asOnDate || undefined,
+          branch_id: branchIdParam
+        });
+      })
+      .then((res) => {
+        if (cancelled || !res) return;
+        setStatementData(res.data?.data || res.data || null);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          toast.error(err.response?.data?.message || 'Failed to load Ledger Transactions');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setStatementLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [companyId, viewMode, currentLedgerId, fromDate, asOnDate, activeFY?.financial_year_id, branchIdParam, refreshTick]);
+
+  // Level N+2: Fetch Voucher Detail
+  useEffect(() => {
+    if (!companyId || viewMode !== 'voucher' || !currentVoucherId) {
+      return;
+    }
+    let cancelled = false;
+    Promise.resolve()
+      .then(() => {
+        if (cancelled) return null;
+        setVoucherLoading(true);
+        setEditingVoucher(false);
+        return accountingApi.getVoucherById(currentVoucherId);
+      })
+      .then((res) => {
+        if (cancelled || !res) return;
+        const v = res.data?.data || res.data || null;
+        setVoucherDetail(v);
+        if (v) {
+          setVoucherForm({
+            voucher_date: v.voucher_date ? String(v.voucher_date).slice(0, 10) : '',
+            reference_number: v.reference_number || '',
+            narration: v.narration || '',
+            lines: (v.lines || []).map((ln) => ({
+              ledger_id: ln.ledger_id,
+              ledger_name: ln.ledger_name,
+              debit_amount: Number(ln.debit_amount || 0) > 0 ? String(Number(ln.debit_amount)) : '',
+              credit_amount: Number(ln.credit_amount || 0) > 0 ? String(Number(ln.credit_amount)) : '',
+              narration: ln.narration || ''
+            }))
+          });
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          toast.error(err.response?.data?.message || 'Failed to load Voucher Details');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setVoucherLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [companyId, viewMode, currentVoucherId, refreshTick]);
+
+  // Level 1 Rows: Tally-Style Primary Groups (Capital Account, Loans, Current Liabilities, Fixed Assets, Current Assets, etc.)
+  // + any non-zero balancing/reserved account (Diff. in Opening Balances, Profit & Loss A/c) so Totals match cleanly
+  const primaryGroupRows = useMemo(() => {
+    if (!tbData) return [];
+    const primaryGroups = (tbData.group_summary || [])
+      .filter((g) => g.parent_group_id === null || g.parent_group_id === undefined)
+      .slice()
+      .sort((a, b) => {
+        const ra = getPrimarySortRank(a.group_name);
+        const rb = getPrimarySortRank(b.group_name);
+        if (ra !== rb) return ra - rb;
+        return String(a.group_name || '').localeCompare(String(b.group_name || ''));
+      })
+      .map((g) => ({
+        kind: 'group',
+        key: `group-${g.group_id}`,
+        id: g.group_id,
+        name: g.group_name,
+        nature: normalizeBucketKey(g.nature),
+        closing_debit: Number(g.closing_debit || 0),
+        closing_credit: Number(g.closing_credit || 0)
+      }));
+
+    const specialRows = (tbData.rows || [])
+      .filter((r) => r.is_reserved_system_account || r.is_balancing_account)
+      .filter((r) => Number(r.closing_debit || 0) > 0.001 || Number(r.closing_credit || 0) > 0.001)
+      .map((r) => ({
+        kind: r.is_balancing_account ? 'balancing' : 'reserved-pl',
+        key: `special-${r.ledger_id}`,
+        id: r.ledger_id,
+        name: r.ledger_name,
+        closing_debit: Number(r.closing_debit || 0),
+        closing_credit: Number(r.closing_credit || 0)
+      }));
+
+    const visibleGroups = showZeroRows
+      ? primaryGroups
+      : primaryGroups.filter((g) => Math.abs(g.closing_debit) > 0.001 || Math.abs(g.closing_credit) > 0.001);
+
+    const groupSlice = visibleGroups.length > 0 ? visibleGroups : primaryGroups;
+    return [...groupSlice, ...specialRows];
+  }, [tbData, showZeroRows]);
+
+  // Level 2 Rows: Primary Subgroups inside the chosen Main Group (Assets / Liabilities / Income / Expenses)
+  const natureSubgroupRows = useMemo(() => {
+    if (!tbData || !currentNature) return [];
+    const items = (tbData.group_summary || [])
+      .filter((g) => (g.parent_group_id === null || g.parent_group_id === undefined) && normalizeBucketKey(g.nature) === currentNature)
+      .map((g) => ({
+        kind: 'group',
+        key: `group-${g.group_id}`,
+        id: g.group_id,
+        name: g.group_name,
+        closing_debit: Number(g.closing_debit || 0),
+        closing_credit: Number(g.closing_credit || 0)
+      }));
+
+    if (showZeroRows) return items;
+    const nonZero = items.filter((r) => Math.abs(r.closing_debit) > 0.001 || Math.abs(r.closing_credit) > 0.001);
+    return nonZero.length > 0 ? nonZero : items;
+  }, [tbData, currentNature, showZeroRows]);
+
+  // Level 3..N Rows: Immediate child subgroups + Direct ledgers inside chosen Group
+  const groupSummaryRows = useMemo(() => {
+    if (!groupData) return [];
+    const childGroups = (groupData.child_groups || []).map((cg) => ({
+      kind: 'group',
+      key: `group-${cg.group_id}`,
+      id: cg.group_id,
+      name: cg.group_name,
+      closing_debit: Number(cg.closing_debit || 0),
+      closing_credit: Number(cg.closing_credit || 0)
+    }));
+
+    const directLedgers = (groupData.direct_ledgers || groupData.ledgers || []).map((l) => ({
+      kind: 'ledger',
+      key: `ledger-${l.ledger_id}`,
+      id: l.ledger_id,
+      name: l.ledger_name,
+      closing_debit: Number(l.closing_debit || 0),
+      closing_credit: Number(l.closing_credit || 0)
+    }));
+
+    const combined = [...childGroups, ...directLedgers];
+    if (showZeroRows) return combined;
+    const nonZero = combined.filter((r) => Math.abs(r.closing_debit) > 0.001 || Math.abs(r.closing_credit) > 0.001);
+    return nonZero.length > 0 ? nonZero : combined;
+  }, [groupData, showZeroRows]);
+
+  // Active navigable list
+  const activeRows = useMemo(() => {
+    if (viewMode === 'nature') return natureSubgroupRows;
+    if (viewMode === 'group') return groupSummaryRows;
+    if (viewMode === 'ledger') return statementData?.transactions || [];
+    if (viewMode === 'voucher') return [];
+    return primaryGroupRows;
+  }, [viewMode, natureSubgroupRows, groupSummaryRows, statementData, primaryGroupRows]);
+
+  // Derived cursor index for current level
+  const selectedIndex = useMemo(() => {
+    if (activeRows.length === 0) return 0;
+    const saved = cursorByLevel[levelKey];
+    return typeof saved === 'number' && saved >= 0 && saved < activeRows.length ? saved : 0;
+  }, [activeRows.length, cursorByLevel, levelKey]);
+
+  const selectedRow = activeRows[selectedIndex] || null;
+
+  const setCursorAtCurrentLevel = useCallback(
+    (idx) => {
+      setCursorByLevel((prev) => ({ ...prev, [levelKey]: idx }));
+      writeStoredCursor(levelKey, idx);
+    },
+    [levelKey]
+  );
+
+  // Lazy-fetch right-panel breakdown for the highlighted group in Level 1 / Level 2 / Level 3
+  useEffect(() => {
+    if (!companyId || (viewMode !== 'trial-balance' && viewMode !== 'nature' && viewMode !== 'group')) return;
+    if (!selectedRow || selectedRow.kind !== 'group') return;
+    const cacheKey = `${selectedRow.id}:${asOnDate}:${activeFY?.financial_year_id || ''}`;
+    if (previewGroupCache[cacheKey]) return;
+
+    let cancelled = false;
+    accountingApi
+      .getGroupById(selectedRow.id, {
+        company_id: companyId,
+        as_on_date: asOnDate,
+        financial_year_id: activeFY?.financial_year_id || undefined,
+        branch_id: branchIdParam,
+        include_descendants: 'false'
+      })
+      .then((res) => {
+        if (cancelled) return;
+        const payload = res.data?.data || res.data;
+        if (!payload) return;
+        const items = [
+          ...(payload.child_groups || []).map((c) => ({
+            kind: 'group',
+            id: c.group_id,
+            name: c.group_name,
+            closing_debit: Number(c.closing_debit || 0),
+            closing_credit: Number(c.closing_credit || 0)
+          })),
+          ...(payload.direct_ledgers || payload.ledgers || []).map((l) => ({
+            kind: 'ledger',
+            id: l.ledger_id,
+            name: l.ledger_name,
+            closing_debit: Number(l.closing_debit || 0),
+            closing_credit: Number(l.closing_credit || 0)
+          }))
+        ]
+          .filter((x) => Math.abs(x.closing_debit) > 0.001 || Math.abs(x.closing_credit) > 0.001)
+          .sort((a, b) => (b.closing_debit + b.closing_credit) - (a.closing_debit + a.closing_credit));
+
+        setPreviewGroupCache((prev) => ({ ...prev, [cacheKey]: items }));
+      })
+      .catch(() => {
+        // Non-blocking right panel preview
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [companyId, viewMode, selectedRow, asOnDate, activeFY?.financial_year_id, branchIdParam, previewGroupCache]);
+
+  // Right Panel Breakdown computation (Level 1, 2, 3)
+  const rightPanelSummary = useMemo(() => {
+    if (!selectedRow || viewMode === 'ledger' || viewMode === 'voucher') return null;
+    const dr = Number(selectedRow.closing_debit || 0);
+    const cr = Number(selectedRow.closing_credit || 0);
+    const signed = dr - cr;
+    const netAmount = Math.abs(signed);
+    const netSide = signed >= 0 ? 'Dr' : 'Cr';
+
+    let items = [];
+    if (selectedRow.kind === 'nature') {
+      items = selectedRow.previewChildren || [];
+    } else if (selectedRow.kind === 'group') {
+      const cacheKey = `${selectedRow.id}:${asOnDate}:${activeFY?.financial_year_id || ''}`;
+      items = previewGroupCache[cacheKey] || [];
+    }
+
+    const barItems = items.slice(0, 5).map((item) => ({
+      ...item,
+      amount: Math.max(Number(item.closing_debit || 0), Number(item.closing_credit || 0)),
+      side: Number(item.closing_debit || 0) >= Number(item.closing_credit || 0) ? 'Dr' : 'Cr'
+    }));
+    const barTotal = barItems.reduce((s, it) => s + it.amount, 0);
+
+    return {
+      title: selectedRow.name,
+      kind: selectedRow.kind,
+      id: selectedRow.id,
+      netAmount,
+      netSide,
+      items: barItems,
+      barTotal
+    };
+  }, [selectedRow, viewMode, asOnDate, activeFY?.financial_year_id, previewGroupCache]);
+
+  // Drill down into next level
+  const handleDrillRow = useCallback(
+    (row, idx) => {
+      if (!row) return;
+      if (typeof idx === 'number') {
+        setCursorAtCurrentLevel(idx);
+      }
+
+      if (viewMode === 'trial-balance') {
+        if (row.kind === 'group') {
+          setSearchParams(
+            buildParams({
+              view: 'group',
+              nature: '',
+              groupId: String(row.id),
+              ledgerId: '',
+              voucherId: '',
+              path: [String(row.id)]
+            })
+          );
+          return;
+        }
+        if (row.kind === 'nature') {
+          setSearchParams(
+            buildParams({
+              view: 'nature',
+              nature: row.id,
+              groupId: '',
+              ledgerId: '',
+              voucherId: '',
+              path: []
+            })
+          );
+          return;
+        }
+        if (row.kind === 'reserved-pl') {
+          navigate(`${routePrefix}/profit-and-loss`);
+          return;
+        }
+        if (row.kind === 'balancing') {
+          navigate(`${routePrefix}/ledger-management`);
+          return;
+        }
+      }
+
+      if (viewMode === 'nature' && row.kind === 'group') {
+        setSearchParams(
+          buildParams({
+            view: 'group',
+            nature: currentNature,
+            groupId: String(row.id),
+            ledgerId: '',
+            voucherId: '',
+            path: [String(row.id)]
+          })
+        );
+        return;
+      }
+
+      if (viewMode === 'group') {
+        if (row.kind === 'group') {
+          const nextPath =
+            pathGroupIds[pathGroupIds.length - 1] === String(row.id)
+              ? pathGroupIds
+              : [...pathGroupIds, String(row.id)];
+          setSearchParams(
+            buildParams({
+              view: 'group',
+              nature: currentNature,
+              groupId: String(row.id),
+              ledgerId: '',
+              voucherId: '',
+              path: nextPath
+            })
+          );
+          return;
+        }
+        if (row.kind === 'ledger') {
+          setSearchParams(
+            buildParams({
+              view: 'ledger',
+              nature: currentNature,
+              ledgerId: String(row.id),
+              groupId: '',
+              voucherId: '',
+              path: pathGroupIds
+            })
+          );
+          return;
+        }
+      }
+
+      if (viewMode === 'ledger' && row.voucher_id) {
+        setSearchParams(
+          buildParams({
+            view: 'voucher',
+            nature: currentNature,
+            voucherId: String(row.voucher_id),
+            ledgerId: currentLedgerId,
+            groupId: '',
+            path: pathGroupIds
+          })
+        );
+      }
+    },
+    [
+      viewMode,
+      setCursorAtCurrentLevel,
+      setSearchParams,
+      buildParams,
+      navigate,
+      routePrefix,
+      currentNature,
+      pathGroupIds,
+      currentLedgerId
+    ]
+  );
+
+  // Step back one level (Esc / Backspace / Back button)
+  const handleStepBack = useCallback(() => {
+    if (viewMode === 'voucher') {
+      if (editingVoucher) {
+        setEditingVoucher(false);
+        return;
+      }
+      if (currentLedgerId) {
+        setSearchParams(
+          buildParams({
+            view: 'ledger',
+            nature: currentNature,
+            ledgerId: currentLedgerId,
+            voucherId: '',
+            groupId: '',
+            path: pathGroupIds
+          })
+        );
+        return;
+      }
+    }
+
+    if (viewMode === 'ledger') {
+      if (pathGroupIds.length > 0) {
+        setSearchParams(
+          buildParams({
+            view: 'group',
+            nature: currentNature,
+            groupId: pathGroupIds[pathGroupIds.length - 1],
+            ledgerId: '',
+            voucherId: '',
+            path: pathGroupIds
+          })
+        );
+        return;
+      }
+      setSearchParams(
+        buildParams({
+          view: 'trial-balance',
+          nature: '',
+          groupId: '',
+          ledgerId: '',
+          voucherId: '',
+          path: []
+        })
+      );
+      return;
+    }
+
+    if (viewMode === 'group') {
+      if (pathGroupIds.length > 1) {
+        const parentPath = pathGroupIds.slice(0, -1);
+        setSearchParams(
+          buildParams({
+            view: 'group',
+            nature: currentNature,
+            groupId: parentPath[parentPath.length - 1],
+            ledgerId: '',
+            voucherId: '',
+            path: parentPath
+          })
+        );
+        return;
+      }
+      if (currentNature) {
+        setSearchParams(
+          buildParams({
+            view: 'nature',
+            nature: currentNature,
+            groupId: '',
+            ledgerId: '',
+            voucherId: '',
+            path: []
+          })
+        );
+        return;
+      }
+      setSearchParams(
+        buildParams({
+          view: 'trial-balance',
+          nature: '',
+          groupId: '',
+          ledgerId: '',
+          voucherId: '',
+          path: []
+        })
+      );
+      return;
+    }
+
+    if (viewMode === 'nature') {
+      setSearchParams(
+        buildParams({
+          view: 'trial-balance',
+          nature: '',
+          groupId: '',
+          ledgerId: '',
+          voucherId: '',
+          path: []
+        })
+      );
+      return;
+    }
+
+    navigate(homePath);
+  }, [
+    viewMode,
+    editingVoucher,
+    currentLedgerId,
+    currentNature,
+    pathGroupIds,
+    buildParams,
+    setSearchParams,
+    navigate,
+    homePath
+  ]);
+
+  // CSV Export
+  const handleExport = useCallback(() => {
+    if (viewMode === 'trial-balance') {
+      if (!primaryGroupRows.length) return;
+      downloadCsv(
+        primaryGroupRows.map((r) => ({
+          'Account Group': r.name,
+          'Debit (INR)': r.closing_debit.toFixed(2),
+          'Credit (INR)': r.closing_credit.toFixed(2)
+        })),
+        `TrialBalance_${asOnDate}.csv`
+      );
+      return;
+    }
+    if (viewMode === 'nature') {
+      downloadCsv(
+        natureSubgroupRows.map((r) => ({
+          Subgroup: r.name,
+          'Debit (INR)': r.closing_debit.toFixed(2),
+          'Credit (INR)': r.closing_credit.toFixed(2)
+        })),
+        `TrialBalance_${currentNature}_${asOnDate}.csv`
+      );
+      return;
+    }
+    if (viewMode === 'group' && groupData?.group) {
+      downloadCsv(
+        groupSummaryRows.map((r) => ({
+          Particulars: r.name,
+          Type: r.kind === 'group' ? 'Subgroup' : 'Ledger',
+          'Debit (INR)': r.closing_debit.toFixed(2),
+          'Credit (INR)': r.closing_credit.toFixed(2)
+        })),
+        `${groupData.group.group_name.replace(/\s+/g, '_')}_${asOnDate}.csv`
+      );
+      return;
+    }
+    if (viewMode === 'ledger' && statementData?.ledger) {
+      downloadCsv(
+        (statementData.transactions || []).map((t) => ({
+          Date: t.voucher_date ? String(t.voucher_date).slice(0, 10) : '',
+          Particulars: t.particulars || '',
+          'Voucher Type': t.voucher_type_name || '',
+          'Voucher No': t.voucher_number || '',
+          'Debit (INR)': Number(t.debit_amount || 0).toFixed(2),
+          'Credit (INR)': Number(t.credit_amount || 0).toFixed(2)
+        })),
+        `${statementData.ledger.ledger_name.replace(/\s+/g, '_')}_Vouchers_${asOnDate}.csv`
+      );
+    }
+  }, [viewMode, primaryGroupRows, asOnDate, natureSubgroupRows, currentNature, groupData, groupSummaryRows, statementData]);
+
+  // Tally Keyboard Shortcuts
   useEffect(() => {
     const onKeyDown = (e) => {
-      if (editingLedger || statementLedger || detailModalOpen) return;
-      if (document.querySelector('[data-tectum-open-overlay="true"]')) return;
       const activeEl = document.activeElement;
-      const inInput =
-        activeEl &&
-        ['INPUT', 'SELECT', 'TEXTAREA'].includes(activeEl.tagName);
+      const inInput = isEditableElement(activeEl);
 
-      if (e.key === 'ArrowDown' && !e.shiftKey && !inInput && groupedRows.length > 0) {
+      if (e.key === 'Escape') {
+        if (inInput) {
+          activeEl.blur();
+          return;
+        }
         e.preventDefault();
-        const curIdx = groupedRows.findIndex((g) => g.group_name === selectedGroup?.group_name);
-        const nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % groupedRows.length;
-        selectGroup(groupedRows[nextIdx].group_name);
-      } else if (e.key === 'ArrowUp' && !e.shiftKey && !inInput && groupedRows.length > 0) {
+        handleStepBack();
+        return;
+      }
+
+      if (inInput || editingVoucher) return;
+
+      if (e.key === 'Backspace') {
         e.preventDefault();
-        const curIdx = groupedRows.findIndex((g) => g.group_name === selectedGroup?.group_name);
-        const prevIdx = curIdx <= 0 ? groupedRows.length - 1 : curIdx - 1;
-        selectGroup(groupedRows[prevIdx].group_name);
-      } else if (e.key === 'ArrowRight' && !inInput && selectedGroup) {
+        handleStepBack();
+        return;
+      }
+
+      if (e.key === 'ArrowDown' && activeRows.length > 0) {
         e.preventDefault();
-        setExpandedGroups((prev) => ({ ...prev, [selectedGroup.group_name]: true }));
-      } else if ((e.key === 'ArrowLeft' || e.key === 'Backspace') && !inInput && selectedGroup && expandedGroups[selectedGroup.group_name]) {
+        const nextIdx = Math.min(selectedIndex + 1, activeRows.length - 1);
+        setCursorAtCurrentLevel(nextIdx);
+        rowRefs.current[nextIdx]?.scrollIntoView({ block: 'nearest' });
+        return;
+      }
+
+      if (e.key === 'ArrowUp' && activeRows.length > 0) {
         e.preventDefault();
-        setExpandedGroups((prev) => ({ ...prev, [selectedGroup.group_name]: false }));
-      } else if (e.key === 'ArrowLeft' && !inInput && selectedGroup) {
+        const prevIdx = Math.max(selectedIndex - 1, 0);
+        setCursorAtCurrentLevel(prevIdx);
+        rowRefs.current[prevIdx]?.scrollIntoView({ block: 'nearest' });
+        return;
+      }
+
+      if (e.key === 'Enter' && activeRows.length > 0 && viewMode !== 'voucher') {
         e.preventDefault();
-        setExpandedGroups((prev) => ({ ...prev, [selectedGroup.group_name]: false }));
-      } else if (e.key === 'Enter' && !inInput && selectedGroup) {
-        e.preventDefault();
-        setDetailModalOpen(true);
-      } else if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toUpperCase() === 'E' && !inInput) {
-        e.preventDefault();
-        handleExport();
-      } else if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toUpperCase() === 'D' && !inInput) {
-        e.preventDefault();
-        dateInputRef.current?.focus();
+        handleDrillRow(activeRows[selectedIndex], selectedIndex);
+        return;
+      }
+
+      if (!e.ctrlKey && !e.altKey && !e.metaKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === 'e') {
+          e.preventDefault();
+          handleExport();
+        } else if (lower === 'd') {
+          e.preventDefault();
+          dateInputRef.current?.focus();
+        } else if (lower === 'z' && (viewMode === 'trial-balance' || viewMode === 'nature' || viewMode === 'group')) {
+          e.preventDefault();
+          setShowZeroRows((p) => !p);
+        }
       }
     };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [groupedRows, selectedGroup, selectGroup, expandedGroups, editingLedger, statementLedger, detailModalOpen, handleExport]);
 
-  const totalDebit = parseFloat(reportData.totals?.total_debit || 0);
-  const totalCredit = parseFloat(reportData.totals?.total_credit || 0);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeRows,
+    selectedIndex,
+    viewMode,
+    editingVoucher,
+    handleStepBack,
+    handleDrillRow,
+    handleExport,
+    setCursorAtCurrentLevel
+  ]);
+
+  // Voucher Alteration (Level 5)
+  const voucherIsEditable = useMemo(() => {
+    if (!voucherDetail) return false;
+    const blockedSources = ['SALES_INVOICE', 'PURCHASE_INVOICE', 'PURCHASE_BILL'];
+    return !voucherDetail.is_cancelled && !voucherDetail.is_reversed && !blockedSources.includes(voucherDetail.source_module);
+  }, [voucherDetail]);
+
+  const startEditVoucher = useCallback(async () => {
+    if (!voucherDetail || !voucherIsEditable) return;
+    if (voucherLedgers.length === 0 && companyId) {
+      try {
+        const res = await accountingApi.getLedgers({ company_id: companyId, limit: 2000 });
+        setVoucherLedgers(res.data?.data || res.data || []);
+      } catch {
+        // keep current ledger options
+      }
+    }
+    setEditingVoucher(true);
+  }, [voucherDetail, voucherIsEditable, voucherLedgers.length, companyId]);
+
+  const handleSaveVoucherAlter = async (e) => {
+    e.preventDefault();
+    if (!voucherDetail) return;
+    const normalizedLines = voucherForm.lines
+      .filter((ln) => ln.ledger_id)
+      .map((ln) => ({
+        ledger_id: Number(ln.ledger_id),
+        debit_amount: Number(ln.debit_amount || 0),
+        credit_amount: Number(ln.credit_amount || 0),
+        narration: ln.narration || ''
+      }));
+
+    if (normalizedLines.length < 2) {
+      toast.error('At least two valid ledger lines are required.');
+      return;
+    }
+
+    const sumDr = normalizedLines.reduce((acc, l) => acc + l.debit_amount, 0);
+    const sumCr = normalizedLines.reduce((acc, l) => acc + l.credit_amount, 0);
+    if (Math.abs(sumDr - sumCr) > 0.01) {
+      toast.error(`Debit (${formatAmount(sumDr)}) and Credit (${formatAmount(sumCr)}) must be equal.`);
+      return;
+    }
+
+    setSavingVoucher(true);
+    try {
+      await accountingApi.updateVoucher(voucherDetail.voucher_id, {
+        voucher_date: voucherForm.voucher_date,
+        reference_number: voucherForm.reference_number || null,
+        narration: voucherForm.narration || null,
+        lines: normalizedLines
+      });
+      toast.success('Voucher updated');
+      setEditingVoucher(false);
+      setRefreshTick((t) => t + 1);
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to update voucher');
+    } finally {
+      setSavingVoucher(false);
+    }
+  };
+
+  // Breadcrumb Trail
+  const breadcrumbTrail = useMemo(() => {
+    const crumbs = [
+      { label: 'Workspace', to: homePath },
+      {
+        label: 'Reports',
+        onClick: () => setSearchParams(buildParams({ view: 'trial-balance', nature: '', groupId: '', ledgerId: '', voucherId: '', path: [] }))
+      },
+      {
+        label: 'Trial Balance',
+        active: viewMode === 'trial-balance',
+        onClick: () => setSearchParams(buildParams({ view: 'trial-balance', nature: '', groupId: '', ledgerId: '', voucherId: '', path: [] }))
+      }
+    ];
+
+    if (currentNature) {
+      crumbs.push({
+        label: natureDisplayLabel(currentNature),
+        active: viewMode === 'nature',
+        onClick: () =>
+          setSearchParams(
+            buildParams({ view: 'nature', nature: currentNature, groupId: '', ledgerId: '', voucherId: '', path: [] })
+          )
+      });
+    }
+
+    pathGroupIds.forEach((gid, idx) => {
+      const meta = groupMetaMap[String(gid)];
+      const isCurrent = viewMode === 'group' && String(currentGroupId) === String(gid);
+      crumbs.push({
+        label: meta?.group_name || `Group #${gid}`,
+        active: isCurrent,
+        onClick: () =>
+          setSearchParams(
+            buildParams({
+              view: 'group',
+              nature: currentNature,
+              groupId: String(gid),
+              ledgerId: '',
+              voucherId: '',
+              path: pathGroupIds.slice(0, idx + 1)
+            })
+          )
+      });
+    });
+
+    if (viewMode === 'ledger' || viewMode === 'voucher') {
+      crumbs.push({
+        label: statementData?.ledger?.ledger_name || `Ledger #${currentLedgerId}`,
+        active: viewMode === 'ledger',
+        onClick: () =>
+          setSearchParams(
+            buildParams({
+              view: 'ledger',
+              nature: currentNature,
+              ledgerId: String(currentLedgerId),
+              groupId: '',
+              voucherId: '',
+              path: pathGroupIds
+            })
+          )
+      });
+    }
+
+    if (viewMode === 'voucher') {
+      crumbs.push({
+        label: voucherDetail?.voucher_number || `Voucher #${currentVoucherId}`,
+        active: true
+      });
+    }
+
+    return crumbs;
+  }, [
+    homePath,
+    viewMode,
+    currentNature,
+    pathGroupIds,
+    groupMetaMap,
+    currentGroupId,
+    statementData?.ledger?.ledger_name,
+    currentLedgerId,
+    voucherDetail?.voucher_number,
+    currentVoucherId,
+    buildParams,
+    setSearchParams
+  ]);
+
+  const handleFySelect = async (fyId) => {
+    const picked = financialYears.find((f) => String(f.financial_year_id) === String(fyId));
+    if (switchFinancialYear) {
+      await switchFinancialYear(fyId, true);
+    }
+    if (picked) {
+      setSearchParams(
+        buildParams({
+          fromDate: picked.start_date ? String(picked.start_date).slice(0, 10) : '',
+          asOnDate: picked.end_date ? String(picked.end_date).slice(0, 10) : todayISO
+        })
+      );
+    }
+  };
+
+  // Current Table Title & Total Row
+  const pageTitle = useMemo(() => {
+    if (viewMode === 'nature') return natureDisplayLabel(currentNature);
+    if (viewMode === 'group') return groupData?.group?.group_name || groupMetaMap[currentGroupId]?.group_name || 'Group Summary';
+    if (viewMode === 'ledger') return statementData?.ledger?.ledger_name || 'Ledger Vouchers';
+    if (viewMode === 'voucher') return voucherDetail?.voucher_number ? `Voucher ${voucherDetail.voucher_number}` : 'Voucher Details';
+    return 'Trial Balance';
+  }, [viewMode, currentNature, groupData, groupMetaMap, currentGroupId, statementData, voucherDetail]);
+
+  const currentTotals = useMemo(() => {
+    if (viewMode === 'trial-balance') {
+      return {
+        dr: Number(tbData?.totals?.total_debit || 0),
+        cr: Number(tbData?.totals?.total_credit || 0)
+      };
+    }
+    if (viewMode === 'nature') {
+      const natureSum = natureSubgroupRows.reduce(
+        (acc, r) => ({
+          dr: acc.dr + Number(r.closing_debit || 0),
+          cr: acc.cr + Number(r.closing_credit || 0)
+        }),
+        { dr: 0, cr: 0 }
+      );
+      return natureSum;
+    }
+    if (viewMode === 'group') {
+      return {
+        dr: Number(groupData?.group?.closing_debit || 0),
+        cr: Number(groupData?.group?.closing_credit || 0)
+      };
+    }
+    return { dr: 0, cr: 0 };
+  }, [viewMode, tbData, natureSubgroupRows, groupData]);
+
+  const voucherDraftTotals = useMemo(
+    () =>
+      voucherForm.lines.reduce(
+        (acc, l) => {
+          acc.dr += Number(l.debit_amount || 0);
+          acc.cr += Number(l.credit_amount || 0);
+          return acc;
+        },
+        { dr: 0, cr: 0 }
+      ),
+    [voucherForm.lines]
+  );
+
+  const isLoading = tbLoading || groupLoading || statementLoading || voucherLoading;
 
   return (
     <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 space-y-4">
-      <div className="space-y-2">
-        <TectumBreadcrumb section="Reports" />
-
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-3 flex-wrap">
-            <h1 className="text-[24px] sm:text-[26px] font-bold tracking-tight text-[#0f2544] leading-tight">
-              Trial balance
-            </h1>
-            {!loading && reportData.totals && !reportData.totals.is_balanced && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
-                <AlertTriangle className="w-3.5 h-3.5" />
-                Out of balance by {formatINR(reportData.totals.difference)}
-              </span>
+      {/* Clean Breadcrumb */}
+      <nav aria-label="Breadcrumb" className="flex flex-wrap items-center gap-1.5 text-[12px] font-medium text-slate-500">
+        {breadcrumbTrail.map((crumb, idx) => (
+          <span key={`${crumb.label}-${idx}`} className="inline-flex items-center gap-1.5">
+            {idx > 0 && <span className="text-slate-300">/</span>}
+            {crumb.to ? (
+              <Link to={crumb.to} className="hover:text-[#0b5ed7] transition">
+                {crumb.label}
+              </Link>
+            ) : crumb.onClick && !crumb.active ? (
+              <button type="button" onClick={crumb.onClick} className="hover:text-[#0b5ed7] transition text-slate-600">
+                {crumb.label}
+              </button>
+            ) : (
+              <span className="text-[#0b5ed7] font-semibold">{crumb.label}</span>
             )}
-          </div>
+          </span>
+        ))}
+      </nav>
 
-          <button
-            type="button"
-            onClick={fetchTrialBalance}
-            className="self-start sm:self-auto inline-flex items-center gap-1.5 h-8 px-2.5 bg-white border border-[#d6e2f0] hover:bg-[#f4f9ff] rounded-lg text-xs font-medium text-[#334e6f] transition"
-            title="Refresh Trial Balance"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-[#1d6ce0]' : ''}`} />
-            <span>Refresh</span>
-          </button>
+      {/* Clean Header & Compact Date/Export Controls */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div className="flex items-center gap-3">
+          {viewMode !== 'trial-balance' && (
+            <button
+              type="button"
+              onClick={handleStepBack}
+              className="inline-flex items-center justify-center w-9 h-9 bg-white border border-[#cfddef] hover:bg-[#f0f7ff] text-[#0f2544] rounded-lg transition"
+              title="Back (Esc / Backspace)"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+          )}
+          <h1 className="text-[28px] font-bold text-[#0f2544] tracking-tight leading-tight">
+            {pageTitle}
+          </h1>
         </div>
 
-        {/* Period controls + Export */}
-        <div className="flex flex-wrap items-center gap-2.5 pt-1">
+        <div className="flex flex-wrap items-center gap-2.5">
           {financialYears.length > 0 && activeFY && (
             <div className="inline-flex items-center gap-1.5 h-9 px-3 bg-white border border-[#cfddef] rounded-lg text-[13px]">
               <CalendarRange className="w-4 h-4 text-[#1d6ce0] shrink-0" />
               <select
                 value={String(activeFY.financial_year_id)}
-                onChange={(e) => switchFinancialYear(e.target.value, true)}
+                onChange={(e) => handleFySelect(e.target.value)}
                 className="bg-transparent font-medium text-[#0f2544] focus:outline-none cursor-pointer"
                 aria-label="Financial Year"
               >
@@ -364,264 +1254,646 @@ const TrialBalance = () => {
               ref={dateInputRef}
               type="date"
               value={asOnDate}
-              onChange={(e) => setAsOnDate(e.target.value)}
+              onChange={(e) => setSearchParams(buildParams({ asOnDate: e.target.value }))}
               aria-label="As on date"
               className="bg-transparent font-medium text-[#0f2544] focus:outline-none tabular-nums"
             />
           </div>
 
-          <button
-            type="button"
-            onClick={handleExport}
-            className="inline-flex items-center gap-1.5 h-9 px-3.5 bg-white border border-[#8db7ed] hover:bg-[#f0f7ff] text-[#0b5ed7] rounded-lg text-[13px] font-semibold transition"
-          >
-            <Download className="w-4 h-4" />
-            <span>Export</span>
-          </button>
+          {viewMode !== 'voucher' && (
+            <button
+              type="button"
+              onClick={handleExport}
+              className="inline-flex items-center gap-1.5 h-9 px-3.5 bg-white border border-[#8db7ed] hover:bg-[#f0f7ff] text-[#0b5ed7] rounded-lg text-[13px] font-semibold transition"
+            >
+              <Download className="w-4 h-4" />
+              <span>Export</span>
+            </button>
+          )}
 
           <button
             type="button"
             onClick={() => window.print()}
-            className="inline-flex items-center justify-center w-9 h-9 bg-white border border-[#cfddef] hover:bg-[#f4f9ff] text-[#334e6f] rounded-lg transition"
-            title="Print Trial Balance"
+            className="inline-flex items-center justify-center w-9 h-9 bg-white border border-[#cfddef] hover:bg-[#f4f9ff] text-[#334e6f] rounded-lg transition print:hidden"
+            title="Print"
           >
             <Printer className="w-4 h-4" />
           </button>
         </div>
       </div>
 
-      {/* Opening Difference Notice (if backend generated Diff. in Opening Balances) */}
-      {reportData.totals?.has_opening_difference && (
-        <div className="bg-amber-50/90 border border-amber-200 rounded-xl px-4 py-2.5 text-xs text-amber-900 flex items-start gap-2.5">
-          <Info className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-          <span>
-            <strong>Diff. in Opening Balances ({reportData.totals.opening_difference_side}):</strong>{' '}
-            {formatINR(reportData.totals.opening_difference)} included so grand totals balance while period vouchers are tallied.
-          </span>
+      {/* LEVEL 1 (4 Main Groups), LEVEL 2 (Primary Subgroups), LEVEL 3..N (Subgroups & Direct Ledgers) */}
+      {(viewMode === 'trial-balance' || viewMode === 'nature' || viewMode === 'group') && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+          {/* Clean 3-Column Tally Account Group / Subgroup Table */}
+          <div className="lg:col-span-8 bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-[#eaf2fc] border-b border-[#d6e4f5] text-[12.5px] font-semibold text-[#0f2544]">
+                    <th className="py-3 px-4">
+                      {viewMode === 'trial-balance' ? 'Account group' : 'Particulars'}
+                    </th>
+                    <th className="py-3 px-4 text-right w-40">Debit ₹</th>
+                    <th className="py-3 px-4 text-right w-40">Credit ₹</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#edf3fa] text-[13.5px]">
+                  {isLoading && activeRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={3} className="py-12 text-center text-sm text-slate-400">
+                        Loading…
+                      </td>
+                    </tr>
+                  ) : activeRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={3} className="py-12 text-center text-sm text-slate-400">
+                        No subgroups or ledgers in this group.
+                      </td>
+                    </tr>
+                  ) : (
+                    activeRows.map((row, idx) => {
+                      const isSelected = idx === selectedIndex;
+                      const isGroupItem = row.kind === 'nature' || row.kind === 'group';
+                      return (
+                        <tr
+                          key={row.key}
+                          ref={(el) => {
+                            rowRefs.current[idx] = el;
+                          }}
+                          onMouseEnter={() => setCursorAtCurrentLevel(idx)}
+                          onClick={() => handleDrillRow(row, idx)}
+                          className={`cursor-pointer transition-colors ${
+                            isSelected ? 'bg-[#dcebfd]' : 'hover:bg-[#f4f9ff]'
+                          }`}
+                          style={{
+                            borderLeft: isSelected ? '3px solid #1d6ef2' : '3px solid transparent'
+                          }}
+                        >
+                          <td
+                            className={`py-3 px-4 ${
+                              isGroupItem
+                                ? 'font-semibold text-[#0f2544]'
+                                : 'font-normal italic text-[#334e6f] pl-6'
+                            }`}
+                          >
+                            {row.name}
+                          </td>
+                          <td className="py-3 px-4 text-right tabular-nums text-[#0f2544]">
+                            {formatAmount(row.closing_debit, { dashIfZero: true })}
+                          </td>
+                          <td className="py-3 px-4 text-right tabular-nums text-[#0f2544]">
+                            {formatAmount(row.closing_credit, { dashIfZero: true })}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+                <tfoot>
+                  <tr className="bg-[#e6f0fc] border-t border-[#cde0f5] font-bold text-[14px] text-[#0f2544]">
+                    <td className="py-3 px-4">Total</td>
+                    <td className="py-3 px-4 text-right tabular-nums">
+                      {formatAmount(currentTotals.dr)}
+                    </td>
+                    <td className="py-3 px-4 text-right tabular-nums">
+                      {formatAmount(currentTotals.cr)}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
+
+          {/* Right Closing Balance Summary Card (matches approved TectumSME aesthetic) */}
+          <div className="lg:col-span-4 bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] p-5 space-y-4">
+            {!rightPanelSummary ? (
+              <div className="py-10 text-center text-xs text-slate-400">
+                Select an account group to preview its breakdown.
+              </div>
+            ) : (
+              <>
+                <div>
+                  <div className="flex items-start justify-between gap-2">
+                    <h2 className="text-[18px] font-bold text-[#0f2544] leading-snug">
+                      {rightPanelSummary.title}
+                    </h2>
+                    {rightPanelSummary.kind !== 'balancing' && (
+                      <button
+                        type="button"
+                        onClick={() => handleDrillRow(selectedRow, selectedIndex)}
+                        className="text-xs font-semibold text-[#0b5ed7] hover:underline shrink-0"
+                      >
+                        Open →
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[12.5px] text-[#5e7491] mt-1">Closing balance</p>
+                  <p className="text-[26px] font-bold text-[#0f2544] tabular-nums tracking-tight mt-0.5">
+                    {formatINR(rightPanelSummary.netAmount)}{' '}
+                    <span className="text-xs font-semibold text-[#5e7491]">
+                      {rightPanelSummary.netSide}
+                    </span>
+                  </p>
+                </div>
+
+                {rightPanelSummary.barTotal > 0 && (
+                  <div className="h-3.5 w-full rounded-md overflow-hidden bg-[#eef5fd] flex">
+                    {rightPanelSummary.items.map((item, idx) => {
+                      const pct = Math.max(4, (item.amount / rightPanelSummary.barTotal) * 100);
+                      return (
+                        <div
+                          key={`${item.kind}-${item.id}`}
+                          style={{
+                            width: `${pct}%`,
+                            backgroundColor: SEGMENT_COLORS[idx % SEGMENT_COLORS.length]
+                          }}
+                          title={`${item.name}: ${formatINR(item.amount)}`}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="divide-y divide-[#edf3fa] max-h-[320px] overflow-y-auto">
+                  {rightPanelSummary.items.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-slate-400">
+                      Click the row or press Enter to view accounts.
+                    </div>
+                  ) : (
+                    rightPanelSummary.items.map((item, idx) => (
+                      <button
+                        type="button"
+                        key={`${item.kind}-${item.id}`}
+                        onClick={() => {
+                          const resolvedNature =
+                            viewMode === 'trial-balance' && rightPanelSummary.kind === 'nature'
+                              ? rightPanelSummary.id
+                              : currentNature;
+                          if (item.kind === 'group') {
+                            const nextPath =
+                              viewMode === 'trial-balance' && selectedRow?.kind === 'group'
+                                ? [String(selectedRow.id), String(item.id)]
+                                : viewMode === 'trial-balance'
+                                ? [String(item.id)]
+                                : viewMode === 'nature' && selectedRow
+                                ? [String(selectedRow.id), String(item.id)]
+                                : selectedRow
+                                ? [...pathGroupIds, String(selectedRow.id), String(item.id)]
+                                : [...pathGroupIds, String(item.id)];
+                            setSearchParams(
+                              buildParams({
+                                view: 'group',
+                                nature: resolvedNature,
+                                groupId: String(item.id),
+                                ledgerId: '',
+                                path: nextPath
+                              })
+                            );
+                          } else if (item.kind === 'ledger') {
+                            const ledgerPath =
+                              (viewMode === 'trial-balance' || viewMode === 'nature') && selectedRow?.kind === 'group'
+                                ? [String(selectedRow.id)]
+                                : selectedRow?.kind === 'group'
+                                ? [...pathGroupIds, String(selectedRow.id)]
+                                : pathGroupIds;
+                            setSearchParams(
+                              buildParams({
+                                view: 'ledger',
+                                nature: resolvedNature,
+                                ledgerId: String(item.id),
+                                groupId: '',
+                                path: ledgerPath
+                              })
+                            );
+                          }
+                        }}
+                        className="w-full py-2.5 flex items-center justify-between text-left hover:bg-[#f4f9ff] px-1.5 rounded transition"
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <span
+                            className="w-2.5 h-2.5 rounded-sm shrink-0"
+                            style={{ backgroundColor: SEGMENT_COLORS[idx % SEGMENT_COLORS.length] }}
+                          />
+                          <span className="text-[13px] font-medium text-[#0f2544] truncate">
+                            {item.name}
+                          </span>
+                        </span>
+                        <span className="text-[13px] font-semibold text-[#0f2544] tabular-nums shrink-0 ml-3">
+                          {formatINR(item.amount)}
+                        </span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </>
+            )}
+          </div>
         </div>
       )}
 
-      {/* Main 2-Column Statement + Group Detail Panel */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        {/* Wide Account-Group Table */}
-        <div className="lg:col-span-8 bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] overflow-hidden">
+      {/* LEVEL N+1: Clean Tally Ledger Vouchers Table */}
+      {viewMode === 'ledger' && (
+        <div className="bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-[#eaf2fc] border-b border-[#d6e4f5] text-[12.5px] font-semibold text-[#0f2544]">
-                  <th className="py-3 px-4">Account group</th>
+                  <th className="py-3 px-4 w-32">Date</th>
+                  <th className="py-3 px-4">Particulars</th>
+                  <th className="py-3 px-4 w-36">Vch Type</th>
+                  <th className="py-3 px-4 w-32">Vch No.</th>
                   <th className="py-3 px-4 text-right w-40">Debit ₹</th>
                   <th className="py-3 px-4 text-right w-40">Credit ₹</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#edf3fa] text-[13.5px]">
-                {loading ? (
+                {statementLoading ? (
                   <tr>
-                    <td colSpan={3} className="py-12 text-center text-sm text-slate-400">
-                      Calculating Trial Balance…
+                    <td colSpan={6} className="py-12 text-center text-sm text-slate-400">
+                      Loading Ledger Transactions…
                     </td>
                   </tr>
-                ) : groupedRows.length === 0 ? (
+                ) : !statementData?.transactions?.length ? (
                   <tr>
-                    <td colSpan={3} className="py-12 text-center text-sm text-slate-400">
-                      No account groups found as at {formatDisplayDate(asOnDate)}.
+                    <td colSpan={6} className="py-12 text-center text-sm text-slate-400">
+                      No transactions recorded for this ledger in the selected period.
                     </td>
                   </tr>
                 ) : (
-                  groupedRows.map((g) => {
-                    const isSelected = selectedGroup?.group_name === g.group_name;
-                    const isExpanded = Boolean(expandedGroups[g.group_name]);
+                  statementData.transactions.map((txn, idx) => {
+                    const isSelected = idx === selectedIndex;
                     return (
-                      <Fragment key={g.group_name}>
-                        <tr
-                          onClick={() => {
-                            selectGroup(g.group_name);
-                            setExpandedGroups((prev) => ({
-                              ...prev,
-                              [g.group_name]: !prev[g.group_name]
-                            }));
-                          }}
-                          onDoubleClick={() => {
-                            selectGroup(g.group_name);
-                            setDetailModalOpen(true);
-                          }}
-                          className={`cursor-pointer transition ${
-                            isSelected ? 'tectum-row-selected font-semibold text-[#0f2544]' : 'bg-white text-[#0f2544] hover:bg-[#f6faff]'
-                          }`}
-                        >
-                          <td className="py-3 px-4">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="inline-flex items-center gap-1.5 min-w-0">
-                                {isExpanded ? (
-                                  <ChevronDown className="w-3.5 h-3.5 text-[#0b5ed7] shrink-0" />
-                                ) : (
-                                  <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                                )}
-                                <span className="truncate">{g.group_name}</span>
-                              </span>
-                              <span className="text-[11px] font-normal text-slate-400 shrink-0">
-                                {g.ledgers.length} {g.ledgers.length === 1 ? 'ledger' : 'ledgers'}
-                              </span>
-                            </div>
-                          </td>
-                          <td className="py-3 px-4 text-right tabular-nums">
-                            {formatAmount(g.debit, { dashIfZero: true })}
-                          </td>
-                          <td className="py-3 px-4 text-right tabular-nums">
-                            {formatAmount(g.credit, { dashIfZero: true })}
-                          </td>
-                        </tr>
-                        {isExpanded &&
-                          g.ledgers.map((l) => (
-                            <tr
-                              key={`sub-${l.ledger_id || l.ledger_name}`}
-                              onClick={() => !l.is_balancing_account && openLedgerStatement(l)}
-                              className={`bg-[#f8fbff] text-[12.5px] text-[#334e6f] ${
-                                !l.is_balancing_account ? 'cursor-pointer hover:bg-[#eef6ff]' : ''
-                              }`}
-                            >
-                              <td className="py-2 pl-10 pr-4">
-                                <span className="font-medium text-[#0f2544]">{l.ledger_name}</span>
-                              </td>
-                              <td className="py-2 px-4 text-right tabular-nums">
-                                {formatAmount(l.closing_debit, { dashIfZero: true })}
-                              </td>
-                              <td className="py-2 px-4 text-right tabular-nums">
-                                {formatAmount(l.closing_credit, { dashIfZero: true })}
-                              </td>
-                            </tr>
-                          ))}
-                      </Fragment>
+                      <tr
+                        key={`${txn.voucher_id}-${txn.line_id || idx}`}
+                        ref={(el) => {
+                          rowRefs.current[idx] = el;
+                        }}
+                        onMouseEnter={() => setCursorAtCurrentLevel(idx)}
+                        onClick={() => handleDrillRow(txn, idx)}
+                        className={`cursor-pointer transition-colors ${
+                          isSelected ? 'bg-[#dcebfd]' : 'hover:bg-[#f4f9ff]'
+                        }`}
+                        style={{
+                          borderLeft: isSelected ? '3px solid #1d6ef2' : '3px solid transparent'
+                        }}
+                      >
+                        <td className="py-2.5 px-4 text-slate-600 tabular-nums">
+                          {txn.voucher_date ? formatDisplayDate(txn.voucher_date) : '—'}
+                        </td>
+                        <td className="py-2.5 px-4 font-medium text-[#0f2544]">
+                          {txn.particulars || txn.narration || 'Voucher Entry'}
+                        </td>
+                        <td className="py-2.5 px-4 text-slate-600">
+                          {txn.voucher_type_name || '—'}
+                        </td>
+                        <td className="py-2.5 px-4 font-mono text-xs text-[#0b5ed7] font-semibold">
+                          {txn.voucher_number || '—'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right tabular-nums text-[#0f2544]">
+                          {Number(txn.debit_amount || 0) > 0 ? formatAmount(txn.debit_amount) : '—'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right tabular-nums text-[#0f2544]">
+                          {Number(txn.credit_amount || 0) > 0 ? formatAmount(txn.credit_amount) : '—'}
+                        </td>
+                      </tr>
                     );
                   })
                 )}
               </tbody>
-              <tfoot>
-                <tr className="bg-[#e6f0fc] border-t border-[#cde0f5] font-bold text-[14px] text-[#0f2544]">
-                  <td className="py-3 px-4">Total</td>
-                  <td className="py-3 px-4 text-right tabular-nums">{formatAmount(totalDebit)}</td>
-                  <td className="py-3 px-4 text-right tabular-nums">{formatAmount(totalCredit)}</td>
-                </tr>
-              </tfoot>
+              {statementData && (
+                <tfoot>
+                  <tr className="bg-[#f8fbff] border-t border-[#d6e4f5] text-[13px] text-[#334e6f]">
+                    <td colSpan={4} className="py-2.5 px-4 font-semibold">
+                      Opening Balance
+                    </td>
+                    <td className="py-2.5 px-4 text-right tabular-nums font-medium">
+                      {(statementData.period_opening_balance_type || statementData.base_opening_balance_type) === 'DR' &&
+                      Number(statementData.period_opening_balance ?? statementData.base_opening_balance ?? 0) > 0
+                        ? formatAmount(statementData.period_opening_balance ?? statementData.base_opening_balance)
+                        : '—'}
+                    </td>
+                    <td className="py-2.5 px-4 text-right tabular-nums font-medium">
+                      {(statementData.period_opening_balance_type || statementData.base_opening_balance_type) === 'CR' &&
+                      Number(statementData.period_opening_balance ?? statementData.base_opening_balance ?? 0) > 0
+                        ? formatAmount(statementData.period_opening_balance ?? statementData.base_opening_balance)
+                        : '—'}
+                    </td>
+                  </tr>
+                  <tr className="bg-[#f8fbff] border-t border-[#edf3fa] text-[13px] text-[#334e6f]">
+                    <td colSpan={4} className="py-2.5 px-4 font-semibold">
+                      Current Total
+                    </td>
+                    <td className="py-2.5 px-4 text-right tabular-nums font-medium">
+                      {formatAmount(statementData.totals?.period_debit || 0)}
+                    </td>
+                    <td className="py-2.5 px-4 text-right tabular-nums font-medium">
+                      {formatAmount(statementData.totals?.period_credit || 0)}
+                    </td>
+                  </tr>
+                  <tr className="bg-[#e6f0fc] border-t border-[#cde0f5] font-bold text-[14px] text-[#0f2544]">
+                    <td colSpan={4} className="py-3 px-4">
+                      Closing Balance ({statementData.totals?.closing_balance_type || 'DR'})
+                    </td>
+                    <td className="py-3 px-4 text-right tabular-nums">
+                      {statementData.totals?.closing_balance_type === 'DR'
+                        ? formatAmount(statementData.totals?.closing_balance || 0)
+                        : '—'}
+                    </td>
+                    <td className="py-3 px-4 text-right tabular-nums">
+                      {statementData.totals?.closing_balance_type === 'CR'
+                        ? formatAmount(statementData.totals?.closing_balance || 0)
+                        : '—'}
+                    </td>
+                  </tr>
+                </tfoot>
+              )}
             </table>
           </div>
         </div>
+      )}
 
-        {/* Narrower Group Detail Panel */}
-        <div className="lg:col-span-4 bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] p-5 space-y-4">
-          {!selectedGroup ? (
-            <div className="py-10 text-center text-xs text-slate-400">
-              Select an account group to view its ledger breakdown.
-            </div>
+      {/* LEVEL N+2: Voucher Details & Authorized Alteration */}
+      {viewMode === 'voucher' && (
+        <div className="bg-white border border-[#d6e2f0] rounded-xl shadow-[0_2px_10px_rgba(15,37,68,0.03)] overflow-hidden p-5 space-y-5">
+          {voucherLoading ? (
+            <div className="py-12 text-center text-sm text-slate-400">Loading Voucher Details…</div>
+          ) : !voucherDetail ? (
+            <div className="py-12 text-center text-sm text-slate-400">Voucher record not found.</div>
           ) : (
             <>
-              <div>
-                <div className="flex items-start justify-between gap-2">
-                  <h2 className="text-[18px] font-bold text-[#0f2544] leading-snug">
-                    {selectedGroup.group_name}
-                  </h2>
+              <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-[#edf3fa]">
+                <div className="flex flex-wrap items-center gap-6 text-xs">
+                  <div>
+                    <span className="text-slate-500 block">Voucher Type</span>
+                    <span className="font-bold text-[#0f2544] text-sm">{voucherDetail.voucher_type_name}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">No.</span>
+                    <span className="font-mono font-bold text-[#0b5ed7] text-sm">{voucherDetail.voucher_number}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Date</span>
+                    <span className="font-semibold text-[#0f2544] text-sm">
+                      {voucherDetail.voucher_date ? formatDisplayDate(voucherDetail.voucher_date) : '—'}
+                    </span>
+                  </div>
+                </div>
+                {voucherIsEditable && !editingVoucher && (
                   <button
                     type="button"
-                    onClick={() => setDetailModalOpen(true)}
-                    className="text-xs font-semibold text-[#0b5ed7] hover:underline shrink-0"
+                    onClick={startEditVoucher}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0b5ed7] text-white text-xs font-semibold hover:bg-[#094db3] transition"
                   >
-                    All ledgers
+                    <Edit2 className="w-3.5 h-3.5" />
+                    Alter Voucher
                   </button>
-                </div>
-                <p className="text-[12.5px] text-[#5e7491] mt-1">Closing balance</p>
-                <p className="text-[26px] font-bold text-[#0f2544] tabular-nums tracking-tight mt-0.5">
-                  {formatINR(selectedGroup.net)}{' '}
-                  <span className="text-xs font-semibold text-[#5e7491]">{selectedGroup.netSide}</span>
-                </p>
-              </div>
-
-              {/* Stacked Proportional Horizontal Bar */}
-              {selectedGroupBreakdown.totalAbs > 0 && (
-                <div className="h-3.5 w-full rounded-md overflow-hidden bg-[#eef5fd] flex">
-                  {selectedGroupBreakdown.items.slice(0, 5).map((item, idx) => {
-                    const pct = Math.max(4, (item.amount / selectedGroupBreakdown.totalAbs) * 100);
-                    return (
-                      <div
-                        key={item.ledger_id}
-                        style={{
-                          width: `${pct}%`,
-                          backgroundColor: SEGMENT_COLORS[idx % SEGMENT_COLORS.length]
-                        }}
-                        title={`${item.ledger_name}: ${formatINR(item.amount)}`}
-                      />
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Ledger Breakdown List */}
-              <div className="divide-y divide-[#edf3fa] max-h-[340px] overflow-y-auto">
-                {selectedGroup.ledgers.length === 0 ? (
-                  <div className="py-6 text-center text-xs text-slate-400">
-                    No ledgers in this group.
-                  </div>
-                ) : (
-                  selectedGroup.ledgers.map((l, idx) => {
-                    const dr = parseFloat(l.closing_debit) || 0;
-                    const cr = parseFloat(l.closing_credit) || 0;
-                    const amt = Math.max(dr, cr);
-                    const side = dr >= cr ? 'Dr' : 'Cr';
-                    return (
-                      <div
-                        key={l.ledger_id}
-                        className="py-2.5 flex items-center justify-between gap-2 text-[13px] group"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span
-                            className="w-2.5 h-2.5 rounded-xs shrink-0"
-                            style={{ backgroundColor: SEGMENT_COLORS[idx % SEGMENT_COLORS.length] }}
-                          />
-                          <button
-                            type="button"
-                            onClick={() => openLedgerStatement(l)}
-                            disabled={Boolean(l.is_balancing_account)}
-                            className="truncate text-left font-medium text-[#0f2544] hover:text-[#0b5ed7] disabled:hover:text-[#0f2544]"
-                            title="View Ledger Statement"
-                          >
-                            {l.ledger_name}
-                          </button>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <span className="tabular-nums font-medium text-[#0f2544]">
-                            {amt > 0 ? `${formatINR(amt)} ${side}` : '—'}
-                          </span>
-                          {!l.is_balancing_account && (
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(l)}
-                              className="p-1 text-slate-400 hover:text-[#0b5ed7] hover:bg-[#eef6ff] rounded opacity-70 group-hover:opacity-100 transition"
-                              title="Edit Ledger"
-                            >
-                              <Edit2 className="w-3 h-3" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })
                 )}
               </div>
+
+              {!editingVoucher ? (
+                <>
+                  <div className="overflow-x-auto border border-[#edf3fa] rounded-lg">
+                    <table className="w-full text-sm border-collapse">
+                      <thead>
+                        <tr className="bg-[#eaf2fc] border-b border-[#d6e4f5] text-[12.5px] font-semibold text-[#0f2544]">
+                          <th className="py-2.5 px-4 text-left">Particulars</th>
+                          <th className="py-2.5 px-4 text-right w-40">Debit ₹</th>
+                          <th className="py-2.5 px-4 text-right w-40">Credit ₹</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#edf3fa]">
+                        {(voucherDetail.lines || []).map((ln, idx) => (
+                          <tr key={ln.line_id || idx} className="hover:bg-[#f4f9ff]">
+                            <td className="py-2.5 px-4 font-medium text-[#0f2544]">{ln.ledger_name}</td>
+                            <td className="py-2.5 px-4 text-right tabular-nums">
+                              {Number(ln.debit_amount || 0) > 0 ? formatAmount(ln.debit_amount) : '—'}
+                            </td>
+                            <td className="py-2.5 px-4 text-right tabular-nums">
+                              {Number(ln.credit_amount || 0) > 0 ? formatAmount(ln.credit_amount) : '—'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot>
+                        <tr className="bg-[#e6f0fc] border-t border-[#cde0f5] font-bold text-[#0f2544]">
+                          <td className="py-2.5 px-4">Total</td>
+                          <td className="py-2.5 px-4 text-right tabular-nums">
+                            {formatAmount((voucherDetail.lines || []).reduce((s, l) => s + Number(l.debit_amount || 0), 0))}
+                          </td>
+                          <td className="py-2.5 px-4 text-right tabular-nums">
+                            {formatAmount((voucherDetail.lines || []).reduce((s, l) => s + Number(l.credit_amount || 0), 0))}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                  {voucherDetail.narration && (
+                    <div className="text-xs text-slate-600 bg-[#f8fbff] border border-[#edf3fa] rounded-lg px-4 py-3">
+                      <span className="font-semibold text-[#0f2544] mr-2">Narration:</span>
+                      {voucherDetail.narration}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <form onSubmit={handleSaveVoucherAlter} className="space-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <label className="text-xs font-semibold text-slate-600 block">
+                      Voucher Date
+                      <input
+                        type="date"
+                        required
+                        value={voucherForm.voucher_date}
+                        onChange={(e) => setVoucherForm((p) => ({ ...p, voucher_date: e.target.value }))}
+                        className="mt-1 w-full rounded-lg border border-[#d6e2f0] px-3 py-2 text-sm text-[#0f2544]"
+                      />
+                    </label>
+                    <label className="text-xs font-semibold text-slate-600 block">
+                      Reference Number
+                      <input
+                        type="text"
+                        value={voucherForm.reference_number}
+                        onChange={(e) => setVoucherForm((p) => ({ ...p, reference_number: e.target.value }))}
+                        className="mt-1 w-full rounded-lg border border-[#d6e2f0] px-3 py-2 text-sm text-[#0f2544]"
+                      />
+                    </label>
+                    <label className="text-xs font-semibold text-slate-600 block">
+                      Narration
+                      <input
+                        type="text"
+                        value={voucherForm.narration}
+                        onChange={(e) => setVoucherForm((p) => ({ ...p, narration: e.target.value }))}
+                        className="mt-1 w-full rounded-lg border border-[#d6e2f0] px-3 py-2 text-sm text-[#0f2544]"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="overflow-x-auto border border-[#d6e2f0] rounded-lg">
+                    <table className="w-full text-sm border-collapse">
+                      <thead>
+                        <tr className="bg-[#eaf2fc] border-b border-[#d6e4f5] text-xs font-semibold text-[#0f2544]">
+                          <th className="text-left px-3 py-2">Ledger</th>
+                          <th className="text-right px-3 py-2 w-36">Debit ₹</th>
+                          <th className="text-right px-3 py-2 w-36">Credit ₹</th>
+                          <th className="w-10 px-2 py-2" />
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#edf3fa]">
+                        {voucherForm.lines.map((ln, idx) => (
+                          <tr key={idx}>
+                            <td className="px-3 py-2">
+                              <select
+                                value={ln.ledger_id}
+                                onChange={(e) =>
+                                  setVoucherForm((p) => ({
+                                    ...p,
+                                    lines: p.lines.map((item, i) =>
+                                      i === idx ? { ...item, ledger_id: e.target.value } : item
+                                    )
+                                  }))
+                                }
+                                className="w-full rounded border border-[#d6e2f0] px-2 py-1.5 text-xs text-[#0f2544]"
+                              >
+                                <option value="">Select ledger...</option>
+                                {voucherLedgers.length > 0 ? (
+                                  voucherLedgers.map((l) => (
+                                    <option key={l.ledger_id} value={l.ledger_id}>
+                                      {l.ledger_name}
+                                    </option>
+                                  ))
+                                ) : (
+                                  <option value={ln.ledger_id}>{ln.ledger_name}</option>
+                                )}
+                              </select>
+                            </td>
+                            <td className="px-3 py-2">
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={ln.debit_amount}
+                                onChange={(e) =>
+                                  setVoucherForm((p) => ({
+                                    ...p,
+                                    lines: p.lines.map((item, i) =>
+                                      i === idx
+                                        ? { ...item, debit_amount: e.target.value, credit_amount: '' }
+                                        : item
+                                    )
+                                  }))
+                                }
+                                className="w-full text-right tabular-nums rounded border border-[#d6e2f0] px-2 py-1.5 text-xs"
+                              />
+                            </td>
+                            <td className="px-3 py-2">
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={ln.credit_amount}
+                                onChange={(e) =>
+                                  setVoucherForm((p) => ({
+                                    ...p,
+                                    lines: p.lines.map((item, i) =>
+                                      i === idx
+                                        ? { ...item, credit_amount: e.target.value, debit_amount: '' }
+                                        : item
+                                    )
+                                  }))
+                                }
+                                className="w-full text-right tabular-nums rounded border border-[#d6e2f0] px-2 py-1.5 text-xs"
+                              />
+                            </td>
+                            <td className="px-2 py-2 text-center">
+                              {voucherForm.lines.length > 2 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setVoucherForm((p) => ({
+                                      ...p,
+                                      lines: p.lines.filter((_, i) => i !== idx)
+                                    }))
+                                  }
+                                  className="text-slate-400 hover:text-red-600"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setVoucherForm((p) => ({
+                          ...p,
+                          lines: [...p.lines, { ledger_id: '', ledger_name: '', debit_amount: '', credit_amount: '', narration: '' }]
+                        }))
+                      }
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#0b5ed7] hover:underline"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Line
+                    </button>
+
+                    <div className="flex items-center gap-4 text-xs">
+                      <span className="tabular-nums">Debit: <strong>{formatINR(voucherDraftTotals.dr)}</strong></span>
+                      <span className="tabular-nums">Credit: <strong>{formatINR(voucherDraftTotals.cr)}</strong></span>
+                      {Math.abs(voucherDraftTotals.dr - voucherDraftTotals.cr) <= 0.01 && (
+                        <Check className="w-4 h-4 text-[#0e7c47]" />
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingVoucher(false)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#d6e2f0] bg-white text-xs font-semibold text-slate-700"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={savingVoucher}
+                        className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0b5ed7] text-white text-xs font-semibold hover:bg-[#094db3] disabled:opacity-60"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        {savingVoucher ? 'Saving...' : 'Save Changes'}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )}
             </>
           )}
         </div>
-      </div>
+      )}
 
+      {/* Slim Tally Keyboard Shortcut Footer */}
       <TectumFooter
-        hints={[
-          { keys: ['↑', '↓'], label: 'Select row' },
-          { keys: ['→', '←'], label: 'Expand / Collapse' },
-          { keys: ['Enter'], label: 'All ledgers' },
-          { keys: ['PgUp/PgDn'], label: 'Scroll page' },
-          { keys: ['Shift+E'], label: 'Export' },
-          { keys: ['Shift+D'], label: 'Change date' },
-          { keys: ['Esc'], label: 'Back to Reports' }
-        ]}
+        hints={
+          viewMode === 'voucher'
+            ? [{ keys: ['Esc', 'Backspace'], label: 'Back to Ledger Vouchers' }]
+            : [
+                { keys: ['↑', '↓'], label: 'Select row' },
+                { keys: ['Enter'], label: 'View details' },
+                { keys: ['E'], label: 'Export' },
+                { keys: ['D'], label: 'Change date' },
+                ...(viewMode === 'trial-balance' || viewMode === 'nature' || viewMode === 'group'
+                  ? [{ keys: ['Z'], label: showZeroRows ? 'Hide zero' : 'Show zero' }]
+                  : []),
+                {
+                  keys: ['Esc'],
+                  label: viewMode === 'trial-balance' ? 'Back to Reports' : 'Previous level'
+                }
+              ]
+        }
         rightContent={
           <button
             type="button"
@@ -632,230 +1904,6 @@ const TrialBalance = () => {
           </button>
         }
       />
-
-      {/* Group Ledgers Drill-Down Modal */}
-      {detailModalOpen && selectedGroup && (
-        <div
-          data-tectum-open-overlay="true"
-          className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-xs flex items-center justify-center p-4"
-          onMouseDown={() => setDetailModalOpen(false)}
-        >
-          <div
-            className="bg-white w-full max-w-3xl max-h-[85vh] rounded-xl border border-[#d6e2f0] shadow-xl overflow-hidden flex flex-col"
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-3.5 border-b border-[#dbe7f5] bg-[#f4f9ff] flex items-center justify-between">
-              <div>
-                <p className="text-[11px] font-bold uppercase tracking-wider text-[#0b5ed7]">
-                  Account Group Drill-Down
-                </p>
-                <h3 className="text-base font-bold text-[#0f2544]">
-                  {selectedGroup.group_name} ({selectedGroup.ledgers.length} ledgers)
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDetailModalOpen(false)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="overflow-y-auto flex-1">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead className="bg-[#eaf2fc] border-b border-[#d6e4f5] text-[#0f2544] font-semibold">
-                  <tr>
-                    <th className="py-2.5 px-4">Ledger</th>
-                    <th className="py-2.5 px-3 text-right">Opening</th>
-                    <th className="py-2.5 px-3 text-right">Debit ₹</th>
-                    <th className="py-2.5 px-3 text-right">Credit ₹</th>
-                    <th className="py-2.5 px-4 text-center">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#edf3fa]">
-                  {selectedGroup.ledgers.map((l) => (
-                    <tr key={l.ledger_id} className="hover:bg-[#f6faff]">
-                      <td className="py-2.5 px-4">
-                        <div className="font-semibold text-[#0f2544]">{l.ledger_name}</div>
-                        <div className="text-[11px] font-mono text-slate-400">{l.ledger_code}</div>
-                      </td>
-                      <td className="py-2.5 px-3 text-right tabular-nums text-slate-500">
-                        {parseFloat(l.opening_balance || 0) > 0
-                          ? `${formatAmount(l.opening_balance)} ${l.opening_balance_type}`
-                          : '—'}
-                      </td>
-                      <td className="py-2.5 px-3 text-right tabular-nums font-medium text-[#0f2544]">
-                        {formatAmount(l.closing_debit, { dashIfZero: true })}
-                      </td>
-                      <td className="py-2.5 px-3 text-right tabular-nums font-medium text-[#0f2544]">
-                        {formatAmount(l.closing_credit, { dashIfZero: true })}
-                      </td>
-                      <td className="py-2.5 px-4 text-center">
-                        {!l.is_balancing_account && (
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => openLedgerStatement(l)}
-                              className="px-2 py-1 rounded bg-[#eef6ff] hover:bg-[#dfeeff] text-[#0b5ed7] font-semibold inline-flex items-center gap-1"
-                            >
-                              <Eye className="w-3 h-3" /> Statement
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(l)}
-                              className="px-2 py-1 rounded border border-[#d6e2f0] hover:bg-slate-50 text-[#334e6f] font-semibold inline-flex items-center gap-1"
-                            >
-                              <Edit2 className="w-3 h-3" /> Edit
-                            </button>
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Tally Ledger Vouchers Drill-Down Modal */}
-      <LedgerStatementModal
-        ledger={statementLedger}
-        statementData={statementData}
-        loading={statementLoading}
-        onClose={() => setStatementLedger(null)}
-        onOpenDayBookVoucher={(ent) => {
-          setStatementLedger(null);
-          const dateOnly = String(ent.voucher_date).split('T')[0];
-          navigate(
-            `${isBranchAdmin ? '/branch' : ''}/day-book?mode=register&date=${dateOnly}&voucher=${ent.voucher_id || ''}`
-          );
-        }}
-      />
-
-      {/* Edit Ledger Modal */}
-      {editingLedger && (
-        <div
-          data-tectum-open-overlay="true"
-          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4"
-          onMouseDown={() => setEditingLedger(null)}
-        >
-          <div
-            className="bg-white w-full max-w-lg rounded-xl shadow-xl border border-[#d6e2f0] overflow-hidden"
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-3.5 border-b border-[#dbe7f5] flex items-center justify-between bg-[#f4f9ff]">
-              <div>
-                <p className="text-[10.5px] uppercase tracking-wider text-[#0b5ed7] font-bold">Edit Account &amp; Balances</p>
-                <h3 className="text-base font-bold text-[#0f2544]">Edit Ledger: {editingLedger.ledger_name}</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setEditingLedger(null)}
-                className="p-1 text-slate-400 hover:text-slate-600 rounded-lg"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleUpdateLedger} className="p-5 space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-[#0f2544] mb-1">Parent Account Group *</label>
-                <select
-                  required
-                  value={editForm.group_id}
-                  onChange={(e) => setEditForm({ ...editForm, group_id: e.target.value })}
-                  className="w-full px-3 py-2 border border-[#cfddef] rounded-lg text-sm focus:outline-none focus:border-[#1d6ce0]"
-                >
-                  <option value="">Select Parent Group</option>
-                  {groups.map((g) => (
-                    <option key={g.group_id} value={g.group_id}>
-                      {g.group_name} ({g.nature})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#0f2544] mb-1">Ledger Name *</label>
-                <input
-                  required
-                  type="text"
-                  value={editForm.ledger_name}
-                  onChange={(e) => setEditForm({ ...editForm, ledger_name: e.target.value })}
-                  className="w-full px-3 py-2 border border-[#cfddef] rounded-lg text-sm focus:outline-none focus:border-[#1d6ce0]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#0f2544] mb-1">Ledger Code</label>
-                <input
-                  type="text"
-                  value={editForm.ledger_code}
-                  onChange={(e) => setEditForm({ ...editForm, ledger_code: e.target.value.toUpperCase() })}
-                  className="w-full px-3 py-2 border border-[#cfddef] rounded-lg text-sm font-mono focus:outline-none focus:border-[#1d6ce0]"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-semibold text-[#0f2544] mb-1">Opening Balance</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    placeholder="0.00"
-                    value={editForm.opening_balance}
-                    onChange={(e) => setEditForm({ ...editForm, opening_balance: e.target.value })}
-                    className="w-full px-3 py-2 border border-[#cfddef] rounded-lg text-sm font-mono focus:outline-none focus:border-[#1d6ce0]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-[#0f2544] mb-1">Balance Type</label>
-                  <select
-                    value={editForm.opening_balance_type}
-                    onChange={(e) => setEditForm({ ...editForm, opening_balance_type: e.target.value })}
-                    className="w-full px-3 py-2 border border-[#cfddef] rounded-lg text-sm focus:outline-none focus:border-[#1d6ce0]"
-                  >
-                    <option value="DR">DR (Debit)</option>
-                    <option value="CR">CR (Credit)</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#0f2544] mb-1">Notes / Description</label>
-                <textarea
-                  rows={2}
-                  placeholder="Optional notes or details..."
-                  value={editForm.notes}
-                  onChange={(e) => setEditForm({ ...editForm, notes: e.target.value })}
-                  className="w-full px-3 py-2 border border-[#cfddef] rounded-lg text-sm focus:outline-none focus:border-[#1d6ce0]"
-                />
-              </div>
-
-              <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setEditingLedger(null)}
-                  className="px-4 py-2 border border-[#cfddef] text-[#334e6f] rounded-lg text-xs font-semibold hover:bg-slate-50 transition"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingEdit}
-                  className="px-4 py-2 bg-[#1d6ce0] hover:bg-[#1458c2] text-white rounded-lg text-xs font-semibold transition disabled:opacity-50"
-                >
-                  {savingEdit ? 'Saving...' : 'Update Ledger & Rebalance'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

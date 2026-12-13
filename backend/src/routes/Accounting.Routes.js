@@ -6,7 +6,10 @@ import {
     getTallyImportById,
     previewTallyImport,
     executeTallyImport,
-    exportTallyXmlFile
+    exportTallyXmlFile,
+    getXmlMappingProfiles,
+    saveXmlMappingProfile,
+    deleteXmlMappingProfile
 } from '../controllers/TallyImport.Controller.js';
 import {
     getChartOfAccounts,
@@ -58,7 +61,7 @@ import {
     getDayBookMonthlySummary,
     reverseVoucher
 } from '../controllers/Accounting.Controller.js';
-import { authenticate } from '../middleware/auth.js';
+import { authenticate, enforceTenantScope } from '../middleware/auth.js';
 
 const router = express.Router();
 const tallyUpload = multer({
@@ -67,6 +70,7 @@ const tallyUpload = multer({
 });
 
 router.use(authenticate);
+router.use(enforceTenantScope);
 
 // Chart of Accounts & Groups
 router.get('/chart-of-accounts', getChartOfAccounts);
@@ -130,10 +134,13 @@ router.get('/reports/profit-loss', getProfitAndLoss);
 router.get('/reports/balance-sheet', getBalanceSheet);
 router.get('/reports/expenses', getExpenseStatement);
 
-// Tally XML Interchange (Schema Inspection, Preview, Execute Import, History & Export)
+// Tally XML Interchange (Schema Inspection, Preview, Execute Import, History, Mapping Profiles & Export)
 router.get('/tally-imports/schema', getTallySchemaInfo);
 router.get('/tally-imports/history', getTallyImportHistory);
 router.get('/tally-imports/history/:import_id', getTallyImportById);
+router.get('/tally-imports/mapping-profiles', getXmlMappingProfiles);
+router.post('/tally-imports/mapping-profiles', saveXmlMappingProfile);
+router.delete('/tally-imports/mapping-profiles/:profile_id', deleteXmlMappingProfile);
 router.post('/tally-imports/preview', tallyUpload.single('file'), previewTallyImport);
 router.post('/tally-imports/execute', tallyUpload.single('file'), executeTallyImport);
 router.get('/tally-imports/export', exportTallyXmlFile);

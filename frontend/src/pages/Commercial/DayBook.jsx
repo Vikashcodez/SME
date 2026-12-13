@@ -94,6 +94,7 @@ const DayBook = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const companyId = user?.company_id;
+  const branchIdParam = user?.branch_id || undefined;
   const homePath = isBranchAdmin ? '/branch-dashboard' : '/company-dashboard';
 
   const urlStage = searchParams.get('stage');
@@ -159,8 +160,31 @@ const DayBook = () => {
   const [ledgersList, setLedgersList] = useState([]);
 
   const dateInputRef = useRef(null);
+  const prevTopFyRef = useRef(activeFY?.financial_year_id ? String(activeFY.financial_year_id) : '');
 
   const effectiveFyId = selectedFyId || activeFY?.financial_year_id || '';
+
+  // Sync DayBook whenever top-bar Financial Year changes
+  useEffect(() => {
+    const nextFyId = activeFY?.financial_year_id ? String(activeFY.financial_year_id) : '';
+    if (!nextFyId) return;
+    if (!prevTopFyRef.current) {
+      prevTopFyRef.current = nextFyId;
+      return;
+    }
+    if (prevTopFyRef.current !== nextFyId) {
+      prevTopFyRef.current = nextFyId;
+      Promise.resolve().then(() => {
+        setSelectedFyId(nextFyId);
+        setActiveMonthKey('');
+        setSelectedMonthRowKey('');
+        setMonthVouchersCache({});
+        setStage('MONTHS');
+        const range = getDefaultRangeForFY(activeFY);
+        if (range?.asOnDate) setSelectedDate(range.asOnDate);
+      });
+    }
+  }, [activeFY, getDefaultRangeForFY]);
   const currentFyObj = useMemo(
     () =>
       financialYears.find((f) => String(f.financial_year_id) === String(effectiveFyId)) ||
@@ -199,6 +223,7 @@ const DayBook = () => {
       setMonthlyLoading(true);
       const res = await accountingApi.getDayBookMonthlySummary({
         company_id: companyId,
+        branch_id: branchIdParam,
         financial_year_id: effectiveFyId || undefined,
         voucher_type: selectedType || undefined
       });
@@ -211,7 +236,7 @@ const DayBook = () => {
     } finally {
       setMonthlyLoading(false);
     }
-  }, [companyId, effectiveFyId, selectedType]);
+  }, [companyId, branchIdParam, effectiveFyId, selectedType]);
 
   const monthsList = useMemo(() => monthlySummary.months || [], [monthlySummary.months]);
 
@@ -231,6 +256,7 @@ const DayBook = () => {
         setMonthLoading(true);
         const res = await accountingApi.getDayBook({
           company_id: companyId,
+          branch_id: branchIdParam,
           financial_year_id: effectiveFyId || undefined,
           from_date: monthObj.start_date,
           to_date: monthObj.end_date,
@@ -245,7 +271,7 @@ const DayBook = () => {
         setMonthLoading(false);
       }
     },
-    [companyId, effectiveFyId, selectedType, monthVouchersCache]
+    [companyId, branchIdParam, effectiveFyId, selectedType, monthVouchersCache]
   );
 
   const fetchDayTransactions = useCallback(async () => {
@@ -254,6 +280,7 @@ const DayBook = () => {
       setDayLoading(true);
       const res = await accountingApi.getDayBook({
         company_id: companyId,
+        branch_id: branchIdParam,
         financial_year_id: effectiveFyId || undefined,
         from_date: selectedDate,
         to_date: selectedDate,
@@ -266,17 +293,17 @@ const DayBook = () => {
     } finally {
       setDayLoading(false);
     }
-  }, [companyId, effectiveFyId, selectedDate, selectedType]);
+  }, [companyId, branchIdParam, effectiveFyId, selectedDate, selectedType]);
 
   const fetchLedgers = useCallback(async () => {
     if (!companyId) return;
     try {
-      const res = await accountingApi.getLedgers({ company_id: companyId });
+      const res = await accountingApi.getLedgers({ company_id: companyId, branch_id: branchIdParam });
       setLedgersList(res.data?.data || []);
     } catch (err) {
       console.error(err);
     }
-  }, [companyId]);
+  }, [companyId, branchIdParam]);
 
   useEffect(() => {
     fetchMonthlyOverview();

@@ -8,13 +8,17 @@ import {
     deleteBranch,
     getBranchesByCompany
 } from '../controllers/Branch.Controller.js';
+import { authenticate, enforceTenantScope } from '../middleware/auth.js';
 
 const BranchRouter = express.Router();
+
+BranchRouter.use(authenticate);
+BranchRouter.use(enforceTenantScope);
 
 // Routes
 BranchRouter.post('/bulk-import', bulkImportBranches);
 BranchRouter.post('/', createBranch);
-BranchRouter.get('/', getBranches); // Optional company_id filter
+BranchRouter.get('/', getBranches); // Scoped to company (and branch for branch users)
 BranchRouter.get('/company', getBranchesByCompany); // REQUIRED company_id
 BranchRouter.get('/:id', getBranchById);
 BranchRouter.put('/:id', updateBranch);

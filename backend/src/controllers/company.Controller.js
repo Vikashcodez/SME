@@ -1,5 +1,6 @@
 import pool from '../config/database.js';
 import { seedStandardAccountingMasters } from '../config/accounting_schema.js';
+import { ensurePredefinedSystemLedgers } from '../services/LedgerService.js';
 import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
@@ -203,14 +204,18 @@ export const createCompany = async (req, res) => {
             await client.query(employeeQuery, employeeValues);
 
             // Create a default Head Office branch so stock movements and branch-scoped vouchers work on Day 1
-            await client.query(`
+            const hqBranchRes = await client.query(`
                 INSERT INTO branches (company_id, branch_name, branch_code, address, phone_number, email_id)
                 SELECT $1, 'Head Office', $2, $3, $4, $5
                 WHERE NOT EXISTS (SELECT 1 FROM branches WHERE company_id = $1)
+                RETURNING branch_id
             `, [companyId, `${company_code}-HQ`, formattedAddress, phone_number, email_id]);
 
             // Initialize the company's Chart of Accounts & 28 Predefined Tally Groups before commit.
             await seedStandardAccountingMasters(client, companyId);
+            if (hqBranchRes.rows[0]?.branch_id) {
+                await ensurePredefinedSystemLedgers(client, companyId, null, hqBranchRes.rows[0].branch_id);
+            }
 
             await client.query('COMMIT');
 

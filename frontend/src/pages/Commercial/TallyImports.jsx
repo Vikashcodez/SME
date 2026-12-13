@@ -1,5 +1,6 @@
 import { Fragment, useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useAuth } from '../../context/AuthContext';
+import { useFinancialYear } from '../../context/FinancialYearContext';
 import { accounting as accountingApi, branches as branchesApi } from '../../services/api';
 import { formatINR } from '../../utils/formatters';
 import toast from 'react-hot-toast';
@@ -13,10 +14,6 @@ import {
   RefreshCw,
   FolderTree,
   BookOpen,
-  Scale,
-  TrendingUp,
-  BarChart3,
-  Layers,
   Table2,
   History,
   ChevronDown,
@@ -28,52 +25,28 @@ import {
 
 const MODULE_OPTIONS = [
   {
-    id: 'AUTO_DETECT',
-    label: 'Complete XML (Auto-Detect)',
-    shortLabel: 'All / Auto-Detect',
-    icon: Layers,
-    tables: 'account_groups, ledgers, products, vouchers, voucher_lines',
-    description: 'Single Tally export containing Groups, Ledgers, Stock Items & Vouchers. Auto-maps each entity to its target table.'
-  },
-  {
     id: 'MASTER_DATA',
-    label: 'Master Data',
+    label: '1. Master Data',
     shortLabel: 'Master Data',
     icon: FolderTree,
-    tables: 'account_groups, ledgers, products / raw_materials',
-    description: 'Chart of Accounts Groups (<GROUP>), Ledgers & Parties (<LEDGER>), and Stock Items (<STOCKITEM>).'
+    tables: 'account_groups, ledgers, ledger_closing_valuations, products / raw_materials',
+    description: 'Import Groups (<GROUP>), Ledgers (<LEDGER>), Dated Closing Valuations (<LEDGERCLOSINGVALUES.LIST>), Stock Items, and XML GUIDs.'
   },
   {
     id: 'DAY_BOOK',
-    label: 'Day Book / Vouchers',
-    shortLabel: 'Day Book',
+    label: '2. Transactions',
+    shortLabel: 'Transactions',
     icon: BookOpen,
     tables: 'vouchers, voucher_lines, bill_allocations',
-    description: 'Double-entry Tally Vouchers (Sales, Purchase, Receipt, Payment, Contra, Journal, Notes) filterable by month.'
+    description: 'Import Accounting Vouchers (<VOUCHER>), match ledgers against Master Data, store GUIDs/allocations, and post date-wise across financial years.'
   },
   {
-    id: 'TRIAL_BALANCE',
-    label: 'Trial Balance',
-    shortLabel: 'Trial Balance',
-    icon: BarChart3,
-    tables: 'tally_xml_imports, ledgers, account_groups',
-    description: 'Tally Trial Balance XML (<DSPACCNAME>/<DSPACCINFO>) or closing balance export for reconciliation.'
-  },
-  {
-    id: 'BALANCE_SHEET',
-    label: 'Balance Sheet',
-    shortLabel: 'Balance Sheet',
-    icon: Scale,
-    tables: 'tally_xml_imports, account_groups, ledgers',
-    description: 'Equity, Liabilities, Fixed Assets & Current Assets statement snapshot and ledger mapping.'
-  },
-  {
-    id: 'PROFIT_AND_LOSS',
-    label: 'Profit & Loss',
-    shortLabel: 'Profit & Loss',
-    icon: TrendingUp,
-    tables: 'tally_xml_imports, account_groups, ledgers',
-    description: 'Trading & Profit & Loss statement XML (<PLNAME>/<PLAMT>) mapped to Income & Expense groups.'
+    id: 'AUTO_DETECT',
+    label: '3. Universal XML (Auto-Detect)',
+    shortLabel: 'Universal XML',
+    icon: FileCode2,
+    tables: 'Auto-detected accounting & inventory tables',
+    description: 'Dynamically detect TallyPrime, Tally.ERP 9, Combined Master+Transactions, Reports, or Custom Accounting XML formats with configurable field mapping.'
   }
 ];
 
@@ -98,22 +71,32 @@ const ACTION_BADGE = {
   READY_AUTO_LEDGER: 'bg-blue-50 text-blue-700 border-blue-200',
   CREATE_UNDER_FALLBACK: 'bg-amber-50 text-amber-700 border-amber-200',
   SKIP_PREDEFINED: 'bg-slate-100 text-slate-600 border-slate-200',
+  SKIP_RESERVED: 'bg-slate-100 text-slate-600 border-slate-200',
   EXISTS: 'bg-slate-100 text-slate-600 border-slate-200',
   SKIP_EXISTING: 'bg-slate-100 text-slate-600 border-slate-200',
   SKIP_CANCELLED: 'bg-slate-100 text-slate-500 border-slate-200',
   SKIP_OPTIONAL: 'bg-slate-100 text-slate-500 border-slate-200',
   EXISTS_OPENING_DIFF: 'bg-amber-50 text-amber-700 border-amber-200',
+  ERROR_MISSING_PARENT: 'bg-rose-50 text-rose-700 border-rose-200',
+  ERROR_MISSING_GROUP: 'bg-rose-50 text-rose-700 border-rose-200',
+  ERROR_MISSING_LEDGER: 'bg-rose-50 text-rose-700 border-rose-200',
   ERROR_UNBALANCED: 'bg-rose-50 text-rose-700 border-rose-200',
   ERROR_DATE: 'bg-rose-50 text-rose-700 border-rose-200',
-  ERROR_CLOSED_FY: 'bg-rose-50 text-rose-700 border-rose-200'
+  ERROR_CLOSED_FY: 'bg-rose-50 text-rose-700 border-rose-200',
+  ERROR_CIRCULAR_GROUP: 'bg-rose-50 text-rose-700 border-rose-200',
+  CONFLICT_VOUCHER: 'bg-amber-50 text-amber-800 border-amber-300',
+  UPDATE: 'bg-blue-50 text-blue-700 border-blue-200',
+  CANCEL_EXISTING: 'bg-amber-50 text-amber-700 border-amber-200'
 };
 
 const TallyImports = () => {
   const { user } = useAuth();
+  const { refreshFinancialYears, switchFinancialYear } = useFinancialYear();
   const companyId = user?.company_id;
+  const lockedBranchId = user?.branch_id ? String(user.branch_id) : '';
   const fileInputRef = useRef(null);
 
-  const [selectedModule, setSelectedModule] = useState('AUTO_DETECT');
+  const [selectedModule, setSelectedModule] = useState('MASTER_DATA');
   const [activeWorkspaceTab, setActiveWorkspaceTab] = useState('interchange'); // 'interchange' | 'schema' | 'history'
 
   // Live PostgreSQL Schema & Row Counts
@@ -128,18 +111,31 @@ const TallyImports = () => {
   const [monthFilter, setMonthFilter] = useState('');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
-  const [branchId, setBranchId] = useState('');
+  const [branchId, setBranchId] = useState(() => (user?.branch_id ? String(user.branch_id) : ''));
   const [stockTargetTable, setStockTargetTable] = useState('products');
 
   // Import Execution Controls
   const [importGroups, setImportGroups] = useState(true);
   const [importLedgers, setImportLedgers] = useState(true);
+  const [importClosingValuations, setImportClosingValuations] = useState(true);
   const [importStockItems, setImportStockItems] = useState(true);
   const [importVouchers, setImportVouchers] = useState(true);
-  const [autoCreateMissingLedgers, setAutoCreateMissingLedgers] = useState(true);
-  const [updateExistingLedgerOpening, setUpdateExistingLedgerOpening] = useState(false);
-  const [syncReportOpeningBalances, setSyncReportOpeningBalances] = useState(false);
+  const [autoCreateMissingLedgers, setAutoCreateMissingLedgers] = useState(false);
+  const [updateExistingLedgerOpening, setUpdateExistingLedgerOpening] = useState(true);
+  const [syncReportOpeningBalances] = useState(false);
   const [allowClosedFy, setAllowClosedFy] = useState(false);
+
+  // Custom XML Mapping Profiles & Configurator
+  const [mappingProfiles, setMappingProfiles] = useState([]);
+  const [selectedProfileId, setSelectedProfileId] = useState('');
+  const [saveProfileName, setSaveProfileName] = useState('');
+  const [customMapping, setCustomMapping] = useState({
+    amount_convention: 'SEPARATE_DR_CR',
+    date_format: '',
+    groups: { record_tag: '', fields: { group_name: '', parent_name: '', nature: '' } },
+    ledgers: { record_tag: '', fields: { ledger_name: '', parent_group_name: '', opening_balance: '', opening_balance_type: '', closing_valuation: '', closing_valuation_date: '' } },
+    vouchers: { record_tag: '', line_record_tag: '', fields: { voucher_number: '', voucher_date: '', voucher_type: '', narration: '' }, line_fields: { ledger_name: '', debit_amount: '', credit_amount: '', amount: '', dr_cr: '' } }
+  });
 
   // Preview & Execution state
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -158,60 +154,81 @@ const TallyImports = () => {
     if (!companyId) return;
     setLoadingSchema(true);
     try {
+      const effectiveBranch = lockedBranchId || branchId || undefined;
       const [schemaRes, branchRes] = await Promise.all([
-        accountingApi.getTallyImportSchema({ company_id: companyId }),
+        accountingApi.getTallyImportSchema({ company_id: companyId, branch_id: effectiveBranch }),
         branchesApi.getAll({ company_id: companyId }).catch(() => ({ data: { data: [] } }))
       ]);
       setSchemaData(schemaRes.data?.data || null);
       const br = branchRes.data?.data || [];
       setBranchesList(br);
-      setBranchId((prev) => prev || (br.length > 0 ? String(br[0].branch_id) : ''));
+      if (lockedBranchId) {
+        setBranchId(lockedBranchId);
+      } else {
+        setBranchId((prev) => prev || (br.length > 0 ? String(br[0].branch_id) : ''));
+      }
     } catch (err) {
       toast.error(err.response?.data?.message || 'Failed to inspect database tables');
     } finally {
       setLoadingSchema(false);
     }
-  }, [companyId]);
+  }, [companyId, lockedBranchId, branchId]);
 
   const loadHistory = useCallback(async () => {
     if (!companyId) return;
     setLoadingHistory(true);
     try {
-      const res = await accountingApi.getTallyImportHistory({ company_id: companyId, limit: 30 });
+      const effectiveBranch = lockedBranchId || branchId || undefined;
+      const res = await accountingApi.getTallyImportHistory({ company_id: companyId, branch_id: effectiveBranch, limit: 30 });
       setHistoryList(res.data?.data || []);
     } catch (err) {
       toast.error(err.response?.data?.message || 'Failed to load Tally import history');
     } finally {
       setLoadingHistory(false);
     }
-  }, [companyId]);
+  }, [companyId, lockedBranchId, branchId]);
 
   useEffect(() => {
     if (!companyId) return undefined;
     let cancelled = false;
+    const effectiveBranch = user?.branch_id ? String(user.branch_id) : (branchId || undefined);
     Promise.all([
-      accountingApi.getTallyImportSchema({ company_id: companyId }).catch(() => null),
+      accountingApi.getTallyImportSchema({ company_id: companyId, branch_id: effectiveBranch }).catch(() => null),
       branchesApi.getAll({ company_id: companyId }).catch(() => ({ data: { data: [] } })),
-      accountingApi.getTallyImportHistory({ company_id: companyId, limit: 30 }).catch(() => null)
-    ]).then(([schemaRes, branchRes, histRes]) => {
+      accountingApi.getTallyImportHistory({ company_id: companyId, branch_id: effectiveBranch, limit: 30 }).catch(() => null),
+      accountingApi.getXmlMappingProfiles({ company_id: companyId }).catch(() => null)
+    ]).then(([schemaRes, branchRes, histRes, profRes]) => {
       if (cancelled) return;
       if (schemaRes?.data?.data) setSchemaData(schemaRes.data.data);
       const br = branchRes?.data?.data || [];
       setBranchesList(br);
-      setBranchId((prev) => prev || (br.length > 0 ? String(br[0].branch_id) : ''));
+      if (user?.branch_id) {
+        setBranchId(String(user.branch_id));
+      } else {
+        setBranchId((prev) => prev || (br.length > 0 ? String(br[0].branch_id) : ''));
+      }
       if (histRes?.data?.data) setHistoryList(histRes.data.data);
+      if (profRes?.data?.data) setMappingProfiles(profRes.data.data);
     });
     return () => {
       cancelled = true;
     };
-  }, [companyId]);
+  }, [companyId, user?.branch_id, branchId]);
 
   const activeModuleMeta = useMemo(
     () => MODULE_OPTIONS.find((m) => m.id === selectedModule) || MODULE_OPTIONS[0],
     [selectedModule]
   );
 
-  const buildPayload = () => {
+  const buildPayload = (extraOpts = {}) => {
+    const activeCustomMapping = extraOpts.customMapping ?? (
+      customMapping.groups?.record_tag || customMapping.ledgers?.record_tag || customMapping.vouchers?.record_tag
+        ? customMapping
+        : null
+    );
+    const activeProfileId = extraOpts.mappingProfileId ?? (selectedProfileId || null);
+    const activeSaveName = extraOpts.saveProfileName ?? (saveProfileName.trim() || null);
+
     if (selectedFile) {
       const fd = new FormData();
       fd.append('file', selectedFile);
@@ -224,12 +241,16 @@ const TallyImports = () => {
       fd.append('stock_target_table', stockTargetTable);
       fd.append('import_groups', String(importGroups));
       fd.append('import_ledgers', String(importLedgers));
+      fd.append('import_closing_valuations', String(importClosingValuations));
       fd.append('import_stock_items', String(importStockItems));
       fd.append('import_vouchers', String(importVouchers));
       fd.append('auto_create_missing_ledgers', String(autoCreateMissingLedgers));
       fd.append('update_existing_ledger_opening', String(updateExistingLedgerOpening));
       fd.append('sync_report_opening_balances', String(syncReportOpeningBalances));
       fd.append('allow_closed_fy', String(allowClosedFy));
+      if (activeCustomMapping) fd.append('custom_mapping', JSON.stringify(activeCustomMapping));
+      if (activeProfileId) fd.append('mapping_profile_id', String(activeProfileId));
+      if (activeSaveName) fd.append('save_mapping_profile_name', activeSaveName);
       return fd;
     }
 
@@ -245,45 +266,47 @@ const TallyImports = () => {
       stock_target_table: stockTargetTable,
       import_groups: importGroups,
       import_ledgers: importLedgers,
+      import_closing_valuations: importClosingValuations,
       import_stock_items: importStockItems,
       import_vouchers: importVouchers,
       auto_create_missing_ledgers: autoCreateMissingLedgers,
       update_existing_ledger_opening: updateExistingLedgerOpening,
       sync_report_opening_balances: syncReportOpeningBalances,
-      allow_closed_fy: allowClosedFy
+      allow_closed_fy: allowClosedFy,
+      custom_mapping: activeCustomMapping,
+      mapping_profile_id: activeProfileId,
+      save_mapping_profile_name: activeSaveName
     };
   };
 
   const pickBestPreviewTab = (data) => {
     if (!data?.preview) return;
-    if (data.resolved_module === 'TRIAL_BALANCE' && data.preview.trial_balance_rows?.length) {
-      setPreviewSectionTab('trial_balance');
-    } else if (data.resolved_module === 'BALANCE_SHEET' && data.preview.balance_sheet_rows?.length) {
-      setPreviewSectionTab('balance_sheet');
-    } else if (data.resolved_module === 'PROFIT_AND_LOSS' && data.preview.profit_loss_rows?.length) {
-      setPreviewSectionTab('profit_loss');
-    } else if (data.resolved_module === 'DAY_BOOK' && data.preview.vouchers?.length) {
+    if (selectedModule === 'DAY_BOOK' || (data.resolved_module === 'DAY_BOOK' && data.preview.vouchers?.length)) {
       setPreviewSectionTab('vouchers');
     } else if (data.preview.groups?.length) {
       setPreviewSectionTab('groups');
     } else if (data.preview.ledgers?.length) {
       setPreviewSectionTab('ledgers');
-    } else if (data.preview.vouchers?.length) {
-      setPreviewSectionTab('vouchers');
+    } else if (data.preview.closing_valuations?.length) {
+      setPreviewSectionTab('closing_valuations');
     } else if (data.preview.stock_items?.length) {
       setPreviewSectionTab('stock_items');
+    } else if (data.preview.vouchers?.length) {
+      setPreviewSectionTab('vouchers');
+    } else {
+      setPreviewSectionTab('validation');
     }
   };
 
-  const handleRunPreview = async (overrideMonth = null) => {
+  const handleRunPreview = async (overrideMonth = null, extraOpts = {}) => {
     if (!selectedFile && !xmlText.trim()) {
-      toast.error('Upload a Tally .xml file or paste Tally XML content first.');
+      toast.error('Upload an .xml file or paste XML content first.');
       return;
     }
     setPreviewLoading(true);
     setLastExecutionResult(null);
     try {
-      const payload = buildPayload();
+      const payload = buildPayload(extraOpts);
       if (typeof overrideMonth === 'string') {
         if (payload instanceof FormData) payload.set('month_filter', overrideMonth);
         else payload.month_filter = overrideMonth || null;
@@ -292,9 +315,13 @@ const TallyImports = () => {
       const data = res.data?.data;
       setPreviewData(data);
       pickBestPreviewTab(data);
-      toast.success('Dry-run preview ready! Review module & database table mappings before importing.');
+      if (data?.requires_mapping) {
+        toast('Unrecognized XML schema detected — configure field mapping below to continue.', { icon: '🧩' });
+      } else {
+        toast.success('Dry-run preview ready! Review detected format & database table mappings before importing.');
+      }
     } catch (err) {
-      toast.error(err.response?.data?.message || 'Failed to parse Tally XML');
+      toast.error(err.response?.data?.message || 'Failed to parse XML file');
     } finally {
       setPreviewLoading(false);
     }
@@ -305,14 +332,23 @@ const TallyImports = () => {
       toast.error('Please run Dry-Run Preview first so you can verify target tables.');
       return;
     }
+    if (previewData.requires_mapping) {
+      toast.error('Please map the XML fields and preview first.');
+      return;
+    }
     setExecuting(true);
     try {
       const res = await accountingApi.executeTallyXml(buildPayload());
       const result = res.data?.data;
       setLastExecutionResult(result);
-      toast.success(res.data?.message || 'Tally XML imported into database.');
-      await Promise.all([loadSchemaAndBranches(), loadHistory()]);
-      // Refresh preview so rows immediately reflect CREATED / SKIP_EXISTING status
+      toast.success(res.data?.message || 'XML imported into database.');
+      const [, , , profRes] = await Promise.all([
+        loadSchemaAndBranches(),
+        loadHistory(),
+        refreshFinancialYears(),
+        accountingApi.getXmlMappingProfiles({ company_id: companyId }).catch(() => null)
+      ]);
+      if (profRes?.data?.data) setMappingProfiles(profRes.data.data);
       await handleRunPreview();
     } catch (err) {
       toast.error(err.response?.data?.message || 'Import execution failed');
@@ -471,7 +507,7 @@ const TallyImports = () => {
         </div>
 
         {/* Module Selector Pills */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 mt-4 pt-4 border-t border-[#ebf1f8]">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-4 pt-4 border-t border-[#ebf1f8]">
           {MODULE_OPTIONS.map((mod) => {
             const Icon = mod.icon;
             const active = selectedModule === mod.id;
@@ -484,18 +520,18 @@ const TallyImports = () => {
                   setPreviewData(null);
                   setLastExecutionResult(null);
                 }}
-                className={`text-left px-3 py-2.5 rounded-lg border transition ${
+                className={`text-left px-4 py-3 rounded-lg border transition ${
                   active
                     ? 'bg-[#e8f1fd] border-[#1d6ce0] ring-1 ring-[#1d6ce0]/30 text-[#0f2544]'
                     : 'bg-[#f8fbff] border-[#dce6f2] text-slate-600 hover:bg-white hover:border-[#bfd7f2]'
                 }`}
               >
-                <div className="flex items-center gap-1.5 font-semibold text-xs">
-                  <Icon size={14} className={active ? 'text-[#1d6ce0]' : 'text-slate-400'} />
-                  <span className="truncate">{mod.shortLabel}</span>
+                <div className="flex items-center gap-2 font-semibold text-xs">
+                  <Icon size={15} className={active ? 'text-[#1d6ce0]' : 'text-slate-400'} />
+                  <span>{mod.label}</span>
                 </div>
-                <div className="text-[10px] text-slate-500 mt-1 truncate" title={mod.tables}>
-                  {mod.tables}
+                <div className="text-[11px] text-slate-500 mt-1" title={mod.tables}>
+                  Tables: <code className="font-mono text-[#0f2544]">{mod.tables}</code>
                 </div>
               </button>
             );
@@ -530,7 +566,7 @@ const TallyImports = () => {
           ) : (
             <div className="space-y-3">
               {(schemaData?.modules || [])
-                .filter((m) => selectedModule === 'AUTO_DETECT' || m.module_type === selectedModule)
+                .filter((m) => m.module_type === selectedModule)
                 .map((mod) => (
                   <div key={mod.module_type} className="border border-[#dce6f2] rounded-lg overflow-hidden">
                     <div className="bg-[#f4f8fe] px-4 py-2.5 border-b border-[#dce6f2] flex items-center justify-between">
@@ -731,7 +767,8 @@ const TallyImports = () => {
                     <select
                       value={branchId}
                       onChange={(e) => setBranchId(e.target.value)}
-                      className="w-full rounded-lg border border-[#dce6f2] bg-white px-2.5 py-1.5 text-xs text-[#0f2544]"
+                      disabled={Boolean(user?.branch_id)}
+                      className="w-full rounded-lg border border-[#dce6f2] bg-white px-2.5 py-1.5 text-xs text-[#0f2544] disabled:bg-slate-50 disabled:text-slate-500"
                     >
                       {branchesList.map((b) => (
                         <option key={b.branch_id} value={b.branch_id}>{b.branch_name}</option>
@@ -760,7 +797,7 @@ const TallyImports = () => {
                   </div>
                 </div>
 
-                {['AUTO_DETECT', 'MASTER_DATA'].includes(selectedModule) && (
+                {selectedModule === 'MASTER_DATA' && (
                   <div>
                     <label className="block text-[11px] font-medium text-slate-600 mb-1">Stock Items Table</label>
                     <select
@@ -802,13 +839,34 @@ const TallyImports = () => {
                     <span>Groups Created: <strong>{lastExecutionResult.summary.groups_created}</strong></span>
                     <span>Ledgers Created: <strong>{lastExecutionResult.summary.ledgers_created}</strong></span>
                     <span>Ledgers Updated: <strong>{lastExecutionResult.summary.ledgers_updated}</strong></span>
+                    <span>Closing Valuations: <strong>{(lastExecutionResult.summary.closing_valuations_created || 0) + (lastExecutionResult.summary.closing_valuations_updated || 0)}</strong></span>
                     <span>Stock Items: <strong>{lastExecutionResult.summary.stock_items_created}</strong></span>
                     <span>Vouchers Posted: <strong>{lastExecutionResult.summary.vouchers_created}</strong></span>
-                    <span>Report Rows: <strong>{lastExecutionResult.summary.report_rows_stored}</strong></span>
+                    {lastExecutionResult.summary.vouchers_skipped > 0 && (
+                      <span>Skipped: <strong>{lastExecutionResult.summary.vouchers_skipped}</strong></span>
+                    )}
+                    {lastExecutionResult.summary.vouchers_failed > 0 && (
+                      <span className="text-rose-700">Rejected: <strong>{lastExecutionResult.summary.vouchers_failed}</strong></span>
+                    )}
                   </div>
                   <div className="mt-1 text-[11px] text-emerald-700">
                     Tables updated: <code>{(lastExecutionResult.target_tables || []).join(', ')}</code>
                   </div>
+                  {lastExecutionResult.summary.financial_years_touched?.length > 0 && (
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-emerald-900">
+                      <span>Switch active Financial Year to view imported records:</span>
+                      {lastExecutionResult.summary.financial_years_touched.map((fy) => (
+                        <button
+                          key={fy.financial_year_id}
+                          type="button"
+                          onClick={() => switchFinancialYear(fy.financial_year_id, true)}
+                          className="px-2 py-0.5 rounded bg-white border border-emerald-300 text-emerald-800 font-semibold hover:bg-emerald-100 transition"
+                        >
+                          Switch to {fy.year_label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -825,11 +883,24 @@ const TallyImports = () => {
                       Pre-Import Dry-Run Preview
                     </h3>
                     <span className="px-2 py-0.5 rounded bg-[#e8f1fd] text-[#1d6ce0] border border-[#bfd7f2] text-[11px] font-semibold">
-                      Detected Module: {previewData.resolved_module}
+                      Format: {previewData.source_format_label || previewData.source_format}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-[#eef4ff] text-[#0f2544] border border-[#dce6f2] text-[11px] font-semibold">
+                      Module: {previewData.resolved_module}
                     </span>
                     <span className="px-2 py-0.5 rounded bg-[#f4f8fe] text-slate-600 border border-[#dce6f2] text-[11px]">
                       Encoding: {previewData.header?.encoding || 'UTF-8'}
                     </span>
+                    {previewData.header?.company_name && (
+                      <span className="px-2 py-0.5 rounded bg-[#f4f8fe] text-[#0f2544] border border-[#dce6f2] text-[11px]">
+                        Company: <strong>{previewData.header.company_name}</strong>
+                      </span>
+                    )}
+                    {previewData.detected_financial_years?.length > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-medium">
+                        FY: {previewData.detected_financial_years.map((f) => f.year_label).join(', ')}
+                      </span>
+                    )}
                     {previewData.filtered_out_vouchers_count > 0 && (
                       <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[11px]">
                         {previewData.filtered_out_vouchers_count} voucher(s) filtered out by period
@@ -837,20 +908,250 @@ const TallyImports = () => {
                     )}
                   </div>
                   <p className="text-xs text-slate-500 mt-1">
-                    Review target modules &amp; PostgreSQL tables below. Nothing is inserted until you click <strong>Confirm &amp; Store in Database</strong>.
+                    Review detected objects, financial totals, and PostgreSQL tables below. Nothing is inserted until you click <strong>Confirm &amp; Store in Database</strong>.
                   </p>
                 </div>
 
                 <button
                   type="button"
                   onClick={handleExecuteImport}
-                  disabled={executing}
-                  className="px-4 py-2 rounded-lg bg-[#0f2544] hover:bg-[#193866] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 transition"
+                  disabled={executing || previewData.requires_mapping}
+                  className="px-4 py-2 rounded-lg bg-[#0f2544] hover:bg-[#193866] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 transition"
                 >
                   {executing ? <RefreshCw size={14} className="animate-spin" /> : <Play size={14} />}
                   Confirm &amp; Store in Database
                 </button>
               </div>
+
+              {/* Financial & Validation Summary Strip */}
+              {!previewData.requires_mapping && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 text-xs">
+                  <div className="p-2.5 rounded-lg bg-[#f8fbff] border border-[#dce6f2]">
+                    <div className="text-[10px] text-slate-500 uppercase">Opening DR / CR</div>
+                    <div className="font-bold text-[#0f2544] tabular-nums mt-0.5">
+                      {formatINR(previewData.totals?.opening_debit_total || 0)}
+                    </div>
+                    <div className="text-[10px] text-slate-500 tabular-nums">
+                      CR: {formatINR(previewData.totals?.opening_credit_total || 0)}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[#f8fbff] border border-[#dce6f2]">
+                    <div className="text-[10px] text-slate-500 uppercase">Closing Stock Valuations</div>
+                    <div className="font-bold text-[#0f2544] tabular-nums mt-0.5">
+                      {formatINR(previewData.totals?.closing_valuations_total || 0)}
+                    </div>
+                    <div className="text-[10px] text-slate-500">
+                      {previewData.totals?.closing_valuations_count || 0} dated record(s)
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[#f8fbff] border border-[#dce6f2]">
+                    <div className="text-[10px] text-slate-500 uppercase">Voucher DR / CR</div>
+                    <div className="font-bold text-[#0f2544] tabular-nums mt-0.5">
+                      {formatINR(previewData.totals?.vouchers_debit_total || 0)}
+                    </div>
+                    <div className="text-[10px] text-slate-500 tabular-nums">
+                      CR: {formatINR(previewData.totals?.vouchers_credit_total || 0)}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[#f8fbff] border border-[#dce6f2]">
+                    <div className="text-[10px] text-slate-500 uppercase">Duplicates / Existing</div>
+                    <div className="font-bold text-slate-700 tabular-nums mt-0.5">
+                      {previewData.validation?.duplicate_records_count || 0}
+                    </div>
+                    <div className="text-[10px] text-slate-500">Auto-skipped</div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[#f8fbff] border border-[#dce6f2]">
+                    <div className="text-[10px] text-slate-500 uppercase">Missing Ledgers</div>
+                    <div className={`font-bold tabular-nums mt-0.5 ${(previewData.validation?.missing_ledger_references?.length || 0) > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
+                      {previewData.validation?.missing_ledger_references?.length || 0}
+                    </div>
+                    <div className="text-[10px] text-slate-500">Unmatched refs</div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[#f8fbff] border border-[#dce6f2]">
+                    <div className="text-[10px] text-slate-500 uppercase">Invalid / Conflicts</div>
+                    <div className={`font-bold tabular-nums mt-0.5 ${((previewData.validation?.invalid_transactions_count || 0) + (previewData.validation?.conflicts_count || 0)) > 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
+                      {(previewData.validation?.invalid_transactions_count || 0) + (previewData.validation?.conflicts_count || 0)}
+                    </div>
+                    <div className="text-[10px] text-slate-500">
+                      Unmapped fields: {previewData.validation?.unsupported_or_unmapped_fields?.length || 0}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* CUSTOM XML FIELD MAPPING WORKBENCH (for unfamiliar accounting XML formats) */}
+              {previewData.requires_mapping && (
+                <div className="border border-amber-200 bg-amber-50/40 rounded-xl p-4 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-bold text-[#0f2544]">
+                        Unrecognized XML Schema — Configure Reusable Field Mapping
+                      </div>
+                      <div className="text-[11px] text-slate-600">
+                        Select a saved mapping profile or map the detected XML collections &amp; fields to TectumSME accounting objects.
+                      </div>
+                    </div>
+                    {mappingProfiles.length > 0 && (
+                      <div className="flex items-center gap-2">
+                        <select
+                          value={selectedProfileId}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setSelectedProfileId(val);
+                            const prof = mappingProfiles.find((p) => String(p.profile_id) === val);
+                            if (prof?.field_mappings) {
+                              setCustomMapping(prof.field_mappings);
+                              handleRunPreview(null, { mappingProfileId: val, customMapping: prof.field_mappings });
+                            }
+                          }}
+                          className="rounded-lg border border-[#dce6f2] bg-white px-2.5 py-1.5 text-xs text-[#0f2544]"
+                        >
+                          <option value="">-- Load Saved Profile --</option>
+                          {mappingProfiles.map((p) => (
+                            <option key={p.profile_id} value={p.profile_id}>{p.profile_name}</option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                    {/* Ledgers Mapping */}
+                    <div className="bg-white border border-[#dce6f2] rounded-lg p-3 space-y-2">
+                      <div className="font-bold text-[#0f2544]">Ledgers / Accounts</div>
+                      <select
+                        value={customMapping.ledgers?.record_tag || ''}
+                        onChange={(e) => setCustomMapping((prev) => ({ ...prev, ledgers: { ...prev.ledgers, record_tag: e.target.value } }))}
+                        className="w-full rounded border border-[#dce6f2] px-2 py-1 text-xs"
+                      >
+                        <option value="">-- Select Ledger Record Tag --</option>
+                        {(previewData.mapping_candidates || []).map((c) => (
+                          <option key={c.record_path} value={c.tag_name}>{c.record_path} ({c.record_count})</option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        placeholder="Ledger Name field (e.g. Name)"
+                        value={customMapping.ledgers?.fields?.ledger_name || ''}
+                        onChange={(e) => setCustomMapping((prev) => ({ ...prev, ledgers: { ...prev.ledgers, fields: { ...prev.ledgers.fields, ledger_name: e.target.value } } }))}
+                        className="w-full rounded border border-[#dce6f2] px-2 py-1 text-xs"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Parent Group field (e.g. Group)"
+                        value={customMapping.ledgers?.fields?.parent_group_name || ''}
+                        onChange={(e) => setCustomMapping((prev) => ({ ...prev, ledgers: { ...prev.ledgers, fields: { ...prev.ledgers.fields, parent_group_name: e.target.value } } }))}
+                        className="w-full rounded border border-[#dce6f2] px-2 py-1 text-xs"
+                      />
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <input
+                          type="text"
+                          placeholder="Opening Bal field"
+                          value={customMapping.ledgers?.fields?.opening_balance || ''}
+                          onChange={(e) => setCustomMapping((prev) => ({ ...prev, ledgers: { ...prev.ledgers, fields: { ...prev.ledgers.fields, opening_balance: e.target.value } } }))}
+                          className="rounded border border-[#dce6f2] px-2 py-1 text-xs"
+                        />
+                        <input
+                          type="text"
+                          placeholder="DR/CR field"
+                          value={customMapping.ledgers?.fields?.opening_balance_type || ''}
+                          onChange={(e) => setCustomMapping((prev) => ({ ...prev, ledgers: { ...prev.ledgers, fields: { ...prev.ledgers.fields, opening_balance_type: e.target.value } } }))}
+                          className="rounded border border-[#dce6f2] px-2 py-1 text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Vouchers Mapping */}
+                    <div className="bg-white border border-[#dce6f2] rounded-lg p-3 space-y-2">
+                      <div className="font-bold text-[#0f2544]">Vouchers / Transactions</div>
+                      <select
+                        value={customMapping.vouchers?.record_tag || ''}
+                        onChange={(e) => setCustomMapping((prev) => ({ ...prev, vouchers: { ...prev.vouchers, record_tag: e.target.value } }))}
+                        className="w-full rounded border border-[#dce6f2] px-2 py-1 text-xs"
+                      >
+                        <option value="">-- Select Voucher Record Tag --</option>
+                        {(previewData.mapping_candidates || []).map((c) => (
+                          <option key={c.record_path} value={c.tag_name}>{c.record_path} ({c.record_count})</option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        placeholder="Line Item Child Tag (optional)"
+                        value={customMapping.vouchers?.line_record_tag || ''}
+                        onChange={(e) => setCustomMapping((prev) => ({ ...prev, vouchers: { ...prev.vouchers, line_record_tag: e.target.value } }))}
+                        className="w-full rounded border border-[#dce6f2] px-2 py-1 text-xs"
+                      />
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <input
+                          type="text"
+                          placeholder="Voucher No field"
+                          value={customMapping.vouchers?.fields?.voucher_number || ''}
+                          onChange={(e) => setCustomMapping((prev) => ({ ...prev, vouchers: { ...prev.vouchers, fields: { ...prev.vouchers.fields, voucher_number: e.target.value } } }))}
+                          className="rounded border border-[#dce6f2] px-2 py-1 text-xs"
+                        />
+                        <input
+                          type="text"
+                          placeholder="Date field"
+                          value={customMapping.vouchers?.fields?.voucher_date || ''}
+                          onChange={(e) => setCustomMapping((prev) => ({ ...prev, vouchers: { ...prev.vouchers, fields: { ...prev.vouchers.fields, voucher_date: e.target.value } } }))}
+                          className="rounded border border-[#dce6f2] px-2 py-1 text-xs"
+                        />
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        <input
+                          type="text"
+                          placeholder="Line Ledger"
+                          value={customMapping.vouchers?.line_fields?.ledger_name || ''}
+                          onChange={(e) => setCustomMapping((prev) => ({ ...prev, vouchers: { ...prev.vouchers, line_fields: { ...prev.vouchers.line_fields, ledger_name: e.target.value } } }))}
+                          className="rounded border border-[#dce6f2] px-2 py-1 text-xs"
+                        />
+                        <input
+                          type="text"
+                          placeholder="Debit field"
+                          value={customMapping.vouchers?.line_fields?.debit_amount || ''}
+                          onChange={(e) => setCustomMapping((prev) => ({ ...prev, vouchers: { ...prev.vouchers, line_fields: { ...prev.vouchers.line_fields, debit_amount: e.target.value } } }))}
+                          className="rounded border border-[#dce6f2] px-2 py-1 text-xs"
+                        />
+                        <input
+                          type="text"
+                          placeholder="Credit field"
+                          value={customMapping.vouchers?.line_fields?.credit_amount || ''}
+                          onChange={(e) => setCustomMapping((prev) => ({ ...prev, vouchers: { ...prev.vouchers, line_fields: { ...prev.vouchers.line_fields, credit_amount: e.target.value } } }))}
+                          className="rounded border border-[#dce6f2] px-2 py-1 text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Profile Save & Sign Convention */}
+                    <div className="bg-white border border-[#dce6f2] rounded-lg p-3 space-y-2">
+                      <div className="font-bold text-[#0f2544]">Format Rules &amp; Save Profile</div>
+                      <select
+                        value={customMapping.amount_convention || 'SEPARATE_DR_CR'}
+                        onChange={(e) => setCustomMapping((prev) => ({ ...prev, amount_convention: e.target.value }))}
+                        className="w-full rounded border border-[#dce6f2] px-2 py-1 text-xs"
+                      >
+                        <option value="SEPARATE_DR_CR">Separate Debit / Credit Fields</option>
+                        <option value="SIGNED_TALLY">Signed Tally (-ve = Debit, +ve = Credit)</option>
+                        <option value="POSITIVE_DEBIT">Signed (+ve = Debit, -ve = Credit)</option>
+                      </select>
+                      <input
+                        type="text"
+                        placeholder="Profile Name to Save (Optional)"
+                        value={saveProfileName}
+                        onChange={(e) => setSaveProfileName(e.target.value)}
+                        className="w-full rounded border border-[#dce6f2] px-2 py-1 text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleRunPreview(null, { customMapping })}
+                        className="w-full py-1.5 px-3 rounded-lg bg-[#1d6ce0] hover:bg-[#1559bd] text-white text-xs font-semibold"
+                      >
+                        Apply Mapping &amp; Preview
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Module -> Target Table Routing Matrix */}
               <div>
@@ -904,53 +1205,72 @@ const TallyImports = () => {
 
               {/* Execution Safety Checkboxes */}
               <div className="bg-[#f8fbff] border border-[#dce6f2] rounded-lg p-3 flex flex-wrap gap-x-5 gap-y-2 text-xs text-[#0f2544]">
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={importGroups} onChange={(e) => setImportGroups(e.target.checked)} />
-                  Import Groups (<code>account_groups</code>)
-                </label>
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={importLedgers} onChange={(e) => setImportLedgers(e.target.checked)} />
-                  Import Ledgers (<code>ledgers</code>)
-                </label>
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={importVouchers} onChange={(e) => setImportVouchers(e.target.checked)} />
-                  Post Vouchers (<code>vouchers</code>)
-                </label>
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={importStockItems} onChange={(e) => setImportStockItems(e.target.checked)} />
-                  Import Stock Items (<code>{stockTargetTable}</code>)
-                </label>
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={autoCreateMissingLedgers} onChange={(e) => setAutoCreateMissingLedgers(e.target.checked)} />
-                  Auto-create missing voucher ledgers
-                </label>
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={updateExistingLedgerOpening} onChange={(e) => setUpdateExistingLedgerOpening(e.target.checked)} />
-                  Overwrite existing ledger opening balances
-                </label>
-                {['TRIAL_BALANCE', 'BALANCE_SHEET', 'PROFIT_AND_LOSS'].includes(previewData.resolved_module) && (
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input type="checkbox" checked={syncReportOpeningBalances} onChange={(e) => setSyncReportOpeningBalances(e.target.checked)} />
-                    Sync report closing figures to ledger opening balances
-                  </label>
+                {(selectedModule === 'MASTER_DATA' || selectedModule === 'AUTO_DETECT') && (
+                  <>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={importGroups} onChange={(e) => setImportGroups(e.target.checked)} />
+                      Import Groups (<code>account_groups</code>)
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={importLedgers} onChange={(e) => setImportLedgers(e.target.checked)} />
+                      Import Ledgers (<code>ledgers</code>)
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={importClosingValuations} onChange={(e) => setImportClosingValuations(e.target.checked)} />
+                      Import Dated Closing Valuations (<code>ledger_closing_valuations</code>)
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={importStockItems} onChange={(e) => setImportStockItems(e.target.checked)} />
+                      Import Stock Items (<code>{stockTargetTable}</code>)
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={updateExistingLedgerOpening} onChange={(e) => setUpdateExistingLedgerOpening(e.target.checked)} />
+                      Overwrite existing ledger opening balances
+                    </label>
+                  </>
                 )}
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={allowClosedFy} onChange={(e) => setAllowClosedFy(e.target.checked)} />
-                  Allow closed Financial Year dates
-                </label>
+                {(selectedModule === 'DAY_BOOK' || selectedModule === 'AUTO_DETECT') && (
+                  <>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={importVouchers} onChange={(e) => setImportVouchers(e.target.checked)} />
+                      Store Date-wise Transactions (<code>vouchers</code> + <code>voucher_lines</code>)
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={autoCreateMissingLedgers} onChange={(e) => setAutoCreateMissingLedgers(e.target.checked)} />
+                      Auto-create missing voucher ledgers
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={allowClosedFy} onChange={(e) => setAllowClosedFy(e.target.checked)} />
+                      Allow closed Financial Year dates
+                    </label>
+                  </>
+                )}
               </div>
 
               {/* Row-Level Preview Sub-Tabs */}
               <div className="flex flex-wrap items-center gap-1.5 border-b border-[#ebf1f8] pb-2">
-                {[
-                  { id: 'groups', label: `Groups (${previewData.preview.groups.length})` },
-                  { id: 'ledgers', label: `Ledgers (${previewData.preview.ledgers.length})` },
-                  { id: 'vouchers', label: `Vouchers (${previewData.preview.vouchers.length})` },
-                  { id: 'stock_items', label: `Stock Items (${previewData.preview.stock_items.length})` },
-                  { id: 'trial_balance', label: `Trial Balance (${previewData.preview.trial_balance_rows.length})` },
-                  { id: 'balance_sheet', label: `Balance Sheet (${previewData.preview.balance_sheet_rows.length})` },
-                  { id: 'profit_loss', label: `Profit & Loss (${previewData.preview.profit_loss_rows.length})` }
-                ].map((t) => (
+                {(selectedModule === 'MASTER_DATA'
+                  ? [
+                      { id: 'groups', label: `Groups (${previewData.preview.groups.length})` },
+                      { id: 'ledgers', label: `Ledgers (${previewData.preview.ledgers.length})` },
+                      { id: 'closing_valuations', label: `Closing Valuations (${previewData.preview.closing_valuations?.length || 0})` },
+                      { id: 'stock_items', label: `Stock Items (${previewData.preview.stock_items.length})` },
+                      { id: 'validation', label: `Validation & Warnings (${(previewData.validation?.invalid_transactions_count || 0) + (previewData.validation?.conflicts_count || 0) + (previewData.validation?.missing_ledger_references?.length || 0)})` }
+                    ]
+                  : selectedModule === 'DAY_BOOK'
+                    ? [
+                        { id: 'vouchers', label: `Transactions (${previewData.preview.vouchers.length})` },
+                        { id: 'validation', label: `Validation & Conflicts (${(previewData.validation?.invalid_transactions_count || 0) + (previewData.validation?.conflicts_count || 0) + (previewData.validation?.missing_ledger_references?.length || 0)})` }
+                      ]
+                    : [
+                        { id: 'groups', label: `Groups (${previewData.preview.groups.length})` },
+                        { id: 'ledgers', label: `Ledgers (${previewData.preview.ledgers.length})` },
+                        { id: 'closing_valuations', label: `Closing Valuations (${previewData.preview.closing_valuations?.length || 0})` },
+                        { id: 'stock_items', label: `Stock Items (${previewData.preview.stock_items.length})` },
+                        { id: 'vouchers', label: `Transactions (${previewData.preview.vouchers.length})` },
+                        { id: 'validation', label: `Validation & Conflicts (${(previewData.validation?.invalid_transactions_count || 0) + (previewData.validation?.conflicts_count || 0) + (previewData.validation?.missing_ledger_references?.length || 0)})` }
+                      ]
+                ).map((t) => (
                   <button
                     key={t.id}
                     type="button"
@@ -974,6 +1294,7 @@ const TallyImports = () => {
                       <tr>
                         <th className="py-2 px-3 text-left">Tally Group</th>
                         <th className="py-2 px-3 text-left">Parent Group</th>
+                        <th className="py-2 px-3 text-left">Tally GUID (XML ID)</th>
                         <th className="py-2 px-3 text-left">Inferred Nature</th>
                         <th className="py-2 px-3 text-left">Target Table</th>
                         <th className="py-2 px-3 text-left">Status</th>
@@ -985,6 +1306,7 @@ const TallyImports = () => {
                         <tr key={idx} className="hover:bg-[#f8fbff]">
                           <td className="py-2 px-3 font-semibold text-[#0f2544]">{g.group_name}</td>
                           <td className="py-2 px-3 text-slate-600">{g.resolved_parent_name}</td>
+                          <td className="py-2 px-3 font-mono text-[10px] text-slate-500 max-w-[160px] truncate" title={g.guid || ''}>{g.guid || '—'}</td>
                           <td className="py-2 px-3 text-slate-600">{g.inferred_nature}</td>
                           <td className="py-2 px-3 font-mono text-[11px] text-[#1d6ce0]">{g.target_table}</td>
                           <td className="py-2 px-3">
@@ -996,7 +1318,7 @@ const TallyImports = () => {
                         </tr>
                       ))}
                       {previewData.preview.groups.length === 0 && (
-                        <tr><td colSpan={6} className="py-6 text-center text-slate-400">No &lt;GROUP&gt; records in this XML.</td></tr>
+                        <tr><td colSpan={7} className="py-6 text-center text-slate-400">No &lt;GROUP&gt; records in this XML.</td></tr>
                       )}
                     </tbody>
                   </table>
@@ -1011,6 +1333,7 @@ const TallyImports = () => {
                       <tr>
                         <th className="py-2 px-3 text-left">Ledger Name</th>
                         <th className="py-2 px-3 text-left">Under Group</th>
+                        <th className="py-2 px-3 text-left">Tally GUID (XML ID)</th>
                         <th className="py-2 px-3 text-right">Opening Balance</th>
                         <th className="py-2 px-3 text-left">Target Table</th>
                         <th className="py-2 px-3 text-left">Status</th>
@@ -1022,6 +1345,7 @@ const TallyImports = () => {
                         <tr key={idx} className="hover:bg-[#f8fbff]">
                           <td className="py-2 px-3 font-semibold text-[#0f2544]">{l.ledger_name}</td>
                           <td className="py-2 px-3 text-slate-600">{l.resolved_group_name}</td>
+                          <td className="py-2 px-3 font-mono text-[10px] text-slate-500 max-w-[160px] truncate" title={l.guid || ''}>{l.guid || '—'}</td>
                           <td className="py-2 px-3 text-right tabular-nums">
                             {formatINR(l.opening_balance)} {l.opening_balance > 0 ? l.opening_balance_type : ''}
                           </td>
@@ -1035,7 +1359,7 @@ const TallyImports = () => {
                         </tr>
                       ))}
                       {previewData.preview.ledgers.length === 0 && (
-                        <tr><td colSpan={6} className="py-6 text-center text-slate-400">No &lt;LEDGER&gt; records in this XML.</td></tr>
+                        <tr><td colSpan={7} className="py-6 text-center text-slate-400">No &lt;LEDGER&gt; records in this XML.</td></tr>
                       )}
                     </tbody>
                   </table>
@@ -1049,7 +1373,9 @@ const TallyImports = () => {
                     <thead className="sticky top-0 bg-[#f0f6fe] text-[#0f2544] border-b border-[#dce6f2]">
                       <tr>
                         <th className="py-2 px-3 text-left">Date</th>
+                        <th className="py-2 px-3 text-left">Financial Year</th>
                         <th className="py-2 px-3 text-left">Voucher No.</th>
+                        <th className="py-2 px-3 text-left">Tally GUID (XML ID)</th>
                         <th className="py-2 px-3 text-left">Tally Type</th>
                         <th className="py-2 px-3 text-right">Debit (₹)</th>
                         <th className="py-2 px-3 text-right">Credit (₹)</th>
@@ -1066,8 +1392,15 @@ const TallyImports = () => {
                               onClick={() => setExpandedVoucherIdx(isOpen ? null : idx)}
                               className="cursor-pointer hover:bg-[#f4f8fe]"
                             >
-                              <td className="py-2 px-3 font-medium text-[#0f2544]">{v.voucher_date || 'Invalid'}</td>
+                              <td className="py-2 px-3 font-medium text-[#0f2544] tabular-nums">{v.voucher_date || 'Invalid'}</td>
+                              <td className="py-2 px-3 text-slate-600">
+                                {v.financial_year_label}
+                                {v.will_auto_create_fy && (
+                                  <span className="ml-1 text-[10px] text-[#1d6ce0] font-semibold">(Auto)</span>
+                                )}
+                              </td>
                               <td className="py-2 px-3 font-mono font-semibold text-[#0f2544]">{v.voucher_number}</td>
+                              <td className="py-2 px-3 font-mono text-[10px] text-slate-500 max-w-[140px] truncate" title={v.guid || ''}>{v.guid || '—'}</td>
                               <td className="py-2 px-3">{v.voucher_type_raw} <span className="text-[10px] text-slate-400">({v.voucher_type_code})</span></td>
                               <td className="py-2 px-3 text-right tabular-nums">{formatINR(v.total_debit)}</td>
                               <td className="py-2 px-3 text-right tabular-nums">{formatINR(v.total_credit)}</td>
@@ -1080,17 +1413,19 @@ const TallyImports = () => {
                             </tr>
                             {isOpen && (
                               <tr key={`${idx}-lines`} className="bg-[#f9fbff]">
-                                <td colSpan={7} className="px-6 py-2.5">
+                                <td colSpan={9} className="px-6 py-2.5">
                                   <div className="text-[11px] text-slate-600 mb-1.5">
-                                    <strong>Narration:</strong> {v.narration || '—'} · <strong>Note:</strong> {v.reason}
+                                    <strong>Narration:</strong> {v.narration || '—'} · <strong>Master Check:</strong> {v.reason}
                                   </div>
                                   <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
                                     {v.lines.map((line, lIdx) => (
                                       <div key={lIdx} className="flex items-center justify-between px-2.5 py-1 rounded bg-white border border-[#dce6f2] text-[11px]">
                                         <span>
                                           <strong>{line.ledger_name}</strong>
-                                          {line.will_create_ledger && (
-                                            <span className="ml-1.5 text-[10px] text-[#1d6ce0]">(auto -&gt; {line.inferred_group_code})</span>
+                                          {line.matched_ledger_id ? (
+                                            <span className="ml-1.5 text-[10px] text-emerald-700 font-semibold">(Matched ID #{line.matched_ledger_id})</span>
+                                          ) : (
+                                            <span className="ml-1.5 text-[10px] text-rose-600">(Missing in Master)</span>
                                           )}
                                         </span>
                                         <span className="tabular-nums font-semibold">
@@ -1106,7 +1441,7 @@ const TallyImports = () => {
                         );
                       })}
                       {previewData.preview.vouchers.length === 0 && (
-                        <tr><td colSpan={7} className="py-6 text-center text-slate-400">No &lt;VOUCHER&gt; records match the active period filter.</td></tr>
+                        <tr><td colSpan={9} className="py-6 text-center text-slate-400">No &lt;VOUCHER&gt; records match the active period filter.</td></tr>
                       )}
                     </tbody>
                   </table>
@@ -1150,78 +1485,104 @@ const TallyImports = () => {
                 </div>
               )}
 
-              {/* TRIAL BALANCE REPORT PREVIEW TABLE */}
-              {previewSectionTab === 'trial_balance' && (
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between text-xs bg-[#f4f8fe] px-3 py-2 rounded-lg border border-[#dce6f2]">
-                    <span>Total Closing Debit: <strong className="tabular-nums">{formatINR(previewData.totals.trial_balance_debit_total)}</strong></span>
-                    <span>Total Closing Credit: <strong className="tabular-nums">{formatINR(previewData.totals.trial_balance_credit_total)}</strong></span>
-                    <span>Difference: <strong className="tabular-nums">{formatINR(previewData.totals.trial_balance_difference)}</strong></span>
-                  </div>
-                  <div className="overflow-x-auto border border-[#dce6f2] rounded-lg max-h-[360px]">
-                    <table className="w-full text-xs">
-                      <thead className="sticky top-0 bg-[#f0f6fe] text-[#0f2544] border-b border-[#dce6f2]">
-                        <tr>
-                          <th className="py-2 px-3 text-left">Account / Group</th>
-                          <th className="py-2 px-3 text-left">Match</th>
-                          <th className="py-2 px-3 text-right">Debit (₹)</th>
-                          <th className="py-2 px-3 text-right">Credit (₹)</th>
-                          <th className="py-2 px-3 text-left">Target Tables</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#ebf1f8]">
-                        {previewData.preview.trial_balance_rows.map((r, idx) => (
-                          <tr key={idx} className="hover:bg-[#f8fbff]">
-                            <td className="py-2 px-3 font-semibold text-[#0f2544]">{r.account_name}</td>
-                            <td className="py-2 px-3 text-slate-600">{r.match_type}</td>
-                            <td className="py-2 px-3 text-right tabular-nums">{r.closing_debit > 0 ? formatINR(r.closing_debit) : '—'}</td>
-                            <td className="py-2 px-3 text-right tabular-nums">{r.closing_credit > 0 ? formatINR(r.closing_credit) : '—'}</td>
-                            <td className="py-2 px-3 font-mono text-[11px] text-[#1d6ce0]">{r.target_table}</td>
-                          </tr>
-                        ))}
-                        {previewData.preview.trial_balance_rows.length === 0 && (
-                          <tr><td colSpan={5} className="py-6 text-center text-slate-400">No Trial Balance XML rows detected.</td></tr>
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-
-              {/* BALANCE SHEET & P&L REPORT PREVIEW TABLES */}
-              {(previewSectionTab === 'balance_sheet' || previewSectionTab === 'profit_loss') && (
+              {/* CLOSING STOCK VALUATIONS PREVIEW TABLE */}
+              {previewSectionTab === 'closing_valuations' && (
                 <div className="overflow-x-auto border border-[#dce6f2] rounded-lg max-h-[380px]">
                   <table className="w-full text-xs">
                     <thead className="sticky top-0 bg-[#f0f6fe] text-[#0f2544] border-b border-[#dce6f2]">
                       <tr>
-                        <th className="py-2 px-3 text-left">Particulars</th>
-                        <th className="py-2 px-3 text-left">Nature / Section</th>
-                        <th className="py-2 px-3 text-right">Amount (₹)</th>
-                        <th className="py-2 px-3 text-left">Target Tables</th>
+                        <th className="py-2 px-3 text-left">Ledger</th>
+                        <th className="py-2 px-3 text-left">Valuation Date</th>
+                        <th className="py-2 px-3 text-left">Financial Year</th>
+                        <th className="py-2 px-3 text-left">Type</th>
+                        <th className="py-2 px-3 text-right">Amount</th>
+                        <th className="py-2 px-3 text-left">Status</th>
+                        <th className="py-2 px-3 text-left">Note</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#ebf1f8]">
-                      {(previewSectionTab === 'balance_sheet'
-                        ? previewData.preview.balance_sheet_rows
-                        : previewData.preview.profit_loss_rows
-                      ).map((r, idx) => (
+                      {(previewData.preview.closing_valuations || []).map((cv, idx) => (
                         <tr key={idx} className="hover:bg-[#f8fbff]">
-                          <td className="py-2 px-3 font-semibold text-[#0f2544]">{r.particulars}</td>
-                          <td className="py-2 px-3 text-slate-600">{r.section_nature}</td>
-                          <td className="py-2 px-3 text-right tabular-nums">{formatINR(r.amount)} {r.side}</td>
-                          <td className="py-2 px-3 font-mono text-[11px] text-[#1d6ce0]">{r.target_table}</td>
+                          <td className="py-2 px-3 font-semibold text-[#0f2544]">{cv.ledger_name}</td>
+                          <td className="py-2 px-3 tabular-nums">{cv.valuation_date}</td>
+                          <td className="py-2 px-3">{cv.financial_year_label}</td>
+                          <td className="py-2 px-3 font-mono text-[11px]">{cv.valuation_type}</td>
+                          <td className="py-2 px-3 text-right tabular-nums font-semibold">
+                            {formatINR(cv.amount)} {cv.balance_type}
+                          </td>
+                          <td className="py-2 px-3">
+                            <span className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${ACTION_BADGE[cv.action] || 'bg-slate-50'}`}>
+                              {cv.action}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 text-slate-500">{cv.reason}</td>
                         </tr>
                       ))}
-                      {(previewSectionTab === 'balance_sheet'
-                        ? previewData.preview.balance_sheet_rows
-                        : previewData.preview.profit_loss_rows
-                      ).length === 0 && (
-                        <tr><td colSpan={4} className="py-6 text-center text-slate-400">No statement rows detected in XML.</td></tr>
+                      {(previewData.preview.closing_valuations || []).length === 0 && (
+                        <tr><td colSpan={7} className="py-6 text-center text-slate-400">No dated &lt;LEDGERCLOSINGVALUES.LIST&gt; entries in this XML.</td></tr>
                       )}
                     </tbody>
                   </table>
                 </div>
               )}
+
+              {/* VALIDATION, CONFLICTS & UNMAPPED FIELDS TAB */}
+              {previewSectionTab === 'validation' && (
+                <div className="space-y-3 text-xs">
+                  {previewData.validation?.warnings?.length > 0 && (
+                    <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 space-y-1">
+                      <div className="font-bold">Validation Warnings</div>
+                      {previewData.validation.warnings.map((w, i) => <div key={i}>• {w}</div>)}
+                    </div>
+                  )}
+                  {previewData.validation?.missing_ledger_references?.length > 0 && (
+                    <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-900">
+                      <div className="font-bold mb-1">Missing Ledger References ({previewData.validation.missing_ledger_references.length})</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {previewData.validation.missing_ledger_references.map((name) => (
+                          <span key={name} className="px-2 py-0.5 rounded bg-white border border-rose-200 font-mono text-[11px]">{name}</span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {(previewData.validation?.invalid_transactions?.length > 0 || previewData.validation?.conflicts?.length > 0) && (
+                    <div className="border border-[#dce6f2] rounded-lg overflow-hidden">
+                      <div className="bg-[#f0f6fe] px-3 py-2 font-bold text-[#0f2544]">Invalid Transactions &amp; Conflicts</div>
+                      <div className="divide-y divide-[#ebf1f8]">
+                        {[...(previewData.validation?.invalid_transactions || []), ...(previewData.validation?.conflicts || [])].map((it, idx) => (
+                          <div key={idx} className="px-3 py-2 flex items-center justify-between gap-2">
+                            <span><strong>{it.voucher_number}</strong> ({it.voucher_date || 'No Date'})</span>
+                            <span className="text-rose-700">{it.reason}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {previewData.validation?.unsupported_or_unmapped_fields?.length > 0 && (
+                    <div className="border border-[#dce6f2] rounded-lg overflow-hidden">
+                      <div className="bg-[#f0f6fe] px-3 py-2 font-bold text-[#0f2544]">Unmapped Financially Significant XML Fields Detected</div>
+                      <div className="divide-y divide-[#ebf1f8] max-h-48 overflow-auto">
+                        {previewData.validation.unsupported_or_unmapped_fields.map((uf, idx) => (
+                          <div key={idx} className="px-3 py-1.5 flex items-center justify-between gap-2 font-mono text-[11px]">
+                            <span>{uf.xml_path}</span>
+                            <span className="text-slate-500">Count: {uf.occurrences} · Sample: {(uf.sample_values || []).join(', ')}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {!(previewData.validation?.warnings?.length) &&
+                    !(previewData.validation?.missing_ledger_references?.length) &&
+                    !(previewData.validation?.invalid_transactions?.length) &&
+                    !(previewData.validation?.conflicts?.length) &&
+                    !(previewData.validation?.unsupported_or_unmapped_fields?.length) && (
+                    <div className="p-6 text-center text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg font-medium">
+                      All validations passed with zero conflicts, missing ledgers, or unmapped financial fields.
+                    </div>
+                  )}
+                </div>
+              )}
+
             </div>
           )}
         </div>

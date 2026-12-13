@@ -25,6 +25,7 @@ const ProfitAndLoss = () => {
   const { financialYears, activeFY, switchFinancialYear, getDefaultRangeForFY } = useFinancialYear();
   const navigate = useNavigate();
   const companyId = user?.company_id;
+  const branchIdParam = user?.branch_id || undefined;
   const homePath = isBranchAdmin ? '/branch-dashboard' : '/company-dashboard';
 
   const initialRange = getDefaultRangeForFY();
@@ -58,6 +59,7 @@ const ProfitAndLoss = () => {
         setStatementLoading(true);
         const res = await accountingApi.getLedgerStatement(ledger.ledger_id, {
           company_id: companyId,
+          branch_id: branchIdParam,
           from_date: fromDate,
           to_date: toDate
         });
@@ -69,7 +71,7 @@ const ProfitAndLoss = () => {
         setStatementLoading(false);
       }
     },
-    [companyId, fromDate, toDate]
+    [companyId, branchIdParam, fromDate, toDate]
   );
 
   useEffect(() => {
@@ -86,6 +88,7 @@ const ProfitAndLoss = () => {
       setLoading(true);
       const res = await accountingApi.getProfitAndLoss({
         company_id: companyId,
+        branch_id: branchIdParam,
         from_date: fromDate,
         to_date: toDate
       });
@@ -96,7 +99,7 @@ const ProfitAndLoss = () => {
     } finally {
       setLoading(false);
     }
-  }, [companyId, fromDate, toDate]);
+  }, [companyId, branchIdParam, fromDate, toDate]);
 
   useEffect(() => {
     fetchPL();

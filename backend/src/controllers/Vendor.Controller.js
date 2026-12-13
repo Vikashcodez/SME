@@ -150,7 +150,7 @@ export const createVendor = async (req, res) => {
                 $5, 'CR',
                 TRUE, TRUE
             )
-            ON CONFLICT (company_id, ledger_code) 
+            ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), ledger_code) 
             DO UPDATE SET ledger_name = EXCLUDED.ledger_name
             RETURNING ledger_id
         `, [effectiveCompanyId, creditorsGroupId, vendor_name.trim(), effectiveVendorCode, opBal]);
@@ -714,7 +714,7 @@ export const bulkImportVendors = async (req, res) => {
                             $5, 'CR',
                             TRUE, TRUE
                         )
-                        ON CONFLICT (company_id, ledger_code)
+                        ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), ledger_code)
                         DO UPDATE SET ledger_name = EXCLUDED.ledger_name
                     `, [effectiveCompanyId, creditorsGroupId, vendorName, vendorCode, openingBal]);
                 }

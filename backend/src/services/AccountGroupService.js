@@ -245,10 +245,11 @@ export const deriveCapabilitiesFromRoles = (canonicalRoles = [], { effectiveNatu
  * Retrieve the full company group hierarchy using a PostgreSQL recursive CTE.
  * Resolves ancestors, primary group, effective nature, equity flag, report classification, and capabilities.
  */
-export const getCompanyGroupsHierarchy = async (db, companyId, { includeInactive = false } = {}) => {
+export const getCompanyGroupsHierarchy = async (db, companyId, { includeInactive = false, branchId = null } = {}) => {
     if (!companyId) throw createServiceError('Company ID is required.', 400);
 
     const activeFilter = includeInactive ? '' : 'AND COALESCE(ag.is_active, TRUE) = TRUE';
+    const resolvedBranchId = branchId ? Number(branchId) : null;
 
     const { rows } = await db.query(`
         WITH RECURSIVE group_tree AS (
@@ -269,6 +270,7 @@ export const getCompanyGroupsHierarchy = async (db, companyId, { includeInactive
                 COALESCE(ag.net_balance_reporting, FALSE) AS effective_net_bal_calc
             FROM account_groups ag
             WHERE (ag.company_id = $1 OR ag.company_id IS NULL)
+              AND ($2::BIGINT IS NULL OR ag.branch_id IS NULL OR ag.branch_id = $2::BIGINT)
               AND ag.parent_group_id IS NULL
               ${activeFilter}
 
@@ -305,6 +307,7 @@ export const getCompanyGroupsHierarchy = async (db, companyId, { includeInactive
             FROM account_groups child
             INNER JOIN group_tree parent ON child.parent_group_id = parent.group_id
             WHERE (child.company_id = $1 OR child.company_id IS NULL)
+              AND ($2::BIGINT IS NULL OR child.branch_id IS NULL OR child.branch_id = $2::BIGINT)
               AND NOT (child.group_id = ANY(parent.path_ids))
               ${activeFilter.replaceAll('ag.', 'child.')}
         )
@@ -312,12 +315,12 @@ export const getCompanyGroupsHierarchy = async (db, companyId, { includeInactive
             gt.*,
             pag.group_name AS parent_group_name,
             pag.group_code AS parent_group_code,
-            (SELECT COUNT(*)::INT FROM ledgers l WHERE l.group_id = gt.group_id AND l.company_id = $1) AS total_ledgers,
-            (SELECT COUNT(*)::INT FROM account_groups cg WHERE cg.parent_group_id = gt.group_id AND (cg.company_id = $1 OR cg.company_id IS NULL) AND COALESCE(cg.is_active, TRUE) = TRUE) AS child_group_count
+            (SELECT COUNT(*)::INT FROM ledgers l WHERE l.group_id = gt.group_id AND l.company_id = $1 AND ($2::BIGINT IS NULL OR l.branch_id = $2::BIGINT)) AS total_ledgers,
+            (SELECT COUNT(*)::INT FROM account_groups cg WHERE cg.parent_group_id = gt.group_id AND (cg.company_id = $1 OR cg.company_id IS NULL) AND ($2::BIGINT IS NULL OR cg.branch_id IS NULL OR cg.branch_id = $2::BIGINT) AND COALESCE(cg.is_active, TRUE) = TRUE) AS child_group_count
         FROM group_tree gt
         LEFT JOIN account_groups pag ON pag.group_id = gt.parent_group_id
         ORDER BY gt.hierarchy_path ASC
-    `, [companyId]);
+    `, [companyId, resolvedBranchId]);
 
     const byId = new Map(rows.map((r) => [String(r.group_id), r]));
 
@@ -526,16 +529,22 @@ export const validateAndPrepareGroupInput = async (db, companyId, payload = {}, 
 
     const parentGroupId = isPrimary ? null : rawUnder;
 
-    // Duplicate name check (case-insensitive) within company
+    const rawBranchId = existingGroup
+        ? (existingGroup.branch_id ?? null)
+        : (payload.branch_id ? Number(payload.branch_id) : null);
+
+    // Duplicate name check (case-insensitive) within company + branch partition
     const dupCheck = await db.query(
         `SELECT group_id FROM account_groups
-         WHERE company_id = $1 AND LOWER(TRIM(group_name)) = LOWER($2)
+         WHERE company_id = $1
+           AND COALESCE(branch_id, 0::BIGINT) = COALESCE($4::BIGINT, 0::BIGINT)
+           AND LOWER(TRIM(group_name)) = LOWER($2)
            AND ($3::BIGINT IS NULL OR group_id <> $3::BIGINT)
          LIMIT 1`,
-        [companyId, groupName, existingGroup?.group_id || null]
+        [companyId, groupName, existingGroup?.group_id || null, rawBranchId]
     );
     if (dupCheck.rows.length > 0) {
-        throw createServiceError(`Accounting group "${groupName}" already exists in this company.`, 409);
+        throw createServiceError(`Accounting group "${groupName}" already exists in this branch.`, 409);
     }
 
     let resolvedNature;
@@ -562,7 +571,7 @@ export const validateAndPrepareGroupInput = async (db, companyId, payload = {}, 
         }
 
         const parentRes = await db.query(
-            `SELECT group_id, company_id, is_active FROM account_groups WHERE group_id = $1`,
+            `SELECT group_id, company_id, branch_id, is_active FROM account_groups WHERE group_id = $1`,
             [parentGroupId]
         );
         if (parentRes.rows.length === 0) {
@@ -571,6 +580,9 @@ export const validateAndPrepareGroupInput = async (db, companyId, payload = {}, 
         const parentRow = parentRes.rows[0];
         if (parentRow.company_id !== null && String(parentRow.company_id) !== String(companyId)) {
             throw createServiceError('Parent group does not belong to this company.', 403);
+        }
+        if (parentRow.branch_id !== null && String(parentRow.branch_id) !== String(rawBranchId || '')) {
+            throw createServiceError('Parent group belongs to another branch.', 403);
         }
         if (parentRow.is_active === false) {
             throw createServiceError('Cannot create or move a group under an inactive parent group.', 400);
@@ -617,19 +629,22 @@ export const validateAndPrepareGroupInput = async (db, companyId, payload = {}, 
 
     const codeDupCheck = await db.query(
         `SELECT group_id FROM account_groups
-         WHERE company_id = $1 AND UPPER(group_code) = UPPER($2)
+         WHERE company_id = $1
+           AND COALESCE(branch_id, 0::BIGINT) = COALESCE($4::BIGINT, 0::BIGINT)
+           AND UPPER(group_code) = UPPER($2)
            AND ($3::BIGINT IS NULL OR group_id <> $3::BIGINT)
          LIMIT 1`,
-        [companyId, effectiveCode, existingGroup?.group_id || null]
+        [companyId, effectiveCode, existingGroup?.group_id || null, rawBranchId]
     );
     if (codeDupCheck.rows.length > 0) {
-        throw createServiceError(`Group code "${effectiveCode}" already exists in this company.`, 409);
+        throw createServiceError(`Group code "${effectiveCode}" already exists in this branch.`, 409);
     }
 
     return {
         group_name: groupName,
         alias: payload.alias !== undefined ? (String(payload.alias || '').trim() || null) : existingGroup?.alias || null,
         group_code: effectiveCode,
+        branch_id: rawBranchId,
         parent_group_id: parentGroupId,
         nature: resolvedNature,
         is_equity_classification: isEquityClassification,

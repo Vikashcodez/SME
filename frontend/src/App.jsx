@@ -32,6 +32,7 @@ import QualityCheckManagement from './pages/Inventory/QualityCheckManagement';
 import ReworkManagement from './pages/Inventory/ReworkManagement';
 import FinishedGoodsInventory from './pages/Inventory/FinishedGoodsInventory';
 import ChartOfAccounts from './pages/Commercial/ChartOfAccounts';
+import GroupManagement from './pages/Commercial/GroupManagement';
 import SalesInvoiceManagement from './pages/Commercial/SalesInvoiceManagement';
 import ReceiptManagement from './pages/Commercial/ReceiptManagement';
 import TrialBalance from './pages/Commercial/TrialBalance';
@@ -469,6 +470,17 @@ const AppContent = () => {
       />
 
       <Route
+        path="/groups"
+        element={
+          <ProtectedRoute requiredRole="company_admin">
+            <CompanyAdminLayout>
+              <GroupManagement />
+            </CompanyAdminLayout>
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
         path="/tally-imports"
         element={
           <ProtectedRoute requiredRole="company_admin">
@@ -838,6 +850,17 @@ const AppContent = () => {
           <ProtectedRoute requiredRole="branch_admin">
             <BranchAdminLayout>
               <ManufacturingJournal />
+            </BranchAdminLayout>
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
+        path="/branch/groups"
+        element={
+          <ProtectedRoute requiredRole="branch_admin">
+            <BranchAdminLayout>
+              <GroupManagement />
             </BranchAdminLayout>
           </ProtectedRoute>
         }
