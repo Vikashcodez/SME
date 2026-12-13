@@ -19,6 +19,11 @@ import {
     recalculateLedgerBalanceCentral
 } from './AccountingBalanceService.js';
 import {
+    extractTallyExportDataset,
+    previewTallyXmlExport,
+    buildImportFinancialImpact
+} from './TallyExportPreviewService.js';
+import {
     decodeXmlBuffer,
     escapeXml,
     scanXmlDocument,
@@ -1297,7 +1302,14 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
         toDate = null,
         branchId = null,
         stockTargetTable = 'products',
+        importGroups = true,
+        importLedgers = true,
+        importClosingValuations = true,
+        importVouchers = true,
+        updateExistingLedgerOpening = false,
         autoCreateMissingLedgers = false,
+        allowClosedFy = false,
+        includeFinancialImpact = true,
         customMapping = null,
         mappingProfileId = null
     } = opts;
@@ -1899,6 +1911,26 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
         closingValuationPreview.filter((c) => c.action === 'EXISTS').length +
         voucherPreview.filter((v) => v.action === 'SKIP_EXISTING').length;
 
+    let financialImpact = null;
+    if (includeFinancialImpact && !parsed.format_info.requires_mapping) {
+        financialImpact = await buildImportFinancialImpact(db, companyId, {
+            branchId: targetBranchId,
+            fromDate,
+            toDate,
+            groupPreview,
+            ledgerPreview,
+            closingValuationPreview,
+            voucherPreview,
+            importGroups,
+            importLedgers,
+            importClosingValuations,
+            importVouchers,
+            updateExistingLedgerOpening,
+            autoCreateMissingLedgers,
+            allowClosedFy
+        });
+    }
+
     return {
         requested_module: moduleType,
         resolved_module: resolvedModule,
@@ -1966,7 +1998,8 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
             trial_balance_debit_total: tbDebitTotal,
             trial_balance_credit_total: tbCreditTotal,
             trial_balance_difference: +Math.abs(tbDebitTotal - tbCreditTotal).toFixed(2)
-        }
+        },
+        financial_impact: financialImpact
     };
 };
 
@@ -2250,6 +2283,7 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
         branchId,
         stockTargetTable,
         autoCreateMissingLedgers,
+        includeFinancialImpact: false,
         customMapping,
         mappingProfileId
     });
@@ -3130,56 +3164,144 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
  * GUIDs, hierarchy, opening balances, dated closing stock valuations, mailing/banking/tax details,
  * and voucher lines with bill/bank/cost-centre allocations for lossless round-trip interchange.
  */
-export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA', fromDate = null, toDate = null, branchId = null } = {}) => {
+export const exportTallyXmlWithMeta = async (db, companyId, {
+    moduleType = 'MASTER_DATA',
+    financialYearId = null,
+    fromDate = null,
+    toDate = null,
+    branchId = null,
+    includeOpeningBalances = true,
+    includeClosingValuations = true,
+    expectedSnapshotHash = null,
+    enforceValidation = false
+} = {}) => {
     if (!companyId) throw createServiceError('Company ID is required.', 400);
-    const resolvedBranchId = branchId ? Number(branchId) : null;
 
-    const compRes = await db.query(`SELECT company_name FROM companies WHERE company_id = $1 LIMIT 1`, [companyId]);
-    const companyName = compRes.rows[0]?.company_name || 'TectumSME Company';
+    const dataset = await extractTallyExportDataset(db, companyId, {
+        moduleType,
+        financialYearId,
+        fromDate,
+        toDate,
+        branchId,
+        includeOpeningBalances,
+        includeClosingValuations
+    });
+
+    if (expectedSnapshotHash && String(expectedSnapshotHash) !== String(dataset.snapshot_hash)) {
+        throw createServiceError(
+            'Export preview is stale because accounting data changed after preview generation. Please regenerate Export Preview before downloading.',
+            409,
+            { expected_snapshot_hash: expectedSnapshotHash, current_snapshot_hash: dataset.snapshot_hash }
+        );
+    }
+
+    let previewReport = null;
+    if (enforceValidation) {
+        previewReport = await previewTallyXmlExport(db, companyId, {
+            moduleType,
+            financialYearId,
+            fromDate,
+            toDate,
+            branchId,
+            includeOpeningBalances,
+            includeClosingValuations
+        });
+        if (!previewReport.validation.can_export) {
+            const firstErr = previewReport.validation.errors?.[0];
+            throw createServiceError(
+                firstErr ? `Export blocked: ${firstErr.title} — ${firstErr.message}` : 'Export blocked due to validation failures.',
+                422,
+                { validation: previewReport.validation }
+            );
+        }
+    }
+
+    const companyName = dataset.company?.company_name || 'TectumSME Company';
+    const resolvedBranchId = dataset.resolvedBranchId;
+
+    if (dataset.moduleType === 'TRIAL_BALANCE') {
+        const ledRes = await db.query(`
+            SELECT ledger_name, current_balance, current_balance_type
+            FROM ledgers
+            WHERE company_id = $1 AND is_active = TRUE AND COALESCE(is_reserved_system_account, FALSE) = FALSE
+              AND ($2::BIGINT IS NULL OR branch_id = $2::BIGINT)
+              AND current_balance <> 0
+            ORDER BY ledger_name ASC
+        `, [companyId, resolvedBranchId]);
+
+        const rowsXml = ledRes.rows.map((l) => {
+            const bal = parseFloat(l.current_balance || 0);
+            const dr = l.current_balance_type === 'DR' ? -bal : 0;
+            const cr = l.current_balance_type === 'CR' ? bal : 0;
+            return `
+    <DSPACCNAME>
+      <DSPDISPNAME>${escapeXml(l.ledger_name)}</DSPDISPNAME>
+    </DSPACCNAME>
+    <DSPACCINFO>
+      <DSPCLDRAMT><DSPCLDRAMTA>${dr ? dr.toFixed(2) : ''}</DSPCLDRAMTA></DSPCLDRAMT>
+      <DSPCLCRAMT><DSPCLCRAMTA>${cr ? cr.toFixed(2) : ''}</DSPCLCRAMTA></DSPCLCRAMT>
+    </DSPACCINFO>`;
+        }).join('');
+
+        return {
+            xml: `<ENVELOPE>
+  <HEADER><TALLYREQUEST>Export Data</TALLYREQUEST><TYPE>Report</TYPE><ID>Trial Balance</ID></HEADER>
+  <BODY>
+    <DESC><STATICVARIABLES><SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY></STATICVARIABLES></DESC>${rowsXml}
+  </BODY>
+</ENVELOPE>`,
+            dataset,
+            preview: previewReport
+        };
+    }
+
+    if (dataset.moduleType === 'BALANCE_SHEET' || dataset.moduleType === 'PROFIT_AND_LOSS') {
+        const grpBundle = await getRecursiveGroupBalances(db, companyId, {
+            fromDate: dataset.fromDate,
+            toDate: dataset.toDate,
+            branchId: resolvedBranchId
+        });
+        const primaries = (grpBundle.groups || []).filter((g) => g.parent_group_id === null);
+        const filtered = dataset.moduleType === 'BALANCE_SHEET'
+            ? primaries.filter((g) => ['ASSET', 'LIABILITY'].includes(g.effective_nature))
+            : primaries.filter((g) => ['INCOME', 'EXPENSE'].includes(g.effective_nature));
+
+        const rowsXml = filtered.map((g) => {
+            const signedDr = +(Number(g.closing_debit || 0) - Number(g.closing_credit || 0)).toFixed(2);
+            const amt = (-signedDr).toFixed(2);
+            if (dataset.moduleType === 'BALANCE_SHEET') {
+                return `
+    <BSNAME><DSPACCNAME><DSPDISPNAME>${escapeXml(g.group_name)}</DSPDISPNAME></DSPACCNAME></BSNAME>
+    <BSAMT><BSMAINAMT>${amt}</BSMAINAMT><BSSUBAMT></BSSUBAMT></BSAMT>`;
+            }
+            return `
+    <PLNAME><DSPACCNAME><DSPDISPNAME>${escapeXml(g.group_name)}</DSPDISPNAME></DSPACCNAME></PLNAME>
+    <PLAMT><PLSUBAMT>${amt}</PLSUBAMT><BSMAINAMT>${amt}</BSMAINAMT></PLAMT>`;
+        }).join('');
+
+        return {
+            xml: `<ENVELOPE>
+  <HEADER><TALLYREQUEST>Export Data</TALLYREQUEST><TYPE>Report</TYPE><ID>${dataset.moduleType === 'BALANCE_SHEET' ? 'Balance Sheet' : 'Profit &amp; Loss'}</ID></HEADER>
+  <BODY>
+    <DESC><STATICVARIABLES><SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY></STATICVARIABLES></DESC>${rowsXml}
+  </BODY>
+</ENVELOPE>`,
+            dataset,
+            preview: previewReport
+        };
+    }
 
     const tallyMessages = [];
 
-    if (['MASTER_DATA', 'AUTO_DETECT', 'UNIVERSAL_XML', 'COMBINED'].includes(moduleType)) {
-        const [groupsRes, ledgersRes, valuationsRes, productsRes] = await Promise.all([
-            db.query(`
-                SELECT ag.group_name, ag.alias, ag.tally_guid, pg.group_name AS parent_name, ag.is_sub_ledger, ag.affects_gross_profit, ag.net_balance_reporting
-                FROM account_groups ag
-                LEFT JOIN account_groups pg ON pg.group_id = ag.parent_group_id
-                WHERE ag.company_id = $1 AND ag.is_active = TRUE
-                  AND ($2::BIGINT IS NULL OR ag.branch_id IS NULL OR ag.branch_id = $2::BIGINT)
-                ORDER BY ag.parent_group_id NULLS FIRST, ag.group_name ASC
-            `, [companyId, resolvedBranchId]),
-            db.query(`
-                SELECT l.ledger_id, l.ledger_name, l.alias, l.tally_guid, ag.group_name AS parent_name,
-                       l.opening_balance, l.opening_balance_type, l.starting_from, l.opening_balance_date,
-                       l.maintain_bill_by_bill, l.is_cost_centres_applicable, l.tax_type,
-                       l.mailing_details, l.banking_details, l.tax_details
-                FROM ledgers l
-                LEFT JOIN account_groups ag ON ag.group_id = l.group_id
-                WHERE l.company_id = $1 AND l.is_active = TRUE AND COALESCE(l.is_reserved_system_account, FALSE) = FALSE
-                  AND ($2::BIGINT IS NULL OR l.branch_id = $2::BIGINT)
-                ORDER BY l.ledger_name ASC
-            `, [companyId, resolvedBranchId]),
-            db.query(`
-                SELECT ledger_id, TO_CHAR(valuation_date, 'YYYYMMDD') AS tally_date, amount, balance_type
-                FROM ledger_closing_valuations
-                WHERE company_id = $1 AND is_active = TRUE
-                  AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)
-                ORDER BY ledger_id ASC, valuation_date ASC
-            `, [companyId, resolvedBranchId]),
-            db.query(`
-                SELECT product_name, category, unit_of_measure, hsn_code, gst_rate, selling_price, tally_guid
-                FROM products WHERE company_id = $1 AND is_active = TRUE AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT) ORDER BY product_name ASC
-            `, [companyId, resolvedBranchId])
-        ]);
-
+    if (dataset.exportsMasters) {
         const valsByLedger = new Map();
-        for (const v of valuationsRes.rows) {
-            if (!valsByLedger.has(String(v.ledger_id))) valsByLedger.set(String(v.ledger_id), []);
-            valsByLedger.get(String(v.ledger_id)).push(v);
+        for (const v of dataset.exportValuations) {
+            const lid = String(v.ledger_id);
+            if (!valsByLedger.has(lid)) valsByLedger.set(lid, []);
+            valsByLedger.get(lid).push(v);
         }
 
-        for (const g of groupsRes.rows) {
+        for (const g of dataset.exportGroups) {
             const parentTag = g.parent_name ? escapeXml(g.parent_name) : '&#4; Primary';
             tallyMessages.push(`
     <TALLYMESSAGE xmlns:UDF="TallyUDF">
@@ -3194,14 +3316,13 @@ export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA'
     </TALLYMESSAGE>`);
         }
 
-        for (const l of ledgersRes.rows) {
-            const opVal = parseFloat(l.opening_balance || 0);
-            const signedTallyOp = opVal === 0 ? 0 : (l.opening_balance_type === 'DR' ? -opVal : opVal);
+        for (const l of dataset.exportLedgers) {
+            const opVal = dataset.includeOpeningBalances ? parseFloat(l.effective_opening_balance || 0) : 0;
+            const signedTallyOp = opVal === 0 ? 0 : (l.effective_opening_type === 'DR' ? -opVal : opVal);
             const mail = l.mailing_details || {};
             const bank = l.banking_details || {};
             const tax = l.tax_details || {};
-            const startDate = l.starting_from || l.opening_balance_date;
-            const startDateStr = startDate ? String(startDate).slice(0, 10).replace(/-/g, '') : '';
+            const startDateStr = l.tally_effective_date || '';
 
             const closingValsXml = (valsByLedger.get(String(l.ledger_id)) || []).map((cv) => {
                 const cvAmt = parseFloat(cv.amount || 0);
@@ -3237,7 +3358,7 @@ export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA'
     </TALLYMESSAGE>`);
         }
 
-        for (const p of productsRes.rows) {
+        for (const p of dataset.exportProducts) {
             tallyMessages.push(`
     <TALLYMESSAGE xmlns:UDF="TallyUDF">
       <STOCKITEM NAME="${escapeXml(p.product_name)}" ACTION="Create">
@@ -3253,68 +3374,12 @@ export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA'
         }
     }
 
-    if (['DAY_BOOK', 'AUTO_DETECT', 'UNIVERSAL_XML', 'COMBINED'].includes(moduleType)) {
-        const vParams = [companyId];
-        let dateFilter = '';
-        if (resolvedBranchId) {
-            vParams.push(resolvedBranchId);
-            dateFilter += ` AND v.branch_id = $${vParams.length}::BIGINT`;
-        }
-        if (fromDate) {
-            vParams.push(fromDate);
-            dateFilter += ` AND v.voucher_date >= $${vParams.length}::DATE`;
-        }
-        if (toDate) {
-            vParams.push(toDate);
-            dateFilter += ` AND v.voucher_date <= $${vParams.length}::DATE`;
-        }
-
-        const vRes = await db.query(`
-            SELECT
-                v.voucher_id, v.voucher_number, TO_CHAR(v.voucher_date, 'YYYYMMDD') AS tally_date,
-                TO_CHAR(COALESCE(v.effective_date, v.voucher_date), 'YYYYMMDD') AS tally_eff_date,
-                v.narration, v.reference_number, TO_CHAR(v.reference_date, 'YYYYMMDD') AS tally_ref_date,
-                v.tally_guid, vt.voucher_type_name,
-                json_agg(
-                    json_build_object(
-                        'line_id', vl.line_id,
-                        'ledger_name', l.ledger_name,
-                        'debit_amount', vl.debit_amount,
-                        'credit_amount', vl.credit_amount,
-                        'bank_allocations', vl.bank_allocations,
-                        'cost_centre_allocations', vl.cost_centre_allocations
-                    ) ORDER BY vl.line_number ASC
-                ) AS lines
-            FROM vouchers v
-            JOIN voucher_types vt ON vt.voucher_type_id = v.voucher_type_id
-            JOIN voucher_lines vl ON vl.voucher_id = v.voucher_id
-            JOIN ledgers l ON l.ledger_id = vl.ledger_id
-            WHERE v.company_id = $1 AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
-              ${dateFilter}
-            GROUP BY v.voucher_id, vt.voucher_type_name
-            ORDER BY v.voucher_date ASC, v.voucher_id ASC
-        `, vParams);
-
-        const vIds = vRes.rows.map((r) => r.voucher_id);
-        const billsByLine = new Map();
-        if (vIds.length > 0) {
-            const billRes = await db.query(`
-                SELECT ba.voucher_line_id, ba.reference_type, ba.bill_reference_no, ba.amount, ba.dr_cr
-                FROM bill_allocations ba
-                JOIN voucher_lines vl ON vl.line_id = ba.voucher_line_id
-                WHERE vl.voucher_id = ANY($1::BIGINT[])
-            `, [vIds]);
-            for (const b of billRes.rows) {
-                if (!billsByLine.has(String(b.voucher_line_id))) billsByLine.set(String(b.voucher_line_id), []);
-                billsByLine.get(String(b.voucher_line_id)).push(b);
-            }
-        }
-
-        for (const v of vRes.rows) {
+    if (dataset.exportsTransactions) {
+        for (const v of dataset.exportVouchers) {
             const entriesXml = (v.lines || []).map((line) => {
                 const isDr = parseFloat(line.debit_amount || 0) > 0;
                 const amt = isDr ? -parseFloat(line.debit_amount) : parseFloat(line.credit_amount);
-                const bills = billsByLine.get(String(line.line_id)) || [];
+                const bills = dataset.billsByLine.get(String(line.line_id)) || [];
                 const billsXml = bills.map((b) => {
                     const bSigned = b.dr_cr === 'DR' ? -Number(b.amount) : Number(b.amount);
                     return `
@@ -3358,70 +3423,14 @@ export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA'
         }
     }
 
-    if (moduleType === 'TRIAL_BALANCE') {
-        const ledRes = await db.query(`
-            SELECT ledger_name, current_balance, current_balance_type
-            FROM ledgers
-            WHERE company_id = $1 AND is_active = TRUE AND COALESCE(is_reserved_system_account, FALSE) = FALSE
-              AND ($2::BIGINT IS NULL OR branch_id = $2::BIGINT)
-              AND current_balance <> 0
-            ORDER BY ledger_name ASC
-        `, [companyId, resolvedBranchId]);
+    const reportId = dataset.moduleType === 'DAY_BOOK'
+        ? 'All Vouchers'
+        : (dataset.exportsTransactions ? 'All Masters and Vouchers' : 'All Masters');
+    const svFrom = dataset.fromDate ? `<SVFROMDATE>${String(dataset.fromDate).replace(/-/g, '')}</SVFROMDATE>` : '';
+    const svTo = dataset.toDate ? `<SVTODATE>${String(dataset.toDate).replace(/-/g, '')}</SVTODATE>` : '';
 
-        const rowsXml = ledRes.rows.map((l) => {
-            const bal = parseFloat(l.current_balance || 0);
-            const dr = l.current_balance_type === 'DR' ? -bal : 0;
-            const cr = l.current_balance_type === 'CR' ? bal : 0;
-            return `
-    <DSPACCNAME>
-      <DSPDISPNAME>${escapeXml(l.ledger_name)}</DSPDISPNAME>
-    </DSPACCNAME>
-    <DSPACCINFO>
-      <DSPCLDRAMT><DSPCLDRAMTA>${dr ? dr.toFixed(2) : ''}</DSPCLDRAMTA></DSPCLDRAMT>
-      <DSPCLCRAMT><DSPCLCRAMTA>${cr ? cr.toFixed(2) : ''}</DSPCLCRAMTA></DSPCLCRAMT>
-    </DSPACCINFO>`;
-        }).join('');
-
-        return `<ENVELOPE>
-  <HEADER><TALLYREQUEST>Export Data</TALLYREQUEST><TYPE>Report</TYPE><ID>Trial Balance</ID></HEADER>
-  <BODY>
-    <DESC><STATICVARIABLES><SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY></STATICVARIABLES></DESC>${rowsXml}
-  </BODY>
-</ENVELOPE>`;
-    }
-
-    if (moduleType === 'BALANCE_SHEET' || moduleType === 'PROFIT_AND_LOSS') {
-        const grpBundle = await getRecursiveGroupBalances(db, companyId, { fromDate, toDate, branchId: resolvedBranchId });
-        const primaries = (grpBundle.groups || []).filter((g) => g.parent_group_id === null);
-        const filtered = moduleType === 'BALANCE_SHEET'
-            ? primaries.filter((g) => ['ASSET', 'LIABILITY'].includes(g.effective_nature))
-            : primaries.filter((g) => ['INCOME', 'EXPENSE'].includes(g.effective_nature));
-
-        const rowsXml = filtered.map((g) => {
-            const signedDr = +(Number(g.closing_debit || 0) - Number(g.closing_credit || 0)).toFixed(2);
-            const amt = (-signedDr).toFixed(2);
-            if (moduleType === 'BALANCE_SHEET') {
-                return `
-    <BSNAME><DSPACCNAME><DSPDISPNAME>${escapeXml(g.group_name)}</DSPDISPNAME></DSPACCNAME></BSNAME>
-    <BSAMT><BSMAINAMT>${amt}</BSMAINAMT><BSSUBAMT></BSSUBAMT></BSAMT>`;
-            }
-            return `
-    <PLNAME><DSPACCNAME><DSPDISPNAME>${escapeXml(g.group_name)}</DSPDISPNAME></DSPACCNAME></PLNAME>
-    <PLAMT><PLSUBAMT>${amt}</PLSUBAMT><BSMAINAMT>${amt}</BSMAINAMT></PLAMT>`;
-        }).join('');
-
-        return `<ENVELOPE>
-  <HEADER><TALLYREQUEST>Export Data</TALLYREQUEST><TYPE>Report</TYPE><ID>${moduleType === 'BALANCE_SHEET' ? 'Balance Sheet' : 'Profit &amp; Loss'}</ID></HEADER>
-  <BODY>
-    <DESC><STATICVARIABLES><SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY></STATICVARIABLES></DESC>${rowsXml}
-  </BODY>
-</ENVELOPE>`;
-    }
-
-    const reportId = moduleType === 'DAY_BOOK' ? 'All Vouchers' : 'All Masters';
-    const svFrom = fromDate ? `<SVFROMDATE>${String(fromDate).replace(/-/g, '')}</SVFROMDATE>` : '';
-    const svTo = toDate ? `<SVTODATE>${String(toDate).replace(/-/g, '')}</SVTODATE>` : '';
-    return `<ENVELOPE>
+    return {
+        xml: `<ENVELOPE>
   <HEADER>
     <TALLYREQUEST>Import Data</TALLYREQUEST>
   </HEADER>
@@ -3437,5 +3446,13 @@ export const exportTallyXml = async (db, companyId, { moduleType = 'MASTER_DATA'
       </REQUESTDATA>
     </IMPORTDATA>
   </BODY>
-</ENVELOPE>`;
+</ENVELOPE>`,
+        dataset,
+        preview: previewReport
+    };
+};
+
+export const exportTallyXml = async (db, companyId, options = {}) => {
+    const result = await exportTallyXmlWithMeta(db, companyId, options);
+    return result.xml;
 };

@@ -8,10 +8,17 @@ export const GATEWAY_GROUPS = ['Masters', 'Transactions', 'Reports'];
 export const getAuthorizedCommands = (roleKey) => {
   if (roleKey === 'super_admin') {
     return [
-      { id: 'sa-gw', key: 'Alt+H', label: 'Gateway Workspace', path: '/dashboard', group: 'Gateway', gatewayGroup: null, primary: false, icon: 'LayoutDashboard' },
-      { id: 'sa-comp', key: 'C', label: 'Companies Directory', path: '/companies', group: 'Masters', gatewayGroup: 'Masters', primary: true, icon: 'Building2', keywords: 'companies tenants organizations' },
-      { id: 'sa-dash', key: 'H', label: 'Platform Overview', path: '/dashboard?view=overview', group: 'Reports', gatewayGroup: 'Reports', primary: true, icon: 'LayoutDashboard', keywords: 'dashboard analytics kpi overview' },
-      { id: 'sa-imp', key: 'I', label: 'Data Import / Export', path: '/super-admin/data-import-export', group: 'Reports', gatewayGroup: 'Reports', primary: true, icon: 'FileSpreadsheet', keywords: 'excel bulk import export' }
+      { id: 'sa-gw', key: 'Alt+H', label: 'Company Overview', path: '/dashboard', group: 'Platform Control', gatewayGroup: null, primary: false, icon: 'LayoutDashboard' },
+      { id: 'sa-dash', key: 'H', label: 'Company Overview', path: '/dashboard', group: 'Platform Control', gatewayGroup: 'Reports', primary: true, icon: 'LayoutDashboard', keywords: 'companies dashboard analytics overview' },
+      { id: 'sa-comp', key: 'C', label: 'Add Company', path: '/companies', group: 'Platform Control', gatewayGroup: 'Masters', primary: true, icon: 'Building2', keywords: 'add create company directory tenants' }
+    ];
+  }
+
+  if (roleKey === 'company_admin') {
+    return [
+      { id: 'ca-gw', key: 'Alt+H', label: 'Company Dashboard', path: '/company-dashboard', group: 'Company Control', gatewayGroup: null, primary: false, icon: 'LayoutDashboard' },
+      { id: 'ca-dash', key: 'H', label: 'Company Dashboard', path: '/company-dashboard', group: 'Company Control', gatewayGroup: 'Reports', primary: true, icon: 'LayoutDashboard', keywords: 'company dashboard branches summary admins' },
+      { id: 'ca-branch', key: 'B', label: 'Add Branch', path: '/branch', group: 'Company Control', gatewayGroup: 'Masters', primary: true, icon: 'Building2', keywords: 'add create branch admin management' }
     ];
   }
 
@@ -24,8 +31,8 @@ export const getAuthorizedCommands = (roleKey) => {
   }
 
   const isBranch = roleKey === 'branch_admin';
-  const prefix = isBranch ? '/branch' : '';
-  const gatewayHomePath = isBranch ? '/branch-dashboard' : '/company-dashboard';
+  const prefix = '/branch';
+  const gatewayHomePath = '/branch-dashboard';
 
   const items = [
     // Gateway & Overview
@@ -597,33 +604,22 @@ export const buildGatewaySections = (commands = []) => {
     return cmd ? { ...cmd, label } : null;
   };
 
-  // Super Admin
+  // Super Admin: Strictly 2 items
   if (byId.has('sa-comp')) {
     return [
       {
-        groupName: 'Platform Menus',
-        entries: [
-          {
-            type: 'parent',
-            id: 'parent-sa-masters',
-            label: 'Master Data',
-            digit: '1',
-            key: 'Alt+1',
-            icon: 'Database',
-            keywords: 'companies tenants directory organizations',
-            children: pick(['sa-comp'])
-          },
-          {
-            type: 'parent',
-            id: 'parent-sa-reports',
-            label: 'Reports & Data',
-            digit: '2',
-            key: 'Alt+2',
-            icon: 'BarChart3',
-            keywords: 'overview dashboard analytics excel import export',
-            children: pick(['sa-dash', 'sa-imp'])
-          }
-        ].filter((p) => p.children.length > 0)
+        groupName: 'Platform Control',
+        entries: pick(['sa-dash', 'sa-comp']).map((item) => ({ type: 'item', item }))
+      }
+    ];
+  }
+
+  // Company Admin: Strictly 2 items
+  if (byId.has('ca-dash')) {
+    return [
+      {
+        groupName: 'Company Control',
+        entries: pick(['ca-dash', 'ca-branch']).map((item) => ({ type: 'item', item }))
       }
     ];
   }
@@ -837,7 +833,10 @@ export const getQuickAccessItems = (commands = []) => {
   const byId = new Map(commands.map((c) => [c.id, c]));
 
   if (byId.has('sa-comp')) {
-    return ['sa-comp', 'sa-dash', 'sa-imp'].map((id) => byId.get(id)).filter(Boolean);
+    return ['sa-dash', 'sa-comp'].map((id) => byId.get(id)).filter(Boolean);
+  }
+  if (byId.has('ca-dash')) {
+    return ['ca-dash', 'ca-branch'].map((id) => byId.get(id)).filter(Boolean);
   }
   if (byId.has('emp-dash')) {
     return ['emp-dash', 'emp-comp'].map((id) => byId.get(id)).filter(Boolean);

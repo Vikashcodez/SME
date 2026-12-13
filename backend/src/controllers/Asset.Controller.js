@@ -305,10 +305,12 @@ export const getAssetById = async (req, res) => {
     }
 };
 
-// 4. Update Asset
+// 4. Update Asset (strictly company + branch scoped)
 export const updateAsset = async (req, res) => {
     try {
         const { asset_id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const scopedBranchId = req.scopeBranchId || req.user?.branch_id || null;
         const {
             branch_id,
             department_id,
@@ -335,7 +337,13 @@ export const updateAsset = async (req, res) => {
 
         const updatedBy = req.user?.employee_id || null;
 
-        const check = await pool.query('SELECT * FROM assets WHERE asset_id = $1', [asset_id]);
+        const checkParams = [asset_id, companyId];
+        let checkSql = 'SELECT * FROM assets WHERE asset_id = $1 AND company_id = $2';
+        if (scopedBranchId) {
+            checkParams.push(Number(scopedBranchId));
+            checkSql += ` AND (branch_id IS NULL OR branch_id = $${checkParams.length})`;
+        }
+        const check = await pool.query(checkSql, checkParams);
         if (check.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Asset not found' });
         }
@@ -352,7 +360,7 @@ export const updateAsset = async (req, res) => {
             }
         };
 
-        addField('branch_id', branch_id !== undefined ? (branch_id || null) : undefined);
+        addField('branch_id', scopedBranchId ? Number(scopedBranchId) : (branch_id !== undefined ? (branch_id || null) : undefined));
         addField('department_id', department_id !== undefined ? (department_id || null) : undefined);
         addField('assigned_employee_id', assigned_employee_id !== undefined ? (assigned_employee_id || null) : undefined);
         addField('vendor_id', vendor_id !== undefined ? (vendor_id || null) : undefined);
@@ -380,11 +388,11 @@ export const updateAsset = async (req, res) => {
 
         updateFields.push(`updated_at = CURRENT_TIMESTAMP`);
 
-        values.push(asset_id);
+        values.push(asset_id, companyId);
         const query = `
             UPDATE assets
             SET ${updateFields.join(', ')}
-            WHERE asset_id = $${counter}
+            WHERE asset_id = $${counter} AND company_id = $${counter + 1}
             RETURNING *
         `;
 
@@ -405,19 +413,27 @@ export const updateAsset = async (req, res) => {
     }
 };
 
-// 5. Soft delete asset
+// 5. Soft delete asset (strictly company + branch scoped)
 export const softDeleteAsset = async (req, res) => {
     try {
         const { asset_id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const scopedBranchId = req.scopeBranchId || req.user?.branch_id || null;
+        const params = [asset_id, companyId];
+        let scopeSql = 'WHERE asset_id = $1 AND company_id = $2';
+        if (scopedBranchId) {
+            params.push(Number(scopedBranchId));
+            scopeSql += ` AND (branch_id IS NULL OR branch_id = $${params.length})`;
+        }
 
         const query = `
             UPDATE assets
             SET is_active = false, asset_status = 'Disposed / Scrapped', updated_at = CURRENT_TIMESTAMP
-            WHERE asset_id = $1
+            ${scopeSql}
             RETURNING *
         `;
 
-        const result = await pool.query(query, [asset_id]);
+        const result = await pool.query(query, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Asset not found' });

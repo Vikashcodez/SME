@@ -254,11 +254,20 @@ export const getProductInventorySummary = async (req, res) => {
     }
 };
 
-// 4. Update Inventory batch (e.g. reserve stock, change location)
+// 4. Update Inventory batch (strictly company + branch scoped)
 export const updateProductInventoryBatch = async (req, res) => {
     try {
         const { id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.user?.branch_id || null;
         const { warehouse_location, reserved_quantity, status } = req.body;
+
+        const params = [warehouse_location, reserved_quantity, status, id, companyId];
+        let scopeSql = 'WHERE id = $4 AND company_id = $5';
+        if (branchId) {
+            params.push(Number(branchId));
+            scopeSql += ` AND branch_id = $${params.length}`;
+        }
 
         const updateRes = await pool.query(`
             UPDATE product_inventory SET
@@ -266,9 +275,9 @@ export const updateProductInventoryBatch = async (req, res) => {
                 reserved_quantity = COALESCE($2, reserved_quantity),
                 status = COALESCE($3, status),
                 updated_at = CURRENT_TIMESTAMP
-            WHERE id = $4
+            ${scopeSql}
             RETURNING *
-        `, [warehouse_location, reserved_quantity, status, id]);
+        `, params);
 
         if (updateRes.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Batch not found in product inventory' });

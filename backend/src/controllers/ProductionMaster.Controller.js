@@ -386,6 +386,20 @@ export const updateProductionMaster = async (req, res) => {
             hoursVal = Math.floor((timeMins % 1440) / 60);
         }
 
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.user?.branch_id || null;
+        const updateParams = [
+            name, output_quantity, output_unit, workforce_count,
+            daysVal, hoursVal, timeMins, timeMins, 'Minutes',
+            labor_cost, overhead_cost,
+            other_expense, status, effective_from, id, companyId
+        ];
+        let scopeSql = 'WHERE id = $15 AND company_id = $16';
+        if (branchId) {
+            updateParams.push(Number(branchId));
+            scopeSql += ` AND (branch_id IS NULL OR branch_id = $${updateParams.length})`;
+        }
+
         const updateMasterQuery = `
             UPDATE production_masters SET
                 name = COALESCE($1, name),
@@ -403,16 +417,11 @@ export const updateProductionMaster = async (req, res) => {
                 status = COALESCE($13, status),
                 effective_from = COALESCE($14, effective_from),
                 updated_at = CURRENT_TIMESTAMP
-            WHERE id = $15
+            ${scopeSql}
             RETURNING *
         `;
 
-        const masterRes = await client.query(updateMasterQuery, [
-            name, output_quantity, output_unit, workforce_count,
-            daysVal, hoursVal, timeMins, timeMins, 'Minutes',
-            labor_cost, overhead_cost,
-            other_expense, status, effective_from, id
-        ]);
+        const masterRes = await client.query(updateMasterQuery, updateParams);
 
         if (masterRes.rows.length === 0) {
             await client.query('ROLLBACK');

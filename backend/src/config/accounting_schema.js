@@ -1517,7 +1517,132 @@ export const initAccountingSchema = async (dbPool) => {
                 ON xml_external_identifiers(company_id, entity_type, composite_hash) WHERE composite_hash IS NOT NULL;
             CREATE UNIQUE INDEX IF NOT EXISTS uq_xml_ext_entity_internal
                 ON xml_external_identifiers(company_id, (COALESCE(branch_id, 0::BIGINT)), entity_type, internal_id, source_system);
+
+            CREATE TABLE IF NOT EXISTS tally_xml_exports (
+                export_id BIGSERIAL PRIMARY KEY,
+                company_id BIGINT NOT NULL REFERENCES companies(company_id) ON DELETE CASCADE,
+                branch_id BIGINT REFERENCES branches(branch_id) ON DELETE SET NULL,
+                financial_year_id BIGINT REFERENCES financial_years(financial_year_id) ON DELETE SET NULL,
+                financial_year_label VARCHAR(40),
+                export_type VARCHAR(40) NOT NULL CHECK (export_type IN (
+                    'MASTER_DATA', 'DAY_BOOK', 'COMBINED', 'AUTO_DETECT', 'UNIVERSAL_XML',
+                    'TRIAL_BALANCE', 'BALANCE_SHEET', 'PROFIT_AND_LOSS'
+                )),
+                download_target VARCHAR(30) NOT NULL DEFAULT 'SINGLE' CHECK (download_target IN (
+                    'MASTER_XML', 'TRANSACTION_XML', 'COMBINED_XML', 'BOTH_BUNDLE', 'SINGLE'
+                )),
+                from_date DATE,
+                to_date DATE,
+                include_opening_balances BOOLEAN NOT NULL DEFAULT TRUE,
+                include_closing_valuations BOOLEAN NOT NULL DEFAULT TRUE,
+                master_count INTEGER NOT NULL DEFAULT 0,
+                master_breakdown JSONB NOT NULL DEFAULT '{}'::jsonb,
+                voucher_count INTEGER NOT NULL DEFAULT 0,
+                financial_totals JSONB NOT NULL DEFAULT '{}'::jsonb,
+                validation_status VARCHAR(20) NOT NULL DEFAULT 'PASSED' CHECK (validation_status IN ('PASSED', 'PASSED_WITH_WARNINGS', 'FAILED')),
+                validation_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+                snapshot_hash VARCHAR(64) NOT NULL,
+                exported_by BIGINT REFERENCES employees(employee_id) ON DELETE SET NULL,
+                exported_by_name VARCHAR(150),
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_tally_xml_exports_company
+                ON tally_xml_exports(company_id, branch_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_tally_xml_exports_hash
+                ON tally_xml_exports(company_id, snapshot_hash);
         `);
+
+        // =========================================================================
+        // 12B. AUTHENTICATION, RBAC, ACTIVE STATUS, SESSIONS & TENANT INTEGRITY
+        // =========================================================================
+        await client.query(`
+            ALTER TABLE companies ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+            ALTER TABLE companies ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+
+            ALTER TABLE branches ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+            ALTER TABLE branches ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_branches_company_branch
+                ON branches(company_id, branch_id);
+
+            ALTER TABLE employees ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+            ALTER TABLE employees ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+            ALTER TABLE employees ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;
+            CREATE INDEX IF NOT EXISTS idx_employees_company_branch
+                ON employees(company_id, branch_id);
+
+            CREATE TABLE IF NOT EXISTS user_sessions (
+                session_id VARCHAR(80) PRIMARY KEY,
+                user_type VARCHAR(20) NOT NULL CHECK (user_type IN ('SUPER_ADMIN', 'EMPLOYEE')),
+                employee_id BIGINT REFERENCES employees(employee_id) ON DELETE CASCADE,
+                email VARCHAR(255) NOT NULL,
+                canonical_role VARCHAR(30) NOT NULL,
+                company_id BIGINT REFERENCES companies(company_id) ON DELETE CASCADE,
+                branch_id BIGINT REFERENCES branches(branch_id) ON DELETE CASCADE,
+                is_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+                revoked_at TIMESTAMP WITH TIME ZONE,
+                revoked_reason VARCHAR(120),
+                expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                last_seen_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_sessions_emp_active
+                ON user_sessions(employee_id, is_revoked) WHERE is_revoked = FALSE;
+            CREATE INDEX IF NOT EXISTS idx_user_sessions_expires
+                ON user_sessions(expires_at);
+
+            CREATE OR REPLACE FUNCTION validate_operational_branch_company()
+            RETURNS TRIGGER AS $body$
+            DECLARE
+                v_branch_company BIGINT;
+            BEGIN
+                IF NEW.branch_id IS NOT NULL THEN
+                    SELECT company_id INTO v_branch_company
+                    FROM branches
+                    WHERE branch_id = NEW.branch_id;
+
+                    IF v_branch_company IS NULL OR NEW.company_id IS NULL OR v_branch_company <> NEW.company_id THEN
+                        RAISE EXCEPTION 'Cross-company branch assignment is prohibited: branch % does not belong to company %.',
+                            NEW.branch_id, NEW.company_id;
+                    END IF;
+                END IF;
+                RETURN NEW;
+            END;
+            $body$ LANGUAGE plpgsql;
+
+            CREATE OR REPLACE FUNCTION validate_employee_role_integrity()
+            RETURNS TRIGGER AS $body$
+            BEGIN
+                IF COALESCE(NEW.is_company_admin, FALSE) = TRUE AND COALESCE(NEW.is_baranch_admin, FALSE) = TRUE THEN
+                    RAISE EXCEPTION 'An employee cannot hold both Company Admin and Branch Admin roles simultaneously.';
+                END IF;
+                IF COALESCE(NEW.is_baranch_admin, FALSE) = TRUE AND NEW.branch_id IS NULL THEN
+                    RAISE EXCEPTION 'A Branch Admin must be assigned to a specific branch.';
+                END IF;
+                RETURN NEW;
+            END;
+            $body$ LANGUAGE plpgsql;
+
+            DROP TRIGGER IF EXISTS trg_validate_employee_role_integrity ON employees;
+            CREATE TRIGGER trg_validate_employee_role_integrity
+                BEFORE INSERT OR UPDATE ON employees
+                FOR EACH ROW EXECUTE FUNCTION validate_employee_role_integrity();
+        `);
+
+        const branchScopedTables = [
+            'employees', 'roles', 'departments', 'vendors', 'raw_materials',
+            'raw_material_inventory', 'assets', 'raw_material_stock_movements',
+            'products', 'services', 'sales_invoices', 'purchase_invoices',
+            'grns', 'production_orders', 'quotations', 'sales_orders',
+            'credit_notes', 'debit_notes', 'delivery_notes', 'tally_xml_exports'
+        ];
+        for (const tbl of branchScopedTables) {
+            await client.query(`
+                DROP TRIGGER IF EXISTS trg_${tbl}_branch_company ON ${tbl};
+                CREATE TRIGGER trg_${tbl}_branch_company
+                    BEFORE INSERT OR UPDATE ON ${tbl}
+                    FOR EACH ROW EXECUTE FUNCTION validate_operational_branch_company();
+            `);
+        }
 
         // =========================================================================
         // 13. SEEDING STANDARD CHART OF ACCOUNTS & SYSTEM VOUCHER TYPES

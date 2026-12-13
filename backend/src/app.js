@@ -1,8 +1,9 @@
 import express from 'express';
 import cors from 'cors';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { config } from './config/env.js';
-import { authenticate, enforceTenantScope } from './middleware/auth.js';
+import { authenticate, enforceTenantScope, requireRoles, CANONICAL_ROLES } from './middleware/auth.js';
 import { testConnection, createTables } from './config/database.js';
 import authRoutes from './routes/auth.Routes.js';
 import companyRoutes from './routes/company.Routes.js';
@@ -44,33 +45,36 @@ app.use('/uploads', express.static(path.resolve(process.cwd(), 'uploads')));
 // Routes
 app.use('/api/auth', authRoutes);
 app.use('/api', authenticate, enforceTenantScope);
+
+const branchAdminOnly = requireRoles(CANONICAL_ROLES.BRANCH_ADMIN);
+
 app.use('/api/companies', companyRoutes);
-app.use('/api/branches', BranchRouter); 
-app.use('/api/roles', RolesRouter);
-app.use('/api/departments', departmentRouter);
-app.use('/api/employees', employeesRouter);
-app.use('/api/vendors', vendorRouter);
-app.use('/api/raw-materials', rawMaterialRouter);
-app.use('/api/raw-material-inventory', rawMaterialInventoryRouter);
-app.use('/api/assets', assetRouter);
-app.use('/api/products', productRouter);
-app.use('/api/services', serviceRouter);
+app.use('/api/branches', BranchRouter);
+app.use('/api/roles', branchAdminOnly, RolesRouter);
+app.use('/api/departments', branchAdminOnly, departmentRouter);
+app.use('/api/employees', branchAdminOnly, employeesRouter);
+app.use('/api/vendors', branchAdminOnly, vendorRouter);
+app.use('/api/raw-materials', branchAdminOnly, rawMaterialRouter);
+app.use('/api/raw-material-inventory', branchAdminOnly, rawMaterialInventoryRouter);
+app.use('/api/assets', branchAdminOnly, assetRouter);
+app.use('/api/products', branchAdminOnly, productRouter);
+app.use('/api/services', branchAdminOnly, serviceRouter);
 app.use('/api/hsn', hsnRouter);
-app.use('/api/production', productionRouter);
-app.use('/api/categories', categoryRouter);
-app.use('/api/grn', grnRouter);
-app.use('/api/production-masters', productionMasterRouter);
-app.use('/api/production-orders', productionOrderRouter);
-app.use('/api/quality-checks', qualityCheckRouter);
-app.use('/api/product-inventory', productInventoryRouter);
-app.use('/api/customers', customerRouter);
-app.use('/api/accounting', accountingRouter);
-app.use('/api/sales', salesRouter);
-app.use('/api/purchases', purchaseRouter);
-app.use('/api/manufacturing-accounting', manufacturingAccountingRouter);
+app.use('/api/production', branchAdminOnly, productionRouter);
+app.use('/api/categories', branchAdminOnly, categoryRouter);
+app.use('/api/grn', branchAdminOnly, grnRouter);
+app.use('/api/production-masters', branchAdminOnly, productionMasterRouter);
+app.use('/api/production-orders', branchAdminOnly, productionOrderRouter);
+app.use('/api/quality-checks', branchAdminOnly, qualityCheckRouter);
+app.use('/api/product-inventory', branchAdminOnly, productInventoryRouter);
+app.use('/api/customers', branchAdminOnly, customerRouter);
+app.use('/api/accounting', branchAdminOnly, accountingRouter);
+app.use('/api/sales', branchAdminOnly, salesRouter);
+app.use('/api/purchases', branchAdminOnly, purchaseRouter);
+app.use('/api/manufacturing-accounting', branchAdminOnly, manufacturingAccountingRouter);
 app.use('/api/compliance', complianceRouter);
-app.use('/api/taxes', taxRouter);
-app.use('/api/parties', partyRouter);
+app.use('/api/taxes', branchAdminOnly, taxRouter);
+app.use('/api/parties', branchAdminOnly, partyRouter);
 // Health check
 app.get('/health', (req, res) => {
     res.json({
@@ -125,6 +129,9 @@ const startServer = async () => {
     }
 };
 
-startServer();
+const __filename = fileURLToPath(import.meta.url);
+if (process.env.NODE_ENV !== 'test' && process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {
+    startServer();
+}
 
 export default app;

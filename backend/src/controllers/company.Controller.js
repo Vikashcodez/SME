@@ -1,6 +1,7 @@
 import pool from '../config/database.js';
 import { seedStandardAccountingMasters } from '../config/accounting_schema.js';
 import { ensurePredefinedSystemLedgers } from '../services/LedgerService.js';
+import { CANONICAL_ROLES, deriveCanonicalRole } from '../middleware/auth.js';
 import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
@@ -58,6 +59,14 @@ const buildAddressObject = (address) => {
 
 export const createCompany = async (req, res) => {
     try {
+        if (deriveCanonicalRole(req.user) !== CANONICAL_ROLES.SUPER_ADMIN) {
+            if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. Only Super Admin can create companies.'
+            });
+        }
+
         const {
             company_name,
             company_code,
@@ -69,7 +78,11 @@ export const createCompany = async (req, res) => {
             phone_number,
             email_id,
             company_type,
-            admin_password // Password for company admin
+            admin_password, // Password for company admin
+            admin_first_name,
+            admin_last_name,
+            admin_email,
+            admin_phone
         } = req.body;
 
         // Validate required fields
@@ -185,11 +198,11 @@ export const createCompany = async (req, res) => {
 
             const employeeValues = [
                 companyId,
-                company_name, // first_name = company name
-                'Admin', // last_name = Admin
-                `ADMIN-${company_code}`, // employee_code
-                email_id, // same email as company
-                phone_number, // same phone as company
+                (admin_first_name || company_name).trim(),
+                (admin_last_name || 'Admin').trim(),
+                `ADMIN-${company_code}`,
+                String(admin_email || email_id).trim(),
+                String(admin_phone || phone_number).trim(),
                 createdAt, // date_of_joining = company created date
                 'Company Admin', // role
                 hashedPassword, // hashed password
@@ -219,9 +232,11 @@ export const createCompany = async (req, res) => {
 
             await client.query('COMMIT');
 
-            // Get complete company data with employee
+            // Get complete company data with employee & branch summary
             const finalResult = await pool.query(`
-                SELECT c.*, 
+                SELECT c.*,
+                       (SELECT COUNT(*)::INT FROM branches b WHERE b.company_id = c.company_id) AS total_branches,
+                       (SELECT COUNT(*)::INT FROM branches b WHERE b.company_id = c.company_id AND COALESCE(b.is_active, TRUE) = TRUE) AS active_branches,
                        json_build_object(
                            'employee_id', e.employee_id,
                            'first_name', e.first_name,
@@ -231,6 +246,7 @@ export const createCompany = async (req, res) => {
                            'phone_number', e.phone_number,
                            'role', e.role,
                            'is_company_admin', e.is_company_admin,
+                           'is_active', COALESCE(e.is_active, TRUE),
                            'date_of_joining', e.date_of_joining
                        ) as company_admin
                 FROM companies c
@@ -278,6 +294,13 @@ export const createCompany = async (req, res) => {
 //  UPDATE COMPANY WITH LOGO UPLOAD
 export const updateCompany = async (req, res) => {
     try {
+        if (deriveCanonicalRole(req.user) !== CANONICAL_ROLES.SUPER_ADMIN) {
+            if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. Only Super Admin can update companies.'
+            });
+        }
         const { id } = req.params;
         const {
             company_name,
@@ -410,15 +433,58 @@ export const updateCompany = async (req, res) => {
 };
 
 
-// 3. GET COMPANIES (DISPLAY)
+// 3. GET COMPANIES (SUPER ADMIN OVERVIEW - NEVER EXPOSED TO COMPANY/BRANCH ROLES)
 export const getCompanies = async (req, res) => {
     try {
+        if (deriveCanonicalRole(req.user) !== CANONICAL_ROLES.SUPER_ADMIN) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. Platform company directory is restricted to Super Admin.'
+            });
+        }
+
         const { id } = req.params;
-        
+
+        const baseSelect = `
+            SELECT c.*,
+                   COALESCE(br_stats.total_branches, 0)::INT AS total_branches,
+                   COALESCE(br_stats.active_branches, 0)::INT AS active_branches,
+                   COALESCE(br_stats.inactive_branches, 0)::INT AS inactive_branches,
+                   CASE
+                       WHEN ca.employee_id IS NOT NULL THEN json_build_object(
+                           'employee_id', ca.employee_id,
+                           'first_name', ca.first_name,
+                           'last_name', ca.last_name,
+                           'employee_code', ca.employee_code,
+                           'email', ca.email,
+                           'phone_number', ca.phone_number,
+                           'is_active', COALESCE(ca.is_active, TRUE),
+                           'role', ca.role
+                       )
+                       ELSE NULL
+                   END AS company_admin
+            FROM companies c
+            LEFT JOIN (
+                SELECT company_id,
+                       COUNT(*)::INT AS total_branches,
+                       COUNT(*) FILTER (WHERE COALESCE(is_active, TRUE) = TRUE)::INT AS active_branches,
+                       COUNT(*) FILTER (WHERE COALESCE(is_active, TRUE) = FALSE)::INT AS inactive_branches
+                FROM branches
+                GROUP BY company_id
+            ) br_stats ON br_stats.company_id = c.company_id
+            LEFT JOIN LATERAL (
+                SELECT employee_id, first_name, last_name, employee_code, email, phone_number, is_active, role
+                FROM employees
+                WHERE company_id = c.company_id AND is_company_admin = TRUE
+                ORDER BY employee_id ASC
+                LIMIT 1
+            ) ca ON TRUE
+        `;
+
         // If ID is provided, get single company
         if (id) {
             const result = await pool.query(
-                'SELECT * FROM companies WHERE company_id = $1',
+                `${baseSelect} WHERE c.company_id = $1`,
                 [id]
             );
 
@@ -438,78 +504,69 @@ export const getCompanies = async (req, res) => {
         // Get all companies with pagination and filters
         const {
             page = 1,
-            limit = 10,
+            limit = 50,
             search,
             company_type,
+            status,
             sort_by = 'created_at',
             sort_order = 'DESC'
         } = req.query;
 
-        const offset = (page - 1) * limit;
-        let query = 'SELECT * FROM companies';
+        const offset = (parseInt(page, 10) - 1) * parseInt(limit, 10);
         const values = [];
-        let whereClause = [];
+        const whereClause = [];
 
-        // Apply filters
         if (search) {
-            whereClause.push(`(company_name ILIKE $${values.length + 1} OR company_code ILIKE $${values.length + 1} OR email_id ILIKE $${values.length + 1})`);
+            whereClause.push(`(c.company_name ILIKE $${values.length + 1} OR c.company_code ILIKE $${values.length + 1} OR c.email_id ILIKE $${values.length + 1})`);
             values.push(`%${search}%`);
         }
 
         if (company_type) {
-            whereClause.push(`company_type = $${values.length + 1}`);
+            whereClause.push(`c.company_type = $${values.length + 1}`);
             values.push(company_type);
         }
 
-        if (whereClause.length > 0) {
-            query += ' WHERE ' + whereClause.join(' AND ');
+        if (status === 'active') {
+            whereClause.push(`COALESCE(c.is_active, TRUE) = TRUE`);
+        } else if (status === 'inactive') {
+            whereClause.push(`COALESCE(c.is_active, TRUE) = FALSE`);
         }
 
-        // Apply sorting
-        const allowedSortFields = ['company_name', 'company_code', 'created_at', 'establishment_year'];
-        const sortField = allowedSortFields.includes(sort_by) ? sort_by : 'created_at';
-        const sortOrder = sort_order.toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
-        query += ` ORDER BY ${sortField} ${sortOrder}`;
+        const whereSql = whereClause.length > 0 ? ` WHERE ${whereClause.join(' AND ')}` : '';
+        const allowedSortFields = {
+            company_name: 'c.company_name',
+            company_code: 'c.company_code',
+            created_at: 'c.created_at',
+            establishment_year: 'c.establishment_year'
+        };
+        const sortField = allowedSortFields[sort_by] || 'c.created_at';
+        const sortOrder = String(sort_order).toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
 
-        // Apply pagination
-        query += ` LIMIT $${values.length + 1} OFFSET $${values.length + 2}`;
-        values.push(parseInt(limit), parseInt(offset));
+        const countResult = await pool.query(`SELECT COUNT(*)::INT AS total FROM companies c${whereSql}`, values);
+        const summaryRes = await pool.query(`
+            SELECT
+                COUNT(*)::INT AS total_companies,
+                COUNT(*) FILTER (WHERE COALESCE(is_active, TRUE) = TRUE)::INT AS active_companies,
+                COUNT(*) FILTER (WHERE COALESCE(is_active, TRUE) = FALSE)::INT AS inactive_companies
+            FROM companies
+        `);
 
-        // Get total count
-        let countQuery = 'SELECT COUNT(*) as total FROM companies';
-        const countValues = [];
-        let countWhereClause = [];
-
-        if (search) {
-            countWhereClause.push(`(company_name ILIKE $${countValues.length + 1} OR company_code ILIKE $${countValues.length + 1} OR email_id ILIKE $${countValues.length + 1})`);
-            countValues.push(`%${search}%`);
-        }
-
-        if (company_type) {
-            countWhereClause.push(`company_type = $${countValues.length + 1}`);
-            countValues.push(company_type);
-        }
-
-        if (countWhereClause.length > 0) {
-            countQuery += ' WHERE ' + countWhereClause.join(' AND ');
-        }
-
-        const countResult = await pool.query(countQuery, countValues);
-        const total = parseInt(countResult.rows[0].total);
-
-        const result = await pool.query(query, values);
+        const dataValues = [...values, parseInt(limit, 10), offset];
+        const query = `${baseSelect}${whereSql} ORDER BY ${sortField} ${sortOrder} LIMIT $${values.length + 1} OFFSET $${values.length + 2}`;
+        const result = await pool.query(query, dataValues);
+        const total = countResult.rows[0].total;
 
         res.status(200).json({
             success: true,
             data: result.rows,
+            summary: summaryRes.rows[0],
             pagination: {
                 total,
-                page: parseInt(page),
-                limit: parseInt(limit),
-                totalPages: Math.ceil(total / limit)
+                page: parseInt(page, 10),
+                limit: parseInt(limit, 10),
+                totalPages: Math.ceil(total / parseInt(limit, 10))
             }
         });
-
     } catch (error) {
         console.error('Error fetching companies:', error);
         res.status(500).json({
@@ -517,5 +574,84 @@ export const getCompanies = async (req, res) => {
             message: 'Failed to fetch companies',
             error: error.message
         });
+    }
+};
+
+// 4. GET CURRENT AUTHENTICATED USER'S OWN COMPANY (COMPANY ADMIN / BRANCH ADMIN ONLY)
+export const getMyCompany = async (req, res) => {
+    try {
+        const role = deriveCanonicalRole(req.user);
+        if (role === CANONICAL_ROLES.SUPER_ADMIN) {
+            return res.status(403).json({
+                success: false,
+                message: 'Super Admin does not belong to an operational tenant company.'
+            });
+        }
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        if (!companyId) {
+            return res.status(403).json({ success: false, message: 'No company associated with this account.' });
+        }
+        const { rows } = await pool.query(
+            `SELECT company_id, company_name, company_code, logo_url, establishment_year,
+                    pan, cin, gst_no, address, phone_number, email_id, company_type,
+                    COALESCE(is_active, TRUE) AS is_active, created_at
+             FROM companies
+             WHERE company_id = $1`,
+            [Number(companyId)]
+        );
+        if (!rows[0]) {
+            return res.status(404).json({ success: false, message: 'Company not found' });
+        }
+        return res.status(200).json({ success: true, data: rows[0] });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: 'Failed to fetch company profile' });
+    }
+};
+
+// 5. TOGGLE COMPANY ACTIVE STATUS (SUPER ADMIN ONLY) & REVOKE ACTIVE SESSIONS IF DEACTIVATED
+export const toggleCompanyStatus = async (req, res) => {
+    const client = await pool.connect();
+    try {
+        if (deriveCanonicalRole(req.user) !== CANONICAL_ROLES.SUPER_ADMIN) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. Only Super Admin can change company status.'
+            });
+        }
+        const { id } = req.params;
+        const { is_active } = req.body || {};
+
+        await client.query('BEGIN');
+        const cur = await client.query('SELECT company_id, company_name, COALESCE(is_active, TRUE) AS is_active FROM companies WHERE company_id = $1', [Number(id)]);
+        if (!cur.rows[0]) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, message: 'Company not found' });
+        }
+
+        const nextActive = typeof is_active === 'boolean' ? is_active : !cur.rows[0].is_active;
+        const updated = await client.query(
+            `UPDATE companies SET is_active = $1, updated_at = CURRENT_TIMESTAMP WHERE company_id = $2 RETURNING *`,
+            [nextActive, Number(id)]
+        );
+
+        if (!nextActive) {
+            await client.query(
+                `UPDATE user_sessions SET is_revoked = TRUE, revoked_at = CURRENT_TIMESTAMP, revoked_reason = 'COMPANY_DEACTIVATED'
+                 WHERE company_id = $1 AND is_revoked = FALSE`,
+                [Number(id)]
+            );
+        }
+
+        await client.query('COMMIT');
+        return res.status(200).json({
+            success: true,
+            message: `Company "${updated.rows[0].company_name}" marked ${nextActive ? 'Active' : 'Inactive'}.`,
+            data: updated.rows[0]
+        });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        return res.status(500).json({ success: false, message: 'Failed to update company status', error: error.message });
+    } finally {
+        client.release();
     }
 };

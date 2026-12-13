@@ -5,7 +5,6 @@ import Logo from '../../../assets/logo.png';
 import {
   LayoutDashboard,
   Building2,
-  FileSpreadsheet,
   Search,
   PanelLeftClose,
   PanelLeftOpen
@@ -15,13 +14,13 @@ const Sidebar = ({ isCollapsed, onToggleCollapse, isMobileOpen, onCloseMobile })
   const [searchQuery, setSearchQuery] = useState('');
   const tallyKb = useTallyKeyboard();
 
+  // Super Admin has strictly ONLY TWO menu items: Company Overview & Add Company
   const menuSections = [
     {
       label: 'Platform Control',
       items: [
-        { path: '/dashboard', label: 'Platform Overview', icon: LayoutDashboard },
-        { path: '/companies', label: 'Companies Directory', icon: Building2 },
-        { path: '/super-admin/data-import-export', label: 'Data Import / Export', icon: FileSpreadsheet }
+        { path: '/dashboard', label: 'Company Overview', icon: LayoutDashboard },
+        { path: '/companies', label: 'Add Company', icon: Building2 }
       ]
     }
   ];
@@ -81,7 +80,7 @@ const Sidebar = ({ isCollapsed, onToggleCollapse, isMobileOpen, onCloseMobile })
       )}
 
       {/* Menu */}
-      <nav className="flex-1 min-h-0 overflow-y-auto px-2 py-2 space-y-2">
+      <nav aria-label="Super admin navigation" className="flex-1 min-h-0 overflow-y-auto px-2 py-2 space-y-2">
         {filteredSections.map((section) => (
           <div key={section.label}>
             {!isCollapsed && (
@@ -125,7 +124,7 @@ const Sidebar = ({ isCollapsed, onToggleCollapse, isMobileOpen, onCloseMobile })
       {/* Footer */}
       <div className="px-3 py-2 border-t border-slate-100 bg-[#f8fafd] flex items-center justify-between text-[10px] text-slate-400 font-semibold shrink-0">
         {!isCollapsed && <span>Tectum Platform</span>}
-        <span>Admin</span>
+        <span>Super Admin</span>
       </div>
     </aside>
   );

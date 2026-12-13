@@ -17,7 +17,7 @@ const ProtectedRoute = ({ children, requiredRole, allowedRoles }) => {
     return <Navigate to="/login" replace />;
   }
 
-  let hasRequiredRole = true;
+  let hasRequiredRole = false;
 
   if (requiredRole === 'super_admin') {
     hasRequiredRole = isSuperAdmin;
@@ -26,11 +26,11 @@ const ProtectedRoute = ({ children, requiredRole, allowedRoles }) => {
   } else if (requiredRole === 'branch_admin') {
     hasRequiredRole = isBranchAdmin;
   } else if (requiredRole === 'employee') {
-    hasRequiredRole = isEmployee || (!isSuperAdmin && !isCompanyAdmin && !isBranchAdmin);
-  } else if (requiredRole) {
-    hasRequiredRole = role === requiredRole;
+    hasRequiredRole = isEmployee && !isSuperAdmin && !isCompanyAdmin && !isBranchAdmin;
   } else if (allowedRoles && allowedRoles.length > 0) {
     hasRequiredRole = allowedRoles.includes(role);
+  } else {
+    hasRequiredRole = false;
   }
 
   if (!hasRequiredRole) {

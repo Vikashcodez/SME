@@ -1,10 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Building2, CalendarRange, Zap } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useFinancialYear } from '../../context/FinancialYearContext';
 import { useTallyKeyboard } from '../../context/TallyKeyboardContext';
-import { branches as branchesApi } from '../../services/api';
 import { getQuickAccessItems } from '../../config/gatewayMenu';
 import TectumGatewayMenu from '../layout/TectumGatewayMenu';
 import gatewayBuildingImg from '../../assets/gateway-building.png';
@@ -24,74 +23,19 @@ const formatFyText = (fy) => {
 
 const TectumGatewayLanding = ({ subtitle }) => {
   const navigate = useNavigate();
-  const { user, isSuperAdmin, isCompanyAdmin, isBranchAdmin } = useAuth();
+  const { user, isSuperAdmin, isCompanyAdmin } = useAuth();
   const { activeFY } = useFinancialYear();
   const tallyKb = useTallyKeyboard();
 
-  const companyId = user?.company_id;
-  const [branchesList, setBranchesList] = useState([]);
-  const [activeBranchId, setActiveBranchId] = useState(() => {
-    if (user?.branch_id) return String(user.branch_id);
-    if (companyId) return localStorage.getItem(`active_branch_id_${companyId}`) || '';
-    return '';
-  });
-
-  useEffect(() => {
-    if (!companyId) return;
-    let active = true;
-    branchesApi
-      .getAll({ company_id: companyId })
-      .then((res) => {
-        if (!active) return;
-        const list = res.data?.data || [];
-        setBranchesList(list);
-        if (user?.branch_id) {
-          setActiveBranchId(String(user.branch_id));
-        } else {
-          const saved = localStorage.getItem(`active_branch_id_${companyId}`);
-          const validSaved = saved && list.some((b) => String(b.branch_id) === String(saved));
-          const resolvedId = validSaved
-            ? saved
-            : list[0]?.branch_id
-            ? String(list[0].branch_id)
-            : '';
-          if (resolvedId) setActiveBranchId(resolvedId);
-        }
-      })
-      .catch(() => {
-        // Fallback to user payload fields silently
-      });
-    return () => {
-      active = false;
-    };
-  }, [companyId, user?.branch_id]);
-
-  // Keep in sync when user switches active branch from the header
-  useEffect(() => {
-    const onBranchChange = (e) => {
-      const nextId = e?.detail?.branchId;
-      if (nextId) setActiveBranchId(String(nextId));
-    };
-    window.addEventListener('tectum:branch-change', onBranchChange);
-    return () => window.removeEventListener('tectum:branch-change', onBranchChange);
-  }, []);
-
-  const activeBranchObj = useMemo(
-    () => branchesList.find((b) => String(b.branch_id) === String(activeBranchId)) || null,
-    [branchesList, activeBranchId]
-  );
-
-  const companyDisplayName = isSuperAdmin
-    ? user?.company_name || 'TectumSME'
-    : user?.company_name || 'TectumSME';
+  const companyDisplayName = user?.company_name || 'TectumSME';
 
   const branchDisplayName = isSuperAdmin
     ? 'Platform Console'
-    : activeBranchObj?.branch_name
-    ? `${isCompanyAdmin && !isBranchAdmin ? 'Company Admin · ' : ''}Branch #${activeBranchObj.branch_id}: ${activeBranchObj.branch_name}`
-    : user?.branch_name || user?.department || '';
+    : isCompanyAdmin
+    ? 'Company Administration'
+    : user?.branch_name || user?.department || 'Assigned Branch';
 
-  const fyDisplay = formatFyText(activeFY) || subtitle || '';
+  const fyDisplay = !isSuperAdmin && !isCompanyAdmin ? (formatFyText(activeFY) || subtitle || '') : '';
 
   const quickAccessItems = useMemo(
     () => getQuickAccessItems(tallyKb?.routes || []),
@@ -110,7 +54,7 @@ const TectumGatewayLanding = ({ subtitle }) => {
         />
 
         <div className="relative z-10 w-full max-w-[1260px] flex flex-col lg:flex-row items-center lg:items-start justify-between gap-8 lg:gap-12">
-          {/* Left: Logged Company Name, Branch Name, and Financial Year */}
+          {/* Left: Logged Company Name, Read-Only Branch Name, and Financial Year */}
           <div className="w-full lg:flex-1 lg:max-w-[520px] lg:pt-12 text-center lg:text-left">
             <h1 className="text-[28px] sm:text-[36px] font-bold tracking-tight text-[#0f2544] leading-tight">
               {companyDisplayName}

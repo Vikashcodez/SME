@@ -464,11 +464,20 @@ export const getGrnById = async (req, res) => {
     }
 };
 
-// 4. Update GRN header remarks / invoice details
+// 4. Update GRN header remarks / invoice details (strictly company + branch scoped)
 export const updateGrn = async (req, res) => {
     try {
         const { id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.user?.branch_id || null;
         const { invoice_number, invoice_date, remarks } = req.body;
+
+        const params = [invoice_number, invoice_date, remarks, id, companyId];
+        let scopeSql = 'WHERE id = $4 AND company_id = $5';
+        if (branchId) {
+            params.push(Number(branchId));
+            scopeSql += ` AND branch_id = $${params.length}`;
+        }
 
         const updateRes = await pool.query(`
             UPDATE grns SET
@@ -476,9 +485,9 @@ export const updateGrn = async (req, res) => {
                 invoice_date = COALESCE($2, invoice_date),
                 remarks = COALESCE($3, remarks),
                 updated_at = CURRENT_TIMESTAMP
-            WHERE id = $4
+            ${scopeSql}
             RETURNING *
-        `, [invoice_number, invoice_date, remarks, id]);
+        `, params);
 
         if (updateRes.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'GRN not found' });

@@ -3,8 +3,15 @@ import {
     getTallyImportSchemaInfo,
     previewTallyXmlImport,
     executeTallyXmlImport,
-    exportTallyXml
+    exportTallyXml,
+    exportTallyXmlWithMeta
 } from '../services/TallyXmlService.js';
+import {
+    previewTallyXmlExport,
+    recordTallyXmlExport,
+    listTallyXmlExports,
+    normalizeExportModuleType
+} from '../services/TallyExportPreviewService.js';
 
 const resolveCompanyId = (req) =>
     req.scopeCompanyId || req.body?.company_id || req.query?.company_id || req.user?.company_id;
@@ -166,7 +173,13 @@ export const previewTallyImport = async (req, res) => {
             toDate: req.body?.to_date || null,
             branchId: resolveBranchId(req),
             stockTargetTable: req.body?.stock_target_table || 'products',
+            importGroups: parseBool(req.body?.import_groups, true),
+            importLedgers: parseBool(req.body?.import_ledgers, true),
+            importClosingValuations: parseBool(req.body?.import_closing_valuations, true),
+            importVouchers: parseBool(req.body?.import_vouchers, true),
+            updateExistingLedgerOpening: parseBool(req.body?.update_existing_ledger_opening, false),
             autoCreateMissingLedgers: parseBool(req.body?.auto_create_missing_ledgers, false),
+            allowClosedFy: parseBool(req.body?.allow_closed_fy, false),
             customMapping: parseJsonOpt(req.body?.custom_mapping),
             mappingProfileId: req.body?.mapping_profile_id ? Number(req.body.mapping_profile_id) : null
         });
@@ -313,9 +326,185 @@ export const deleteXmlMappingProfile = async (req, res) => {
     }
 };
 
+const parseExportOptions = (req) => {
+    const src = { ...(req.query || {}), ...(req.body || {}) };
+    return {
+        moduleType: src.module_type || 'MASTER_DATA',
+        previewModuleType: src.preview_module_type || src.module_type || 'MASTER_DATA',
+        financialYearId: src.financial_year_id ? Number(src.financial_year_id) : null,
+        fromDate: src.from_date || null,
+        toDate: src.to_date || null,
+        includeOpeningBalances: parseBool(src.include_opening_balances, true),
+        includeClosingValuations: parseBool(src.include_closing_valuations, true),
+        expectedSnapshotHash: src.expected_snapshot_hash || src.snapshot_hash || null
+    };
+};
+
+/**
+ * POST /api/accounting/tally-imports/export-preview
+ * Generate full financial preview, contextual reports, reconciliation, validation, and snapshot hash BEFORE export.
+ */
+export const previewTallyXmlExportEndpoint = async (req, res) => {
+    try {
+        const companyId = resolveCompanyId(req);
+        if (!companyId) {
+            return res.status(400).json({ success: false, message: 'Company ID is required.' });
+        }
+        const branchId = resolveBranchId(req);
+        const opts = parseExportOptions(req);
+
+        const preview = await previewTallyXmlExport(pool, Number(companyId), {
+            ...opts,
+            branchId
+        });
+
+        return res.status(200).json({ success: true, data: preview });
+    } catch (error) {
+        console.error('Error in previewTallyXmlExportEndpoint:', error);
+        return res.status(error.statusCode || 500).json({
+            success: false,
+            message: error.message,
+            details: error.details || null
+        });
+    }
+};
+
+/**
+ * GET /api/accounting/tally-imports/export-history
+ * List company- and branch-scoped Tally XML export audit logs.
+ */
+export const getTallyExportHistory = async (req, res) => {
+    try {
+        const companyId = resolveCompanyId(req);
+        if (!companyId) {
+            return res.status(400).json({ success: false, message: 'Company ID is required.' });
+        }
+        const branchId = resolveBranchId(req);
+        const limit = req.query?.limit || 30;
+        const rows = await listTallyXmlExports(pool, Number(companyId), { branchId, limit });
+        return res.status(200).json({ success: true, data: rows });
+    } catch (error) {
+        console.error('Error in getTallyExportHistory:', error);
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    }
+};
+
+const verifyPreviewAndBuildAudit = async (companyId, branchId, opts) => {
+    const previewScope = normalizeExportModuleType(opts.previewModuleType || opts.moduleType);
+    const preview = await previewTallyXmlExport(pool, Number(companyId), {
+        moduleType: previewScope,
+        financialYearId: opts.financialYearId,
+        fromDate: opts.fromDate,
+        toDate: opts.toDate,
+        branchId,
+        includeOpeningBalances: opts.includeOpeningBalances,
+        includeClosingValuations: opts.includeClosingValuations
+    });
+
+    if (opts.expectedSnapshotHash && String(opts.expectedSnapshotHash) !== String(preview.snapshot_hash)) {
+        const err = new Error('Export preview is stale because accounting data changed after preview generation. Please regenerate Export Preview before downloading.');
+        err.statusCode = 409;
+        err.details = { expected_snapshot_hash: opts.expectedSnapshotHash, current_snapshot_hash: preview.snapshot_hash };
+        throw err;
+    }
+
+    if (!preview.validation.can_export) {
+        const firstErr = preview.validation.errors?.[0];
+        const err = new Error(firstErr ? `Export blocked: ${firstErr.title} — ${firstErr.message}` : 'Export blocked due to validation failures.');
+        err.statusCode = 422;
+        err.details = { validation: preview.validation };
+        throw err;
+    }
+    return preview;
+};
+
+/**
+ * POST /api/accounting/tally-imports/export-bundle
+ * Atomically export BOTH validated Master XML and Transaction XML from the verified preview snapshot.
+ */
+export const exportTallyXmlBundle = async (req, res) => {
+    try {
+        const companyId = resolveCompanyId(req);
+        if (!companyId) {
+            return res.status(400).json({ success: false, message: 'Company ID is required.' });
+        }
+        const branchId = resolveBranchId(req);
+        const opts = parseExportOptions(req);
+        const preview = await verifyPreviewAndBuildAudit(companyId, branchId, {
+            ...opts,
+            previewModuleType: 'COMBINED'
+        });
+
+        const masterRes = await exportTallyXmlWithMeta(pool, Number(companyId), {
+            ...opts,
+            moduleType: 'MASTER_DATA',
+            branchId,
+            expectedSnapshotHash: null,
+            enforceValidation: false
+        });
+        const txRes = await exportTallyXmlWithMeta(pool, Number(companyId), {
+            ...opts,
+            moduleType: 'DAY_BOOK',
+            branchId,
+            expectedSnapshotHash: null,
+            enforceValidation: false
+        });
+
+        const exportRecord = await recordTallyXmlExport(pool, {
+            companyId,
+            branchId,
+            financialYearId: preview.selection.financial_year_id,
+            financialYearLabel: preview.selection.financial_year_label,
+            exportType: 'COMBINED',
+            downloadTarget: 'BOTH_BUNDLE',
+            fromDate: preview.selection.from_date,
+            toDate: preview.selection.to_date,
+            includeOpeningBalances: preview.selection.include_opening_balances,
+            includeClosingValuations: preview.selection.include_closing_valuations,
+            masterCount: preview.master_preview.total_groups + preview.master_preview.total_ledgers + preview.master_preview.stock_items_count,
+            masterBreakdown: {
+                groups: preview.master_preview.total_groups,
+                ledgers: preview.master_preview.total_ledgers,
+                stock_items: preview.master_preview.stock_items_count,
+                closing_valuations: preview.master_preview.closing_valuations_count
+            },
+            voucherCount: preview.transaction_preview.total_vouchers,
+            financialTotals: preview.summary,
+            validationStatus: preview.validation.status,
+            validationSummary: {
+                passed_count: preview.validation.passed_count,
+                warning_count: preview.validation.warning_count,
+                error_count: preview.validation.error_count
+            },
+            snapshotHash: preview.snapshot_hash,
+            exportedBy: req.user?.employee_id || null,
+            exportedByName: req.user?.full_name || req.user?.email || null
+        });
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                master_filename: 'tectumsme_masters.xml',
+                transaction_filename: 'tectumsme_transactions.xml',
+                master_xml: masterRes.xml,
+                transaction_xml: txRes.xml,
+                snapshot_hash: preview.snapshot_hash,
+                export_record: exportRecord
+            }
+        });
+    } catch (error) {
+        console.error('Error in exportTallyXmlBundle:', error);
+        return res.status(error.statusCode || 500).json({
+            success: false,
+            message: error.message,
+            details: error.details || null
+        });
+    }
+};
+
 /**
  * GET /api/accounting/tally-imports/export
- * Export current SME database Masters, Vouchers, Trial Balance, Balance Sheet, or P&L as genuine TallyPrime XML.
+ * Export validated SME database Masters, Vouchers, Combined, Trial Balance, Balance Sheet, or P&L as genuine TallyPrime XML.
  */
 export const exportTallyXmlFile = async (req, res) => {
     try {
@@ -324,19 +513,72 @@ export const exportTallyXmlFile = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Company ID is required.' });
         }
 
-        const moduleType = req.query?.module_type || 'MASTER_DATA';
-        const fromDate = req.query?.from_date || null;
-        const toDate = req.query?.to_date || null;
         const branchId = resolveBranchId(req);
+        const opts = parseExportOptions(req);
+        const targetMod = normalizeExportModuleType(opts.moduleType);
+        const isInterchange = ['MASTER_DATA', 'DAY_BOOK', 'COMBINED'].includes(targetMod);
 
-        const xml = await exportTallyXml(pool, Number(companyId), { moduleType, fromDate, toDate, branchId });
-        const safeMod = String(moduleType).toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+        let preview = null;
+        if (isInterchange) {
+            preview = await verifyPreviewAndBuildAudit(companyId, branchId, opts);
+        }
 
+        const { xml, dataset } = await exportTallyXmlWithMeta(pool, Number(companyId), {
+            ...opts,
+            moduleType: targetMod,
+            branchId,
+            expectedSnapshotHash: isInterchange ? null : opts.expectedSnapshotHash,
+            enforceValidation: false
+        });
+
+        const downloadTarget = targetMod === 'MASTER_DATA'
+            ? 'MASTER_XML'
+            : (targetMod === 'DAY_BOOK' ? 'TRANSACTION_XML' : (targetMod === 'COMBINED' ? 'COMBINED_XML' : 'SINGLE'));
+
+        await recordTallyXmlExport(pool, {
+            companyId,
+            branchId,
+            financialYearId: dataset.financialYear ? Number(dataset.financialYear.financial_year_id) : null,
+            financialYearLabel: dataset.financialYear?.year_label || null,
+            exportType: targetMod,
+            downloadTarget,
+            fromDate: dataset.fromDate,
+            toDate: dataset.toDate,
+            includeOpeningBalances: dataset.includeOpeningBalances,
+            includeClosingValuations: dataset.includeClosingValuations,
+            masterCount: dataset.exportGroups.length + dataset.exportLedgers.length + dataset.exportProducts.length,
+            masterBreakdown: {
+                groups: dataset.exportGroups.length,
+                ledgers: dataset.exportLedgers.length,
+                stock_items: dataset.exportProducts.length,
+                closing_valuations: dataset.exportValuations.length
+            },
+            voucherCount: dataset.exportVouchers.length,
+            financialTotals: preview ? preview.summary : {},
+            validationStatus: preview ? preview.validation.status : 'PASSED',
+            validationSummary: preview
+                ? {
+                    passed_count: preview.validation.passed_count,
+                    warning_count: preview.validation.warning_count,
+                    error_count: preview.validation.error_count
+                }
+                : {},
+            snapshotHash: dataset.snapshot_hash,
+            exportedBy: req.user?.employee_id || null,
+            exportedByName: req.user?.full_name || req.user?.email || null
+        });
+
+        const safeMod = String(opts.moduleType).toLowerCase().replace(/[^a-z0-9_-]/g, '_');
         res.setHeader('Content-Type', 'application/xml; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename="tectumsme_${safeMod}.xml"`);
+        res.setHeader('X-Export-Snapshot-Hash', dataset.snapshot_hash);
         return res.status(200).send(xml);
     } catch (error) {
         console.error('Error in exportTallyXmlFile:', error);
-        return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+        return res.status(error.statusCode || 500).json({
+            success: false,
+            message: error.message,
+            details: error.details || null
+        });
     }
 };

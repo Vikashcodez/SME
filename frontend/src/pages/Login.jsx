@@ -10,12 +10,14 @@ const Login = () => {
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  const [errorMessage, setErrorMessage] = useState('');
   const { login } = useAuth();
   const navigate = useNavigate();
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (loading) return;
+    setErrorMessage('');
     setLoading(true);
 
     try {
@@ -44,9 +46,12 @@ const Login = () => {
         }
 
         navigate('/employee-dashboard');
+      } else if (result?.message) {
+        setErrorMessage(result.message);
       }
     } catch (error) {
       console.error('Login error:', error);
+      setErrorMessage('Unable to authenticate. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -85,6 +90,15 @@ const Login = () => {
           <p className="text-[13.5px] text-[#5e7491] mt-1">
             Access your TectumSME workspace.
           </p>
+
+          {errorMessage && (
+            <div
+              role="alert"
+              className="mt-4 px-3.5 py-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium"
+            >
+              {errorMessage}
+            </div>
+          )}
 
           <form onSubmit={handleSubmit} className="mt-6 space-y-4">
             <div>

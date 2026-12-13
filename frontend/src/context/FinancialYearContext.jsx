@@ -14,7 +14,7 @@ export const useFinancialYear = () => {
 };
 
 export const FinancialYearProvider = ({ children }) => {
-  const { user, isAuthenticated } = useAuth();
+  const { user, isAuthenticated, isBranchAdmin } = useAuth();
   const companyId = user?.company_id;
 
   const [financialYears, setFinancialYears] = useState([]);
@@ -22,7 +22,7 @@ export const FinancialYearProvider = ({ children }) => {
   const [loadingFY, setLoadingFY] = useState(false);
 
   const refreshFinancialYears = useCallback(async () => {
-    if (!isAuthenticated || !companyId) {
+    if (!isAuthenticated || !companyId || !isBranchAdmin) {
       setFinancialYears([]);
       return [];
     }

@@ -616,13 +616,14 @@ export const createSalesInvoice = async (req, res) => {
 // 2. Get All Sales Invoices
 export const getSalesInvoices = async (req, res) => {
     try {
-        const companyId = req.query.company_id || req.user?.company_id;
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.query.branch_id || req.user?.branch_id || null;
         const customerId = req.query.customer_id;
         const paymentStatus = req.query.payment_status;
         const search = req.query.search;
 
         let query = `
-            SELECT 
+            SELECT
                 si.*,
                 cp.trade_name AS customer_name,
                 cp.customer_code,
@@ -635,6 +636,10 @@ export const getSalesInvoices = async (req, res) => {
             WHERE si.company_id = $1
         `;
         const params = [companyId];
+        if (branchId) {
+            params.push(Number(branchId));
+            query += ` AND si.branch_id = $${params.length}`;
+        }
 
         if (customerId) {
             params.push(customerId);
@@ -659,12 +664,14 @@ export const getSalesInvoices = async (req, res) => {
     }
 };
 
-// 3. Get Single Sales Invoice with Items
+// 3. Get Single Sales Invoice with Items (strictly company + branch scoped)
 export const getSalesInvoiceById = async (req, res) => {
     try {
         const { id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.user?.branch_id || null;
         const invRes = await pool.query(`
-            SELECT 
+            SELECT
                 si.*,
                 cp.trade_name AS customer_name,
                 cp.legal_name AS customer_legal_name,
@@ -681,8 +688,9 @@ export const getSalesInvoiceById = async (req, res) => {
             FROM sales_invoices si
             JOIN customer_profiles cp ON si.customer_id = cp.customer_id
             LEFT JOIN vouchers v ON si.accounting_voucher_id = v.voucher_id
-            WHERE si.sales_invoice_id = $1
-        `, [id]);
+            WHERE si.sales_invoice_id = $1 AND si.company_id = $2
+              AND ($3::BIGINT IS NULL OR si.branch_id = $3::BIGINT)
+        `, [id, companyId, branchId ? Number(branchId) : null]);
 
         if (invRes.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Sales invoice not found' });
@@ -1349,7 +1357,8 @@ export const recordReceiptSettlement = async (req, res) => {
 // =========================================================================
 export const getQuotations = async (req, res) => {
     try {
-        const companyId = req.query.company_id || req.user?.company_id;
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.query.branch_id || req.user?.branch_id || null;
         const result = await pool.query(`
             SELECT q.*, cp.trade_name AS customer_name, cp.phone,
                    COALESCE(
@@ -1360,9 +1369,10 @@ export const getQuotations = async (req, res) => {
             JOIN customer_profiles cp ON q.customer_id = cp.customer_id
             LEFT JOIN quotation_items qi ON qi.quotation_id = q.quotation_id
             WHERE q.company_id = $1
+              AND ($2::BIGINT IS NULL OR q.branch_id = $2::BIGINT)
             GROUP BY q.quotation_id, cp.trade_name, cp.phone
             ORDER BY q.quotation_date DESC, q.quotation_id DESC
-        `, [companyId]);
+        `, [companyId, branchId ? Number(branchId) : null]);
         return res.json({ success: true, data: result.rows });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });
@@ -1457,14 +1467,16 @@ export const createQuotation = async (req, res) => {
 // =========================================================================
 export const getSalesOrders = async (req, res) => {
     try {
-        const companyId = req.query.company_id || req.user?.company_id;
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.query.branch_id || req.user?.branch_id || null;
         const result = await pool.query(`
             SELECT so.*, cp.trade_name AS customer_name, cp.phone
             FROM sales_orders so
             JOIN customer_profiles cp ON so.customer_id = cp.customer_id
             WHERE so.company_id = $1
+              AND ($2::BIGINT IS NULL OR so.branch_id = $2::BIGINT)
             ORDER BY so.order_date DESC, so.sales_order_id DESC
-        `, [companyId]);
+        `, [companyId, branchId ? Number(branchId) : null]);
         return res.json({ success: true, data: result.rows });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });

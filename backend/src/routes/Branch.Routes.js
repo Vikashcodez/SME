@@ -6,22 +6,28 @@ import {
     getBranchById,
     updateBranch,
     deleteBranch,
-    getBranchesByCompany
+    getBranchesByCompany,
+    toggleBranchStatus,
+    manageBranchAdmin
 } from '../controllers/Branch.Controller.js';
-import { authenticate, enforceTenantScope } from '../middleware/auth.js';
+import { authenticate, enforceTenantScope, requireRoles, CANONICAL_ROLES } from '../middleware/auth.js';
 
 const BranchRouter = express.Router();
 
 BranchRouter.use(authenticate);
 BranchRouter.use(enforceTenantScope);
 
-// Routes
-BranchRouter.post('/bulk-import', bulkImportBranches);
-BranchRouter.post('/', createBranch);
-BranchRouter.get('/', getBranches); // Scoped to company (and branch for branch users)
-BranchRouter.get('/company', getBranchesByCompany); // REQUIRED company_id
-BranchRouter.get('/:id', getBranchById);
-BranchRouter.put('/:id', updateBranch);
-BranchRouter.delete('/:id', deleteBranch);
+// Branch read endpoints: Company Admin (own company) & Branch Admin (own assigned branch only)
+BranchRouter.get('/', requireRoles(CANONICAL_ROLES.COMPANY_ADMIN, CANONICAL_ROLES.BRANCH_ADMIN), getBranches);
+BranchRouter.get('/company', requireRoles(CANONICAL_ROLES.COMPANY_ADMIN, CANONICAL_ROLES.BRANCH_ADMIN), getBranchesByCompany);
+BranchRouter.get('/:id', requireRoles(CANONICAL_ROLES.COMPANY_ADMIN, CANONICAL_ROLES.BRANCH_ADMIN), getBranchById);
+
+// Branch creation, update, admin provisioning, status & deletion: STRICTLY Company Admin only
+BranchRouter.post('/bulk-import', requireRoles(CANONICAL_ROLES.COMPANY_ADMIN), bulkImportBranches);
+BranchRouter.post('/', requireRoles(CANONICAL_ROLES.COMPANY_ADMIN), createBranch);
+BranchRouter.put('/:id', requireRoles(CANONICAL_ROLES.COMPANY_ADMIN), updateBranch);
+BranchRouter.patch('/:id/status', requireRoles(CANONICAL_ROLES.COMPANY_ADMIN), toggleBranchStatus);
+BranchRouter.put('/:id/admin', requireRoles(CANONICAL_ROLES.COMPANY_ADMIN), manageBranchAdmin);
+BranchRouter.delete('/:id', requireRoles(CANONICAL_ROLES.COMPANY_ADMIN), deleteBranch);
 
 export default BranchRouter;

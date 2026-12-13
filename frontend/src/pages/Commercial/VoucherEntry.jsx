@@ -330,13 +330,11 @@ const VoucherEntry = () => {
   const urlMode = searchParams.get('mode');
   const urlAcct = searchParams.get('acct');
 
-  // Active Tally Voucher Type
+  // Active Tally Voucher Type (branch strictly locked to authenticated branch)
   const [activeMode, setActiveMode] = useState(urlMode || 'PURCHASE_INWARD');
-  const [selectedBranchId, setSelectedBranchId] = useState(() => {
-    if (user?.branch_id) return String(user.branch_id);
-    if (companyId) return localStorage.getItem(`active_branch_id_${companyId}`) || '';
-    return '';
-  });
+  const [selectedBranchId, setSelectedBranchId] = useState(() =>
+    user?.branch_id ? String(user.branch_id) : ''
+  );
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const activeFormRef = useRef(null);
@@ -556,15 +554,11 @@ const VoucherEntry = () => {
     return () => clearTimeout(t);
   }, [activeMode]);
 
-  // Sync active branch changes broadcast from TectumWorkspaceHeader
+  // Sync branch strictly to authenticated session branch_id
   useEffect(() => {
-    const onBranchChange = (ev) => {
-      if (ev.detail?.branchId && !user?.branch_id) {
-        setSelectedBranchId(String(ev.detail.branchId));
-      }
-    };
-    window.addEventListener('tectum:branch-change', onBranchChange);
-    return () => window.removeEventListener('tectum:branch-change', onBranchChange);
+    if (user?.branch_id) {
+      setSelectedBranchId(String(user.branch_id));
+    }
   }, [user?.branch_id]);
 
   // Ctrl+S / Esc shortcuts for VoucherEntry

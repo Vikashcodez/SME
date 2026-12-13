@@ -3,10 +3,9 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useFinancialYear } from '../../context/FinancialYearContext';
 import { useTallyKeyboard } from '../../context/TallyKeyboardContext';
-import { branches as branchesApi } from '../../services/api';
 import { buildGatewaySections } from '../../config/gatewayMenu';
 import TectumGatewayMenu from './TectumGatewayMenu';
-import { Building2, ChevronDown, CalendarRange, LogOut, Menu, Check } from 'lucide-react';
+import { Building2, ChevronDown, CalendarRange, LogOut, Menu } from 'lucide-react';
 
 export const TectumLogoMark = ({ className = 'w-6 h-6' }) => (
   <svg viewBox="0 0 28 28" fill="none" className={className} aria-hidden="true">
@@ -35,7 +34,6 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const companyId = user?.company_id;
   const effectiveMode =
     mode === 'super_admin' || isSuperAdmin
       ? 'super_admin'
@@ -53,79 +51,35 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
       : effectiveMode === 'branch'
       ? '/branch-dashboard'
       : '/company-dashboard';
-  const fyConfigPath = effectiveMode === 'branch' ? '/branch/financial-year' : '/financial-year';
+  const fyConfigPath = '/branch/financial-year';
 
-  // Gateway landing check: show Gateway dropdown on inner pages (and when ?view=overview)
+  // Gateway landing check: show Gateway dropdown when inside inner pages
   const searchParams = new URLSearchParams(location.search);
   const isGatewayLanding =
-    ['/company-dashboard', '/branch-dashboard', '/dashboard', '/employee-dashboard'].includes(
-      location.pathname
-    ) && searchParams.get('view') !== 'overview';
+    ['/branch-dashboard', '/employee-dashboard'].includes(location.pathname) &&
+    searchParams.get('view') !== 'overview';
 
   const [gatewayOpen, setGatewayOpen] = useState(false);
   const [gatewayInitialParent, setGatewayInitialParent] = useState(null);
-  const [branchMenuOpen, setBranchMenuOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
-  const [branchesList, setBranchesList] = useState([]);
-  const [selectedBranchId, setSelectedBranchId] = useState(() => {
-    if (user?.branch_id) return String(user.branch_id);
-    if (companyId) return localStorage.getItem(`active_branch_id_${companyId}`) || '';
-    return '';
-  });
 
   const gatewayTriggerRef = useRef(null);
   const gatewayWrapRef = useRef(null);
-  const branchWrapRef = useRef(null);
   const userWrapRef = useRef(null);
 
-  // Close menus on route change (keyed via callback wrapper or pathname/search handler)
   const [lastNavKey, setLastNavKey] = useState(`${location.pathname}${location.search}`);
   const currentNavKey = `${location.pathname}${location.search}`;
   if (currentNavKey !== lastNavKey) {
     setLastNavKey(currentNavKey);
     if (gatewayOpen) setGatewayOpen(false);
-    if (branchMenuOpen) setBranchMenuOpen(false);
     if (userMenuOpen) setUserMenuOpen(false);
   }
-
-  // Load company branches for active branch display & selection
-  useEffect(() => {
-    if (!companyId) return;
-    let active = true;
-    branchesApi
-      .getAll({ company_id: companyId })
-      .then((res) => {
-        if (!active) return;
-        const list = res.data?.data || [];
-        setBranchesList(list);
-        if (user?.branch_id) {
-          setSelectedBranchId(String(user.branch_id));
-        } else {
-          const saved = localStorage.getItem(`active_branch_id_${companyId}`);
-          const validSaved = saved && list.some((b) => String(b.branch_id) === String(saved));
-          const nextId = validSaved ? saved : list[0]?.branch_id ? String(list[0].branch_id) : '';
-          if (nextId) {
-            setSelectedBranchId(nextId);
-            localStorage.setItem(`active_branch_id_${companyId}`, nextId);
-          }
-        }
-      })
-      .catch(() => {
-        // Ignore branch fetch errors silently; fallback to user branch_name
-      });
-    return () => {
-      active = false;
-    };
-  }, [companyId, user?.branch_id]);
 
   // Outside click closes dropdowns
   useEffect(() => {
     const onMouseDown = (e) => {
       if (gatewayWrapRef.current && !gatewayWrapRef.current.contains(e.target)) {
         setGatewayOpen(false);
-      }
-      if (branchWrapRef.current && !branchWrapRef.current.contains(e.target)) {
-        setBranchMenuOpen(false);
       }
       if (userWrapRef.current && !userWrapRef.current.contains(e.target)) {
         setUserMenuOpen(false);
@@ -135,7 +89,6 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
     return () => document.removeEventListener('mousedown', onMouseDown);
   }, []);
 
-  // Close open header menus on Escape and restore focus to Gateway trigger; Alt+1..6 opens parent menu directly
   const parentIdByDigit = useMemo(() => {
     const sections = buildGatewaySections(tallyKb?.routes || []);
     const map = new Map();
@@ -150,30 +103,26 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
   }, [tallyKb?.routes]);
 
   useEffect(() => {
-    if (isGatewayLanding || gatewayOpen) return;
+    if (isGatewayLanding || gatewayOpen || effectiveMode === 'super_admin' || effectiveMode === 'company') return;
     const onShortcut = (e) => {
       if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
       if (!parentIdByDigit.has(e.key)) return;
       if (document.querySelector('[data-tectum-open-overlay="true"]')) return;
       e.preventDefault();
       e.stopPropagation();
-      setBranchMenuOpen(false);
       setUserMenuOpen(false);
       setGatewayInitialParent(parentIdByDigit.get(e.key));
       setGatewayOpen(true);
     };
     window.addEventListener('keydown', onShortcut, true);
     return () => window.removeEventListener('keydown', onShortcut, true);
-  }, [isGatewayLanding, gatewayOpen, parentIdByDigit]);
+  }, [isGatewayLanding, gatewayOpen, parentIdByDigit, effectiveMode]);
 
   useEffect(() => {
-    if (!gatewayOpen && !branchMenuOpen && !userMenuOpen) return;
+    if (!gatewayOpen && !userMenuOpen) return;
     const onKeyDown = (e) => {
       if (e.key !== 'Escape') return;
-      if (branchMenuOpen) {
-        e.preventDefault();
-        setBranchMenuOpen(false);
-      } else if (userMenuOpen) {
+      if (userMenuOpen) {
         e.preventDefault();
         setUserMenuOpen(false);
       } else if (gatewayOpen) {
@@ -185,39 +134,17 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [gatewayOpen, branchMenuOpen, userMenuOpen]);
+  }, [gatewayOpen, userMenuOpen]);
 
-  const activeBranchObj = useMemo(
-    () => branchesList.find((b) => String(b.branch_id) === String(selectedBranchId)) || null,
-    [branchesList, selectedBranchId]
-  );
-
+  // Strict read-only tenant label per role (Branch switching is completely disabled)
   const activeBranchName =
     effectiveMode === 'super_admin'
       ? 'Platform Console'
       : effectiveMode === 'employee'
-      ? user?.department || user?.company_name || 'Staff Desk'
+      ? `${user?.company_name || 'Organization'} · ${user?.branch_name || user?.department || 'Staff Desk'}`
       : effectiveMode === 'company'
-      ? (activeBranchObj
-          ? `Company Admin · #${activeBranchObj.branch_id} ${activeBranchObj.branch_name}`
-          : user?.company_name || 'Company Admin')
-      : activeBranchObj?.branch_name ||
-        user?.branch_name ||
-        user?.company_name ||
-        'Branch';
-
-  const canSwitchBranch =
-    effectiveMode === 'company' && !user?.branch_id && branchesList.length > 1;
-
-  const handleSelectBranch = (branchId) => {
-    const idStr = String(branchId);
-    setSelectedBranchId(idStr);
-    if (companyId) {
-      localStorage.setItem(`active_branch_id_${companyId}`, idStr);
-    }
-    window.dispatchEvent(new CustomEvent('tectum:branch-change', { detail: { branchId: idStr } }));
-    setBranchMenuOpen(false);
-  };
+      ? (user?.company_name || 'Company Admin')
+      : `${user?.company_name ? `${user.company_name} · ` : ''}${user?.branch_name || 'Assigned Branch'}`;
 
   const closeGatewayAndRestoreFocus = () => {
     setGatewayOpen(false);
@@ -225,9 +152,9 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
     setTimeout(() => gatewayTriggerRef.current?.focus(), 0);
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
     setUserMenuOpen(false);
-    logout();
+    await logout();
     navigate('/login');
   };
 
@@ -267,7 +194,7 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
           </span>
         </button>
 
-        {!isGatewayLanding && (
+        {effectiveMode === 'branch' && !isGatewayLanding && (
           <>
             <span className="h-5 w-px bg-[#dce6f2] shrink-0" aria-hidden="true" />
             <div ref={gatewayWrapRef} className="relative">
@@ -308,9 +235,9 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
         )}
       </div>
 
-      {/* RIGHT: Financial Year Switcher + Active Branch + User Avatar */}
+      {/* RIGHT: Financial Year Switcher (Branch Admin only) + Read-Only Tenant Badge + User Avatar */}
       <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
-        {effectiveMode !== 'super_admin' && financialYears.length > 0 && activeFY && (
+        {effectiveMode === 'branch' && financialYears.length > 0 && activeFY && (
           <>
             <div
               className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#f4f8fe] border border-[#d6e2f0] hover:border-[#1d6ce0] text-[12.5px] font-semibold text-[#0f2544] transition"
@@ -335,59 +262,13 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
           </>
         )}
 
-        {/* Branch Indicator / Switcher */}
-        <div ref={branchWrapRef} className="relative">
-          {canSwitchBranch ? (
-            <button
-              type="button"
-              onClick={() => setBranchMenuOpen((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[13px] font-medium text-[#0f2544] hover:bg-[#f4f9ff] transition"
-              title="Active Branch"
-            >
-              <Building2 className="w-4 h-4 text-[#475d79] shrink-0" />
-              <span className="max-w-[140px] sm:max-w-[200px] truncate">{activeBranchName}</span>
-              <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-            </button>
-          ) : (
-            <div
-              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[13px] font-medium text-[#0f2544]"
-              title={user?.company_name ? `${user.company_name} · ${activeBranchName}` : activeBranchName}
-            >
-              <Building2 className="w-4 h-4 text-[#475d79] shrink-0" />
-              <span className="max-w-[140px] sm:max-w-[280px] truncate">{activeBranchName}</span>
-            </div>
-          )}
-
-          {branchMenuOpen && canSwitchBranch && (
-            <div
-              data-tectum-open-overlay="true"
-              className="absolute right-0 top-[calc(100%+6px)] w-60 bg-white border border-[#d6e2f0] rounded-xl shadow-lg p-1.5 z-50"
-            >
-              <div className="px-2.5 py-1.5 text-[10.5px] font-bold uppercase tracking-wider text-slate-400">
-                Active Branch
-              </div>
-              <div className="max-h-60 overflow-y-auto space-y-0.5">
-                {branchesList.map((b) => {
-                  const isCurrent = String(b.branch_id) === String(selectedBranchId);
-                  return (
-                    <button
-                      key={b.branch_id}
-                      type="button"
-                      onClick={() => handleSelectBranch(b.branch_id)}
-                      className={`w-full px-2.5 py-1.5 rounded-lg text-left text-xs flex items-center justify-between gap-2 transition ${
-                        isCurrent
-                          ? 'bg-[#e8f2ff] text-[#0b5ed7] font-semibold'
-                          : 'text-slate-700 hover:bg-[#f4f9ff]'
-                      }`}
-                    >
-                      <span className="truncate">{b.branch_name}</span>
-                      {isCurrent && <Check className="w-3.5 h-3.5 shrink-0" />}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+        {/* Read-Only Role / Company / Branch Identity Indicator (Branch switching disabled) */}
+        <div
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#f8fbff] border border-[#e2edf9] text-[13px] font-medium text-[#0f2544]"
+          title={activeBranchName}
+        >
+          <Building2 className="w-4 h-4 text-[#1d6ce0] shrink-0" />
+          <span className="max-w-[160px] sm:max-w-[280px] truncate">{activeBranchName}</span>
         </div>
 
         <span className="h-5 w-px bg-[#dce6f2] shrink-0" aria-hidden="true" />
@@ -426,7 +307,7 @@ const TectumWorkspaceHeader = ({ mode = 'company' }) => {
                 </div>
               </div>
 
-              {financialYears.length > 0 && activeFY && (
+              {effectiveMode === 'branch' && financialYears.length > 0 && activeFY && (
                 <div className="px-2.5 py-2 border-b border-slate-100 space-y-1.5">
                   <div className="flex items-center justify-between">
                     <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1">

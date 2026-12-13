@@ -75,7 +75,16 @@ export const createRawMaterialCategory = async (req, res) => {
 export const updateRawMaterialCategory = async (req, res) => {
     try {
         const { id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.user?.branch_id || null;
         const { name, description, status } = req.body;
+
+        const params = [name, description, status, id, companyId];
+        let scopeSql = 'WHERE id = $4 AND company_id = $5';
+        if (branchId) {
+            params.push(Number(branchId));
+            scopeSql += ` AND (branch_id IS NULL OR branch_id = $${params.length})`;
+        }
 
         const result = await pool.query(`
             UPDATE raw_material_categories SET
@@ -83,9 +92,9 @@ export const updateRawMaterialCategory = async (req, res) => {
                 description = COALESCE($2, description),
                 status = COALESCE($3, status),
                 updated_at = CURRENT_TIMESTAMP
-            WHERE id = $4
+            ${scopeSql}
             RETURNING *
-        `, [name, description, status, id]);
+        `, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Category not found' });
@@ -101,11 +110,22 @@ export const updateRawMaterialCategory = async (req, res) => {
 export const deleteRawMaterialCategory = async (req, res) => {
     try {
         const { id } = req.params;
-        await pool.query(`UPDATE raw_materials SET category_id = NULL WHERE category_id = $1`, [id]);
-        const result = await pool.query(`DELETE FROM raw_material_categories WHERE id = $1 RETURNING *`, [id]);
-        if (result.rows.length === 0) {
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.user?.branch_id || null;
+        const params = [id, companyId];
+        let scopeSql = 'WHERE id = $1 AND company_id = $2';
+        if (branchId) {
+            params.push(Number(branchId));
+            scopeSql += ` AND (branch_id IS NULL OR branch_id = $${params.length})`;
+        }
+
+        const check = await pool.query(`SELECT id FROM raw_material_categories ${scopeSql}`, params);
+        if (check.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Category not found' });
         }
+
+        await pool.query(`UPDATE raw_materials SET category_id = NULL WHERE category_id = $1 AND company_id = $2`, [id, companyId]);
+        const result = await pool.query(`DELETE FROM raw_material_categories ${scopeSql} RETURNING *`, params);
         return res.status(200).json({ success: true, message: 'Category deleted' });
     } catch (error) {
         console.error('Error deleting category:', error);
@@ -188,7 +208,16 @@ export const createProductCategory = async (req, res) => {
 export const updateProductCategory = async (req, res) => {
     try {
         const { id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.user?.branch_id || null;
         const { name, description, status } = req.body;
+
+        const params = [name, description, status, id, companyId];
+        let scopeSql = 'WHERE id = $4 AND company_id = $5';
+        if (branchId) {
+            params.push(Number(branchId));
+            scopeSql += ` AND (branch_id IS NULL OR branch_id = $${params.length})`;
+        }
 
         const result = await pool.query(`
             UPDATE product_categories SET
@@ -196,9 +225,9 @@ export const updateProductCategory = async (req, res) => {
                 description = COALESCE($2, description),
                 status = COALESCE($3, status),
                 updated_at = CURRENT_TIMESTAMP
-            WHERE id = $4
+            ${scopeSql}
             RETURNING *
-        `, [name, description, status, id]);
+        `, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Category not found' });
@@ -214,11 +243,22 @@ export const updateProductCategory = async (req, res) => {
 export const deleteProductCategory = async (req, res) => {
     try {
         const { id } = req.params;
-        await pool.query(`UPDATE products SET category_id = NULL WHERE category_id = $1`, [id]);
-        const result = await pool.query(`DELETE FROM product_categories WHERE id = $1 RETURNING *`, [id]);
-        if (result.rows.length === 0) {
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.user?.branch_id || null;
+        const params = [id, companyId];
+        let scopeSql = 'WHERE id = $1 AND company_id = $2';
+        if (branchId) {
+            params.push(Number(branchId));
+            scopeSql += ` AND (branch_id IS NULL OR branch_id = $${params.length})`;
+        }
+
+        const check = await pool.query(`SELECT id FROM product_categories ${scopeSql}`, params);
+        if (check.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Category not found' });
         }
+
+        await pool.query(`UPDATE products SET category_id = NULL WHERE category_id = $1 AND company_id = $2`, [id, companyId]);
+        const result = await pool.query(`DELETE FROM product_categories ${scopeSql} RETURNING *`, params);
         return res.status(200).json({ success: true, message: 'Category deleted' });
     } catch (error) {
         console.error('Error deleting product category:', error);

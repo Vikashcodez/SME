@@ -6,6 +6,9 @@ import {
     getTallyImportById,
     previewTallyImport,
     executeTallyImport,
+    previewTallyXmlExportEndpoint,
+    exportTallyXmlBundle,
+    getTallyExportHistory,
     exportTallyXmlFile,
     getXmlMappingProfiles,
     saveXmlMappingProfile,
@@ -61,7 +64,7 @@ import {
     getDayBookMonthlySummary,
     reverseVoucher
 } from '../controllers/Accounting.Controller.js';
-import { authenticate, enforceTenantScope } from '../middleware/auth.js';
+import { authenticate, enforceTenantScope, requireRoles, CANONICAL_ROLES } from '../middleware/auth.js';
 
 const router = express.Router();
 const tallyUpload = multer({
@@ -71,6 +74,7 @@ const tallyUpload = multer({
 
 router.use(authenticate);
 router.use(enforceTenantScope);
+router.use(requireRoles(CANONICAL_ROLES.BRANCH_ADMIN));
 
 // Chart of Accounts & Groups
 router.get('/chart-of-accounts', getChartOfAccounts);
@@ -143,6 +147,9 @@ router.post('/tally-imports/mapping-profiles', saveXmlMappingProfile);
 router.delete('/tally-imports/mapping-profiles/:profile_id', deleteXmlMappingProfile);
 router.post('/tally-imports/preview', tallyUpload.single('file'), previewTallyImport);
 router.post('/tally-imports/execute', tallyUpload.single('file'), executeTallyImport);
+router.post('/tally-imports/export-preview', previewTallyXmlExportEndpoint);
+router.post('/tally-imports/export-bundle', exportTallyXmlBundle);
+router.get('/tally-imports/export-history', getTallyExportHistory);
 router.get('/tally-imports/export', exportTallyXmlFile);
 
 export default router;

@@ -325,10 +325,12 @@ export const getRawMaterialById = async (req, res) => {
     }
 };
 
-// 4. Update raw material
+// 4. Update raw material (strictly company + branch scoped)
 export const updateRawMaterial = async (req, res) => {
     try {
         const { material_id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const scopedBranchId = req.scopeBranchId || req.user?.branch_id || null;
         const {
             branch_id,
             material_code,
@@ -349,7 +351,13 @@ export const updateRawMaterial = async (req, res) => {
 
         const updatedBy = req.user?.employee_id || null;
 
-        const check = await pool.query('SELECT * FROM raw_materials WHERE material_id = $1', [material_id]);
+        const checkParams = [material_id, companyId];
+        let checkSql = 'SELECT * FROM raw_materials WHERE material_id = $1 AND company_id = $2';
+        if (scopedBranchId) {
+            checkParams.push(Number(scopedBranchId));
+            checkSql += ` AND (branch_id IS NULL OR branch_id = $${checkParams.length})`;
+        }
+        const check = await pool.query(checkSql, checkParams);
         if (check.rows.length === 0) {
             return res.status(404).json({
                 success: false,
@@ -369,7 +377,7 @@ export const updateRawMaterial = async (req, res) => {
             }
         };
 
-        addField('branch_id', branch_id !== undefined ? (branch_id || null) : undefined);
+        addField('branch_id', scopedBranchId ? Number(scopedBranchId) : (branch_id !== undefined ? (branch_id || null) : undefined));
         addField('material_code', material_code !== undefined ? material_code.trim().toUpperCase() : undefined);
         addField('material_name', material_name !== undefined ? material_name.trim() : undefined);
         addField('category', category !== undefined ? category.trim() : undefined);
@@ -391,11 +399,11 @@ export const updateRawMaterial = async (req, res) => {
 
         updateFields.push(`updated_at = CURRENT_TIMESTAMP`);
 
-        values.push(material_id);
+        values.push(material_id, companyId);
         const query = `
             UPDATE raw_materials
             SET ${updateFields.join(', ')}
-            WHERE material_id = $${counter}
+            WHERE material_id = $${counter} AND company_id = $${counter + 1}
             RETURNING *
         `;
 
@@ -416,19 +424,27 @@ export const updateRawMaterial = async (req, res) => {
     }
 };
 
-// 5. Soft delete / deactive raw material
+// 5. Soft delete / deactive raw material (strictly company + branch scoped)
 export const softDeleteRawMaterial = async (req, res) => {
     try {
         const { material_id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const scopedBranchId = req.scopeBranchId || req.user?.branch_id || null;
+        const params = [material_id, companyId];
+        let scopeSql = 'WHERE material_id = $1 AND company_id = $2';
+        if (scopedBranchId) {
+            params.push(Number(scopedBranchId));
+            scopeSql += ` AND (branch_id IS NULL OR branch_id = $${params.length})`;
+        }
 
         const query = `
             UPDATE raw_materials
             SET is_active = false, status = 'Inactive', updated_at = CURRENT_TIMESTAMP
-            WHERE material_id = $1
+            ${scopeSql}
             RETURNING *
         `;
 
-        const result = await pool.query(query, [material_id]);
+        const result = await pool.query(query, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({
@@ -452,19 +468,27 @@ export const softDeleteRawMaterial = async (req, res) => {
     }
 };
 
-// 6. Restore raw material
+// 6. Restore raw material (strictly company + branch scoped)
 export const restoreRawMaterial = async (req, res) => {
     try {
         const { material_id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const scopedBranchId = req.scopeBranchId || req.user?.branch_id || null;
+        const params = [material_id, companyId];
+        let scopeSql = 'WHERE material_id = $1 AND company_id = $2';
+        if (scopedBranchId) {
+            params.push(Number(scopedBranchId));
+            scopeSql += ` AND (branch_id IS NULL OR branch_id = $${params.length})`;
+        }
 
         const query = `
             UPDATE raw_materials
             SET is_active = true, status = 'Active', updated_at = CURRENT_TIMESTAMP
-            WHERE material_id = $1
+            ${scopeSql}
             RETURNING *
         `;
 
-        const result = await pool.query(query, [material_id]);
+        const result = await pool.query(query, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({

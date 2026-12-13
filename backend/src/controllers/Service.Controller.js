@@ -288,11 +288,17 @@ export const updateService = async (req, res) => {
             branch_id
         } = req.body;
 
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const scopedBranchId = req.scopeBranchId || req.user?.branch_id || null;
         const performedBy = req.user?.employee_id || null;
 
-        // Verify service exists
-        const checkQuery = `SELECT * FROM services WHERE service_id = $1`;
-        const checkRes = await client.query(checkQuery, [id]);
+        const checkParams = [id, companyId];
+        let checkQuery = `SELECT * FROM services WHERE service_id = $1 AND company_id = $2`;
+        if (scopedBranchId) {
+            checkParams.push(Number(scopedBranchId));
+            checkQuery += ` AND (branch_id IS NULL OR branch_id = $${checkParams.length})`;
+        }
+        const checkRes = await client.query(checkQuery, checkParams);
         if (checkRes.rows.length === 0) {
             return res.status(404).json({
                 success: false,
@@ -352,7 +358,7 @@ export const updateService = async (req, res) => {
                 branch_id = COALESCE($17, branch_id),
                 updated_by = $18,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE service_id = $19
+            WHERE service_id = $19 AND company_id = $20
             RETURNING *
         `;
 
@@ -373,9 +379,10 @@ export const updateService = async (req, res) => {
             photo_2,
             photo_3,
             status || null,
-            branch_id !== undefined ? branch_id : null,
+            scopedBranchId ? Number(scopedBranchId) : (branch_id !== undefined ? branch_id : null),
             performedBy,
-            id
+            id,
+            companyId
         ]);
 
         return res.status(200).json({
@@ -395,18 +402,26 @@ export const updateService = async (req, res) => {
     }
 };
 
-// 5. Soft Delete Service
+// 5. Soft Delete Service (strictly company + branch scoped)
 export const softDeleteService = async (req, res) => {
     try {
         const { id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const scopedBranchId = req.scopeBranchId || req.user?.branch_id || null;
         const performedBy = req.user?.employee_id || null;
+        const params = [performedBy, id, companyId];
+        let scopeSql = 'WHERE service_id = $2 AND company_id = $3';
+        if (scopedBranchId) {
+            params.push(Number(scopedBranchId));
+            scopeSql += ` AND (branch_id IS NULL OR branch_id = $${params.length})`;
+        }
 
         const result = await pool.query(`
             UPDATE services
             SET is_active = false, status = 'Inactive', updated_by = $1, updated_at = CURRENT_TIMESTAMP
-            WHERE service_id = $2
+            ${scopeSql}
             RETURNING service_id, service_name, status, is_active
-        `, [performedBy, id]);
+        `, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({
@@ -430,18 +445,26 @@ export const softDeleteService = async (req, res) => {
     }
 };
 
-// 6. Restore Service
+// 6. Restore Service (strictly company + branch scoped)
 export const restoreService = async (req, res) => {
     try {
         const { id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const scopedBranchId = req.scopeBranchId || req.user?.branch_id || null;
         const performedBy = req.user?.employee_id || null;
+        const params = [performedBy, id, companyId];
+        let scopeSql = 'WHERE service_id = $2 AND company_id = $3';
+        if (scopedBranchId) {
+            params.push(Number(scopedBranchId));
+            scopeSql += ` AND (branch_id IS NULL OR branch_id = $${params.length})`;
+        }
 
         const result = await pool.query(`
             UPDATE services
             SET is_active = true, status = 'Active', updated_by = $1, updated_at = CURRENT_TIMESTAMP
-            WHERE service_id = $2
+            ${scopeSql}
             RETURNING service_id, service_name, status, is_active
-        `, [performedBy, id]);
+        `, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({

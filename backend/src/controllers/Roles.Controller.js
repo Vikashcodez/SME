@@ -1,12 +1,14 @@
-import pool from '../config/database.js'; 
-import { resolveBranchId } from '../services/ForeignKeyResolver.js'; 
+import pool from '../config/database.js';
+import { resolveBranchId } from '../services/ForeignKeyResolver.js';
+import { getTenantScope, enforceScopedBranchParam } from '../utils/tenantScope.js';
 
-// Create a new role
+// Create a new role (strictly scoped to caller's company & branch)
 export const createRole = async (req, res) => {
     try {
-        const { company_id, branch_id, role_name, role_description, is_active } = req.body;
+        const { companyId: company_id, branchId: scopedBranchId } = getTenantScope(req);
+        const { role_name, role_description, is_active } = req.body;
+        const branch_id = scopedBranchId || req.body?.branch_id;
 
-        // Validate required fields
         if (!company_id || !branch_id || !role_name) {
             return res.status(400).json({
                 success: false,
@@ -45,18 +47,20 @@ export const createRole = async (req, res) => {
     }
 };
 
-// Edit/Update a role
+// Edit/Update a role (strictly within caller's company & branch)
 export const updateRole = async (req, res) => {
     try {
         const { role_id } = req.params;
-        const { company_id, branch_id, role_name, role_description, is_active } = req.body;
+        const { companyId: company_id, branchId: scopedBranchId } = getTenantScope(req);
+        const { role_name, role_description, is_active } = req.body;
 
-        // Check if role exists and is not soft deleted
-        const checkQuery = `
-            SELECT * FROM roles 
-            WHERE role_id = $1 AND is_active = true
-        `;
-        const checkResult = await pool.query(checkQuery, [role_id]);
+        const checkParams = [role_id, company_id];
+        let checkQuery = `SELECT * FROM roles WHERE role_id = $1 AND company_id = $2 AND is_active = true`;
+        if (scopedBranchId) {
+            checkParams.push(scopedBranchId);
+            checkQuery += ` AND branch_id = $${checkParams.length}`;
+        }
+        const checkResult = await pool.query(checkQuery, checkParams);
 
         if (checkResult.rows.length === 0) {
             return res.status(404).json({
@@ -65,25 +69,13 @@ export const updateRole = async (req, res) => {
             });
         }
 
-        // Build dynamic update query
         let updateFields = [];
         let values = [];
         let paramCounter = 1;
 
-        if (company_id !== undefined) {
-            updateFields.push(`company_id = $${paramCounter}`);
-            values.push(company_id);
-            paramCounter++;
-        }
-        if (branch_id !== undefined) {
-            updateFields.push(`branch_id = $${paramCounter}`);
-            values.push(branch_id);
-            paramCounter++;
-        }
         if (role_name !== undefined) {
-            updateFields.push(`role_name = $${paramCounter}`);
+            updateFields.push(`role_name = $${paramCounter++}`);
             values.push(role_name);
-            paramCounter++;
         }
         if (role_description !== undefined) {
             updateFields.push(`role_description = $${paramCounter}`);
@@ -103,11 +95,16 @@ export const updateRole = async (req, res) => {
             });
         }
 
-        values.push(role_id);
+        values.push(role_id, company_id);
+        let whereClause = `WHERE role_id = $${paramCounter++} AND company_id = $${paramCounter++}`;
+        if (scopedBranchId) {
+            values.push(scopedBranchId);
+            whereClause += ` AND branch_id = $${paramCounter++}`;
+        }
         const query = `
-            UPDATE roles 
+            UPDATE roles
             SET ${updateFields.join(', ')}
-            WHERE role_id = $${paramCounter}
+            ${whereClause}
             RETURNING *
         `;
 
@@ -128,23 +125,24 @@ export const updateRole = async (req, res) => {
     }
 };
 
-// Display roles by branch_id (with optional filters)
+// Display roles by branch_id (enforces caller's authorized company & branch)
 export const getRolesByBranch = async (req, res) => {
     try {
-        const { branch_id } = req.params;
-        const { is_active, company_id, role_name } = req.query;
+        const { allowed, effectiveBranchId } = enforceScopedBranchParam(req, res, req.params.branch_id);
+        if (!allowed) return;
+        const { companyId: scopedCompanyId } = getTenantScope(req);
+        const branch_id = effectiveBranchId || req.params.branch_id;
+        const { is_active, role_name } = req.query;
 
-        // Validate branch_id
-        if (!branch_id) {
+        if (!branch_id || !scopedCompanyId) {
             return res.status(400).json({
                 success: false,
-                message: 'branch_id is required'
+                message: 'company_id and branch_id are required'
             });
         }
 
-        // Build query with filters
         let query = `
-            SELECT 
+            SELECT
                 r.role_id,
                 r.company_id,
                 r.branch_id,
@@ -157,23 +155,15 @@ export const getRolesByBranch = async (req, res) => {
             FROM roles r
             LEFT JOIN companies c ON r.company_id = c.company_id
             LEFT JOIN branches b ON r.branch_id = b.branch_id
-            WHERE r.branch_id = $1
+            WHERE r.branch_id = $1 AND r.company_id = $2
         `;
 
-        let values = [branch_id];
-        let paramCounter = 2;
+        let values = [branch_id, scopedCompanyId];
+        let paramCounter = 3;
 
-        // Apply filters
         if (is_active !== undefined) {
-            query += ` AND r.is_active = $${paramCounter}`;
+            query += ` AND r.is_active = $${paramCounter++}`;
             values.push(is_active === 'true' || is_active === true);
-            paramCounter++;
-        }
-
-        if (company_id) {
-            query += ` AND r.company_id = $${paramCounter}`;
-            values.push(company_id);
-            paramCounter++;
         }
 
         if (role_name) {
@@ -203,13 +193,15 @@ export const getRolesByBranch = async (req, res) => {
     }
 };
 
-// Get a single role by ID
+// Get a single role by ID (strictly within caller's company & branch)
 export const getRoleById = async (req, res) => {
     try {
         const { role_id } = req.params;
+        const { companyId: scopedCompanyId, branchId: scopedBranchId } = getTenantScope(req);
+        const params = [role_id, scopedCompanyId];
 
-        const query = `
-            SELECT 
+        let query = `
+            SELECT
                 r.role_id,
                 r.company_id,
                 r.branch_id,
@@ -222,10 +214,14 @@ export const getRoleById = async (req, res) => {
             FROM roles r
             LEFT JOIN companies c ON r.company_id = c.company_id
             LEFT JOIN branches b ON r.branch_id = b.branch_id
-            WHERE r.role_id = $1 AND r.is_active = true
+            WHERE r.role_id = $1 AND r.company_id = $2 AND r.is_active = true
         `;
+        if (scopedBranchId) {
+            params.push(scopedBranchId);
+            query += ` AND r.branch_id = $${params.length}`;
+        }
 
-        const result = await pool.query(query, [role_id]);
+        const result = await pool.query(query, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({
@@ -248,34 +244,29 @@ export const getRoleById = async (req, res) => {
     }
 };
 
-// Soft delete a role (set is_active to false)
+// Soft delete a role (strictly within caller's company & branch)
 export const softDeleteRole = async (req, res) => {
     try {
         const { role_id } = req.params;
+        const { companyId: scopedCompanyId, branchId: scopedBranchId } = getTenantScope(req);
+        const params = [role_id, scopedCompanyId];
+        let scopeSql = `WHERE role_id = $1 AND company_id = $2 AND is_active = true`;
+        if (scopedBranchId) {
+            params.push(scopedBranchId);
+            scopeSql += ` AND branch_id = $${params.length}`;
+        }
 
-        // Check if role exists and is currently active
-        const checkQuery = `
-            SELECT * FROM roles 
-            WHERE role_id = $1 AND is_active = true
-        `;
-        const checkResult = await pool.query(checkQuery, [role_id]);
+        const result = await pool.query(
+            `UPDATE roles SET is_active = false ${scopeSql} RETURNING *`,
+            params
+        );
 
-        if (checkResult.rows.length === 0) {
+        if (result.rows.length === 0) {
             return res.status(404).json({
                 success: false,
                 message: 'Role not found or already deleted'
             });
         }
-
-        // Soft delete - set is_active to false
-        const query = `
-            UPDATE roles 
-            SET is_active = false
-            WHERE role_id = $1
-            RETURNING *
-        `;
-
-        const result = await pool.query(query, [role_id]);
 
         res.status(200).json({
             success: true,
@@ -292,34 +283,29 @@ export const softDeleteRole = async (req, res) => {
     }
 };
 
-// Restore a soft deleted role
+// Restore a soft deleted role (strictly within caller's company & branch)
 export const restoreRole = async (req, res) => {
     try {
         const { role_id } = req.params;
+        const { companyId: scopedCompanyId, branchId: scopedBranchId } = getTenantScope(req);
+        const params = [role_id, scopedCompanyId];
+        let scopeSql = `WHERE role_id = $1 AND company_id = $2 AND is_active = false`;
+        if (scopedBranchId) {
+            params.push(scopedBranchId);
+            scopeSql += ` AND branch_id = $${params.length}`;
+        }
 
-        // Check if role exists and is inactive
-        const checkQuery = `
-            SELECT * FROM roles 
-            WHERE role_id = $1 AND is_active = false
-        `;
-        const checkResult = await pool.query(checkQuery, [role_id]);
+        const result = await pool.query(
+            `UPDATE roles SET is_active = true ${scopeSql} RETURNING *`,
+            params
+        );
 
-        if (checkResult.rows.length === 0) {
+        if (result.rows.length === 0) {
             return res.status(404).json({
                 success: false,
                 message: 'Role not found or already active'
             });
         }
-
-        // Restore role - set is_active to true
-        const query = `
-            UPDATE roles 
-            SET is_active = true
-            WHERE role_id = $1
-            RETURNING *
-        `;
-
-        const result = await pool.query(query, [role_id]);
 
         res.status(200).json({
             success: true,
@@ -340,9 +326,8 @@ export const restoreRole = async (req, res) => {
 export const bulkImportRoles = async (req, res) => {
     const client = await pool.connect();
     try {
-        const { items, company_id, branch_id } = req.body;
-        const effectiveCompanyId = company_id || req.user?.company_id;
-        const defaultBranchId = branch_id || req.user?.branch_id || null;
+        const { items } = req.body;
+        const { companyId: effectiveCompanyId, branchId: defaultBranchId } = getTenantScope(req);
 
         if (!effectiveCompanyId) {
             return res.status(400).json({ success: false, message: 'Company ID is required.' });

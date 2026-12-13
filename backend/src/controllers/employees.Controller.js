@@ -1,16 +1,16 @@
-import pool from '../config/database.js'; 
-import bcrypt from 'bcrypt'; 
-import { resolveBranchId, resolveDepartmentId, resolveRoleId } from '../services/ForeignKeyResolver.js'; 
+import pool from '../config/database.js';
+import bcrypt from 'bcryptjs';
+import { resolveBranchId, resolveDepartmentId, resolveRoleId } from '../services/ForeignKeyResolver.js';
+import { getTenantScope } from '../utils/tenantScope.js';
 
 // Default password for new employees
 const DEFAULT_PASSWORD = 'welcome';
 
-// Create a new employee (password set to default "welcome")
+// Create a new employee (strictly bound to caller's company & branch)
 export const createEmployee = async (req, res) => {
     try {
+        const { companyId: company_id, branchId: scopedBranchId } = getTenantScope(req);
         const {
-            company_id,
-            branch_id,
             first_name,
             last_name,
             employee_code,
@@ -23,6 +23,7 @@ export const createEmployee = async (req, res) => {
             date_of_joining,
             address
         } = req.body;
+        const branch_id = scopedBranchId || req.body?.branch_id;
 
         // Validate required fields
         if (!company_id || !branch_id || !first_name || !employee_code || !email || !phone_number) {
@@ -102,13 +103,12 @@ export const createEmployee = async (req, res) => {
     }
 };
 
-// Edit/Update an employee
+// Edit/Update an employee (strictly within caller's company & branch; cannot elevate privilege or cross-assign tenant)
 export const updateEmployee = async (req, res) => {
     try {
         const { employee_id } = req.params;
+        const { companyId: scopedCompanyId, branchId: scopedBranchId } = getTenantScope(req);
         const {
-            company_id,
-            branch_id,
             first_name,
             last_name,
             employee_code,
@@ -120,12 +120,17 @@ export const updateEmployee = async (req, res) => {
             role,
             date_of_joining,
             address,
-            password
+            password,
+            is_active
         } = req.body;
 
-        // Check if employee exists
-        const checkQuery = `SELECT * FROM employees WHERE employee_id = $1`;
-        const checkResult = await pool.query(checkQuery, [employee_id]);
+        const checkParams = [employee_id, scopedCompanyId];
+        let checkQuery = `SELECT * FROM employees WHERE employee_id = $1 AND company_id = $2 AND COALESCE(is_company_admin, FALSE) = FALSE`;
+        if (scopedBranchId) {
+            checkParams.push(scopedBranchId);
+            checkQuery += ` AND branch_id = $${checkParams.length}`;
+        }
+        const checkResult = await pool.query(checkQuery, checkParams);
 
         if (checkResult.rows.length === 0) {
             return res.status(404).json({
@@ -152,25 +157,14 @@ export const updateEmployee = async (req, res) => {
             }
         }
 
-        // Build dynamic update query
+        // Build dynamic update query (never alter company_id / branch_id / admin flags from branch handler)
         let updateFields = [];
         let values = [];
         let paramCounter = 1;
 
-        if (company_id !== undefined) {
-            updateFields.push(`company_id = $${paramCounter}`);
-            values.push(company_id);
-            paramCounter++;
-        }
-        if (branch_id !== undefined) {
-            updateFields.push(`branch_id = $${paramCounter}`);
-            values.push(branch_id);
-            paramCounter++;
-        }
         if (first_name !== undefined) {
-            updateFields.push(`first_name = $${paramCounter}`);
+            updateFields.push(`first_name = $${paramCounter++}`);
             values.push(first_name);
-            paramCounter++;
         }
         if (last_name !== undefined) {
             updateFields.push(`last_name = $${paramCounter}`);
@@ -224,9 +218,14 @@ export const updateEmployee = async (req, res) => {
         }
         if (password !== undefined) {
             const hashedPassword = await bcrypt.hash(password, 10);
-            updateFields.push(`password = $${paramCounter}`);
+            updateFields.push(`password = $${paramCounter++}`);
             values.push(hashedPassword);
-            paramCounter++;
+            updateFields.push(`token_version = COALESCE(token_version, 1) + 1`);
+        }
+        if (typeof is_active === 'boolean') {
+            updateFields.push(`is_active = $${paramCounter++}`);
+            values.push(is_active);
+            updateFields.push(`token_version = COALESCE(token_version, 1) + 1`);
         }
 
         if (updateFields.length === 0) {
@@ -236,17 +235,30 @@ export const updateEmployee = async (req, res) => {
             });
         }
 
-        values.push(employee_id);
+        values.push(employee_id, scopedCompanyId);
+        let whereClause = `WHERE employee_id = $${paramCounter++} AND company_id = $${paramCounter++}`;
+        if (scopedBranchId) {
+            values.push(scopedBranchId);
+            whereClause += ` AND branch_id = $${paramCounter++}`;
+        }
         const query = `
-            UPDATE employees 
-            SET ${updateFields.join(', ')}
-            WHERE employee_id = $${paramCounter}
+            UPDATE employees
+            SET ${updateFields.join(', ')}, updated_at = CURRENT_TIMESTAMP
+            ${whereClause}
             RETURNING employee_id, company_id, branch_id, first_name, last_name,
                       employee_code, email, phone_number, dob, gender, department,
-                      role, date_of_joining, address, created_at
+                      role, date_of_joining, address, COALESCE(is_active, TRUE) AS is_active, created_at
         `;
 
         const result = await pool.query(query, values);
+
+        if (is_active === false || password !== undefined) {
+            await pool.query(
+                `UPDATE user_sessions SET is_revoked = TRUE, revoked_at = CURRENT_TIMESTAMP, revoked_reason = 'ACCOUNT_UPDATED'
+                 WHERE employee_id = $1 AND is_revoked = FALSE`,
+                [employee_id]
+            );
+        }
 
         res.status(200).json({
             success: true,
@@ -263,16 +275,17 @@ export const updateEmployee = async (req, res) => {
     }
 };
 
-// Display employees by company_id OR branch_id (via query params)
+// Display employees strictly scoped to caller's authorized company and branch
 export const getEmployees = async (req, res) => {
     try {
-        const { company_id, branch_id, department, role, gender, search } = req.query;
+        const { companyId: company_id, branchId: scopedBranchId } = getTenantScope(req);
+        const { department, role, gender, search } = req.query;
+        const branch_id = scopedBranchId || req.query?.branch_id || null;
 
-        // Require at least one of company_id or branch_id
-        if (!company_id && !branch_id) {
-            return res.status(400).json({
+        if (!company_id) {
+            return res.status(403).json({
                 success: false,
-                message: 'Either company_id or branch_id is required as a query parameter'
+                message: 'Company scope is required'
             });
         }
 
@@ -378,13 +391,15 @@ export const getEmployees = async (req, res) => {
     }
 };
 
-// Get a single employee by ID
+// Get a single employee by ID (strictly within caller's company & branch)
 export const getEmployeeById = async (req, res) => {
     try {
         const { employee_id } = req.params;
+        const { companyId: scopedCompanyId, branchId: scopedBranchId } = getTenantScope(req);
+        const params = [employee_id, scopedCompanyId];
 
-        const query = `
-            SELECT 
+        let query = `
+            SELECT
                 e.employee_id,
                 e.company_id,
                 e.branch_id,
@@ -399,16 +414,21 @@ export const getEmployeeById = async (req, res) => {
                 e.role,
                 e.date_of_joining,
                 e.address,
+                COALESCE(e.is_active, TRUE) AS is_active,
                 e.created_at,
                 c.company_name,
                 b.branch_name
             FROM employees e
             LEFT JOIN companies c ON e.company_id = c.company_id
             LEFT JOIN branches b ON e.branch_id = b.branch_id
-            WHERE e.employee_id = $1
+            WHERE e.employee_id = $1 AND e.company_id = $2
         `;
+        if (scopedBranchId) {
+            params.push(scopedBranchId);
+            query += ` AND e.branch_id = $${params.length}`;
+        }
 
-        const result = await pool.query(query, [employee_id]);
+        const result = await pool.query(query, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({
@@ -431,25 +451,34 @@ export const getEmployeeById = async (req, res) => {
     }
 };
 
-// Delete an employee (hard delete)
+// Delete an employee (hard delete, strictly scoped, never Company Admin, never exposes password)
 export const deleteEmployee = async (req, res) => {
     try {
         const { employee_id } = req.params;
+        const { companyId: scopedCompanyId, branchId: scopedBranchId } = getTenantScope(req);
+        if (String(req.user?.employee_id || '') === String(employee_id)) {
+            return res.status(400).json({ success: false, message: 'Cannot delete your own active admin account.' });
+        }
 
-        // Check if employee exists
-        const checkQuery = `SELECT * FROM employees WHERE employee_id = $1`;
-        const checkResult = await pool.query(checkQuery, [employee_id]);
+        const params = [employee_id, scopedCompanyId];
+        let scopeSql = `WHERE employee_id = $1 AND company_id = $2 AND COALESCE(is_company_admin, FALSE) = FALSE AND COALESCE(is_baranch_admin, FALSE) = FALSE`;
+        if (scopedBranchId) {
+            params.push(scopedBranchId);
+            scopeSql += ` AND branch_id = $${params.length}`;
+        }
 
-        if (checkResult.rows.length === 0) {
+        const result = await pool.query(
+            `DELETE FROM employees ${scopeSql}
+             RETURNING employee_id, company_id, branch_id, first_name, last_name, employee_code, email, role`,
+            params
+        );
+
+        if (result.rows.length === 0) {
             return res.status(404).json({
                 success: false,
                 message: 'Employee not found'
             });
         }
-
-        // Hard delete
-        const query = `DELETE FROM employees WHERE employee_id = $1 RETURNING *`;
-        const result = await pool.query(query, [employee_id]);
 
         res.status(200).json({
             success: true,
@@ -466,13 +495,18 @@ export const deleteEmployee = async (req, res) => {
     }
 };
 
-// Reset employee password to default "welcome"
+// Reset employee password (strictly within caller's company & branch)
 export const resetEmployeePassword = async (req, res) => {
     try {
         const { employee_id } = req.params;
-
-        const checkQuery = `SELECT * FROM employees WHERE employee_id = $1`;
-        const checkResult = await pool.query(checkQuery, [employee_id]);
+        const { companyId: scopedCompanyId, branchId: scopedBranchId } = getTenantScope(req);
+        const params = [employee_id, scopedCompanyId];
+        let checkQuery = `SELECT employee_id FROM employees WHERE employee_id = $1 AND company_id = $2 AND COALESCE(is_company_admin, FALSE) = FALSE`;
+        if (scopedBranchId) {
+            params.push(scopedBranchId);
+            checkQuery += ` AND branch_id = $${params.length}`;
+        }
+        const checkResult = await pool.query(checkQuery, params);
 
         if (checkResult.rows.length === 0) {
             return res.status(404).json({
@@ -483,14 +517,18 @@ export const resetEmployeePassword = async (req, res) => {
 
         const hashedPassword = await bcrypt.hash(DEFAULT_PASSWORD, 10);
 
-        const query = `
-            UPDATE employees 
-            SET password = $1
-            WHERE employee_id = $2
-            RETURNING employee_id, first_name, last_name, email
-        `;
-
-        const result = await pool.query(query, [hashedPassword, employee_id]);
+        const result = await pool.query(
+            `UPDATE employees
+             SET password = $1, token_version = COALESCE(token_version, 1) + 1, updated_at = CURRENT_TIMESTAMP
+             WHERE employee_id = $2 AND company_id = $3
+             RETURNING employee_id, first_name, last_name, email`,
+            [hashedPassword, employee_id, scopedCompanyId]
+        );
+        await pool.query(
+            `UPDATE user_sessions SET is_revoked = TRUE, revoked_at = CURRENT_TIMESTAMP, revoked_reason = 'PASSWORD_RESET'
+             WHERE employee_id = $1 AND is_revoked = FALSE`,
+            [employee_id]
+        );
 
         res.status(200).json({
             success: true,
@@ -507,10 +545,11 @@ export const resetEmployeePassword = async (req, res) => {
     }
 };
 
-// Change employee password
+// Change employee password (strictly within caller's company & branch)
 export const changeEmployeePassword = async (req, res) => {
     try {
         const { employee_id } = req.params;
+        const { companyId: scopedCompanyId, branchId: scopedBranchId } = getTenantScope(req);
         const { old_password, new_password } = req.body;
 
         if (!old_password || !new_password) {
@@ -520,8 +559,13 @@ export const changeEmployeePassword = async (req, res) => {
             });
         }
 
-        const checkQuery = `SELECT * FROM employees WHERE employee_id = $1`;
-        const checkResult = await pool.query(checkQuery, [employee_id]);
+        const params = [employee_id, scopedCompanyId];
+        let checkQuery = `SELECT * FROM employees WHERE employee_id = $1 AND company_id = $2`;
+        if (scopedBranchId) {
+            params.push(scopedBranchId);
+            checkQuery += ` AND branch_id = $${params.length}`;
+        }
+        const checkResult = await pool.query(checkQuery, params);
 
         if (checkResult.rows.length === 0) {
             return res.status(404).json({
@@ -545,8 +589,14 @@ export const changeEmployeePassword = async (req, res) => {
         const hashedPassword = await bcrypt.hash(new_password, 10);
 
         await pool.query(
-            `UPDATE employees SET password = $1 WHERE employee_id = $2`,
-            [hashedPassword, employee_id]
+            `UPDATE employees SET password = $1, token_version = COALESCE(token_version, 1) + 1, updated_at = CURRENT_TIMESTAMP
+             WHERE employee_id = $2 AND company_id = $3`,
+            [hashedPassword, employee_id, scopedCompanyId]
+        );
+        await pool.query(
+            `UPDATE user_sessions SET is_revoked = TRUE, revoked_at = CURRENT_TIMESTAMP, revoked_reason = 'PASSWORD_CHANGED'
+             WHERE employee_id = $1 AND is_revoked = FALSE`,
+            [employee_id]
         );
 
         res.status(200).json({
@@ -567,9 +617,8 @@ export const changeEmployeePassword = async (req, res) => {
 export const bulkImportEmployees = async (req, res) => {
     const client = await pool.connect();
     try {
-        const { items, company_id, branch_id } = req.body;
-        const effectiveCompanyId = company_id || req.user?.company_id;
-        const defaultBranchId = branch_id || req.user?.branch_id || null;
+        const { items } = req.body;
+        const { companyId: effectiveCompanyId, branchId: defaultBranchId } = getTenantScope(req);
 
         if (!effectiveCompanyId) {
             return res.status(400).json({ success: false, message: 'Company ID is required.' });

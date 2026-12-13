@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import axios from 'axios';
+import api from '../services/api';
 import { 
   Plus, 
   Search, 
@@ -46,42 +47,29 @@ const BRANCH_IMPORT_SAMPLES = [
   }
 ];
 
-// API base URL
-const API_BASE_URL = import.meta.env.VITE_API_URL;
-
-// Axios instance with auth interceptor
-const api = axios.create({
-  baseURL: API_BASE_URL,
-  headers: {
-    'Content-Type': 'application/json',
-  },
-});
-
-api.interceptors.request.use(
-  (config) => {
-    const token = localStorage.getItem('token');
-    if (token) {
-      config.headers.Authorization = `Bearer ${token}`;
-    }
-    return config;
-  },
-  (error) => Promise.reject(error)
-);
-
 const BranchManagement = () => {
   const { user } = useAuth();
-  const companyId = user?.company_id; 
+  const companyId = user?.company_id;
+  const [searchParams, setSearchParams] = useSearchParams();
   
   // State
   const [branches, setBranches] = useState([]);
   const [loading, setLoading] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
-  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showCreateModal, setShowCreateModal] = useState(() => searchParams.get('action') === 'create');
   const [showEditModal, setShowEditModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
   const [showDetailsModal, setShowDetailsModal] = useState(false);
   const [selectedBranch, setSelectedBranch] = useState(null);
   const [toast, setToast] = useState(null);
+
+  useEffect(() => {
+    if (searchParams.get('action') === 'create') {
+      setShowCreateModal(true);
+      searchParams.delete('action');
+      setSearchParams(searchParams, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
 
   const showToast = useCallback((type, message) => {
     setToast({ type, message });

@@ -201,17 +201,20 @@ export const createCustomer = async (req, res) => {
     }
 };
 
-// 2. Get All Customers with linked Ledger balances
+// 2. Get All Customers with linked Ledger balances (strictly company + branch scoped)
 export const getCustomers = async (req, res) => {
     try {
-        const companyId = req.query.company_id || req.user?.company_id;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.user?.branch_id || null;
         const search = req.query.search || '';
         const status = req.query.status;
 
+        const params = [companyId, branchId ? Number(branchId) : null];
         let query = `
-            SELECT 
+            SELECT
                 cp.*,
                 l.ledger_name,
+                l.branch_id AS ledger_branch_id,
                 l.current_balance,
                 l.current_balance_type,
                 l.opening_balance,
@@ -219,25 +222,25 @@ export const getCustomers = async (req, res) => {
                 l.credit_limit,
                 l.default_credit_period_days,
                 (
-                    SELECT COUNT(*)::INT 
-                    FROM sales_invoices si 
+                    SELECT COUNT(*)::INT
+                    FROM sales_invoices si
                     WHERE si.customer_id = cp.customer_id
+                      AND si.company_id = $1
+                      AND ($2::BIGINT IS NULL OR si.branch_id = $2::BIGINT)
                 ) AS total_invoices,
                 (
                     SELECT COALESCE(SUM(si.outstanding_amount), 0)::NUMERIC(14,2)
-                    FROM sales_invoices si 
-                    WHERE si.customer_id = cp.customer_id AND si.payment_status != 'PAID' AND si.status = 'POSTED'
+                    FROM sales_invoices si
+                    WHERE si.customer_id = cp.customer_id
+                      AND si.company_id = $1
+                      AND ($2::BIGINT IS NULL OR si.branch_id = $2::BIGINT)
+                      AND si.payment_status != 'PAID' AND si.status = 'POSTED'
                 ) AS total_outstanding_due
             FROM customer_profiles cp
             JOIN ledgers l ON cp.ledger_id = l.ledger_id
-            WHERE 1=1
+            WHERE cp.company_id = $1
+              AND ($2::BIGINT IS NULL OR l.branch_id IS NULL OR l.branch_id = $2::BIGINT)
         `;
-        const params = [];
-
-        if (companyId) {
-            params.push(companyId);
-            query += ` AND cp.company_id = $${params.length}`;
-        }
 
         if (status !== undefined && status !== '') {
             params.push(status === 'true' || status === true);
@@ -272,12 +275,14 @@ export const getCustomers = async (req, res) => {
     }
 };
 
-// 3. Get Single Customer Profile with Details
+// 3. Get Single Customer Profile with Details (strictly company + branch scoped)
 export const getCustomerById = async (req, res) => {
     try {
         const { id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.user?.branch_id || null;
         const query = `
-            SELECT 
+            SELECT
                 cp.*,
                 l.ledger_name,
                 l.current_balance,
@@ -288,9 +293,10 @@ export const getCustomerById = async (req, res) => {
                 l.default_credit_period_days
             FROM customer_profiles cp
             JOIN ledgers l ON cp.ledger_id = l.ledger_id
-            WHERE cp.customer_id = $1
+            WHERE cp.customer_id = $1 AND cp.company_id = $2
+              AND ($3::BIGINT IS NULL OR l.branch_id IS NULL OR l.branch_id = $3::BIGINT)
         `;
-        const result = await pool.query(query, [id]);
+        const result = await pool.query(query, [id, companyId, branchId ? Number(branchId) : null]);
         if (result.rows.length === 0) {
             return res.status(404).json({
                 success: false,
@@ -298,16 +304,17 @@ export const getCustomerById = async (req, res) => {
             });
         }
 
-        // Fetch recent invoices
+        // Fetch recent invoices strictly within company + branch
         const invRes = await pool.query(`
-            SELECT 
+            SELECT
                 sales_invoice_id AS invoice_id, invoice_number, invoice_date, due_date,
                 net_total_amount AS total_amount, paid_amount, outstanding_amount AS balance_due, payment_status, status
             FROM sales_invoices
-            WHERE customer_id = $1
+            WHERE customer_id = $1 AND company_id = $2
+              AND ($3::BIGINT IS NULL OR branch_id = $3::BIGINT)
             ORDER BY invoice_date DESC
             LIMIT 10
-        `, [id]);
+        `, [id, companyId, branchId ? Number(branchId) : null]);
 
         return res.json({
             success: true,
@@ -325,15 +332,23 @@ export const getCustomerById = async (req, res) => {
     }
 };
 
-// 4. Update Customer Profile
+// 4. Update Customer Profile (strictly company + branch scoped)
 export const updateCustomer = async (req, res) => {
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
         const { id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.user?.branch_id || null;
 
-        // Check customer exists
-        const check = await client.query('SELECT * FROM customer_profiles WHERE customer_id = $1', [id]);
+        // Check customer exists within tenant scope
+        const check = await client.query(
+            `SELECT cp.* FROM customer_profiles cp
+             JOIN ledgers l ON cp.ledger_id = l.ledger_id
+             WHERE cp.customer_id = $1 AND cp.company_id = $2
+               AND ($3::BIGINT IS NULL OR l.branch_id IS NULL OR l.branch_id = $3::BIGINT)`,
+            [id, companyId, branchId ? Number(branchId) : null]
+        );
         if (check.rows.length === 0) {
             await client.query('ROLLBACK');
             return res.status(404).json({ success: false, message: 'Customer not found' });

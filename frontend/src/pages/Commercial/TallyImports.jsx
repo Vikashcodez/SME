@@ -2,6 +2,8 @@ import { Fragment, useState, useEffect, useMemo, useRef, useCallback } from 'rea
 import { useAuth } from '../../context/AuthContext';
 import { useFinancialYear } from '../../context/FinancialYearContext';
 import { accounting as accountingApi, branches as branchesApi } from '../../services/api';
+import TallyExportPreviewPanel from '../../components/Tally/TallyExportPreviewPanel';
+import { ImportFinancialImpactBanner, ImportFinancialImpactTabs } from '../../components/Tally/ImportFinancialImpactTabs';
 import { formatINR } from '../../utils/formatters';
 import toast from 'react-hot-toast';
 import {
@@ -357,25 +359,8 @@ const TallyImports = () => {
     }
   };
 
-  const handleExportXml = async () => {
-    try {
-      const res = await accountingApi.exportTallyXml({
-        company_id: companyId,
-        module_type: selectedModule,
-        from_date: fromDate || undefined,
-        to_date: toDate || undefined
-      });
-      const blob = new Blob([res.data], { type: 'application/xml;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `tectumsme_${selectedModule.toLowerCase()}.xml`;
-      a.click();
-      URL.revokeObjectURL(url);
-      toast.success(`Exported ${activeModuleMeta.shortLabel} Tally XML.`);
-    } catch (err) {
-      toast.error(err.response?.data?.message || 'Failed to export Tally XML');
-    }
+  const handleOpenExportPreview = () => {
+    setActiveWorkspaceTab('export');
   };
 
   const loadSampleXmlTemplate = () => {
@@ -480,6 +465,17 @@ const TallyImports = () => {
             </button>
             <button
               type="button"
+              onClick={() => setActiveWorkspaceTab('export')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition flex items-center gap-1.5 ${
+                activeWorkspaceTab === 'export'
+                  ? 'bg-[#1d6ce0] text-white border-[#1d6ce0]'
+                  : 'bg-white text-[#0f2544] border-[#dce6f2] hover:bg-[#f4f8fe]'
+              }`}
+            >
+              <Download size={14} /> Preview &amp; Export XML
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveWorkspaceTab('schema')}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition flex items-center gap-1.5 ${
                 activeWorkspaceTab === 'schema'
@@ -506,7 +502,8 @@ const TallyImports = () => {
           </div>
         </div>
 
-        {/* Module Selector Pills */}
+        {/* Module Selector Pills (Import & Schema context) */}
+        {activeWorkspaceTab !== 'export' && (
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-4 pt-4 border-t border-[#ebf1f8]">
           {MODULE_OPTIONS.map((mod) => {
             const Icon = mod.icon;
@@ -537,6 +534,7 @@ const TallyImports = () => {
             );
           })}
         </div>
+        )}
       </div>
 
       {/* TAB 1: DB TABLE STRUCTURE INSPECTOR */}
@@ -663,10 +661,10 @@ const TallyImports = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={handleExportXml}
+                  onClick={handleOpenExportPreview}
                   className="px-3 py-1.5 rounded-lg border border-[#bfd7f2] bg-white hover:bg-[#f0f7ff] text-xs font-semibold text-[#1d6ce0] flex items-center gap-1.5"
                 >
-                  <Download size={13} /> Export {activeModuleMeta.shortLabel} XML
+                  <Eye size={13} /> Preview &amp; Export XML
                 </button>
               </div>
             </div>
@@ -979,6 +977,14 @@ const TallyImports = () => {
                 </div>
               )}
 
+              {/* Present DB -> + XML Added -> Projected Post-Import Financial Forecast */}
+              {!previewData.requires_mapping && previewData.financial_impact && (
+                <ImportFinancialImpactBanner
+                  impact={previewData.financial_impact}
+                  onSelectTab={setPreviewSectionTab}
+                />
+              )}
+
               {/* CUSTOM XML FIELD MAPPING WORKBENCH (for unfamiliar accounting XML formats) */}
               {previewData.requires_mapping && (
                 <div className="border border-amber-200 bg-amber-50/40 rounded-xl p-4 space-y-3">
@@ -1249,17 +1255,23 @@ const TallyImports = () => {
 
               {/* Row-Level Preview Sub-Tabs */}
               <div className="flex flex-wrap items-center gap-1.5 border-b border-[#ebf1f8] pb-2">
-                {(selectedModule === 'MASTER_DATA'
+                {((selectedModule === 'MASTER_DATA'
                   ? [
                       { id: 'groups', label: `Groups (${previewData.preview.groups.length})` },
                       { id: 'ledgers', label: `Ledgers (${previewData.preview.ledgers.length})` },
                       { id: 'closing_valuations', label: `Closing Valuations (${previewData.preview.closing_valuations?.length || 0})` },
                       { id: 'stock_items', label: `Stock Items (${previewData.preview.stock_items.length})` },
+                      { id: 'trial_balance', label: 'Trial Balance (Before/After)' },
+                      { id: 'profit_loss', label: 'Profit & Loss (Before/After)' },
+                      { id: 'balance_sheet', label: 'Balance Sheet (Before/After)' },
                       { id: 'validation', label: `Validation & Warnings (${(previewData.validation?.invalid_transactions_count || 0) + (previewData.validation?.conflicts_count || 0) + (previewData.validation?.missing_ledger_references?.length || 0)})` }
                     ]
                   : selectedModule === 'DAY_BOOK'
                     ? [
                         { id: 'vouchers', label: `Transactions (${previewData.preview.vouchers.length})` },
+                        { id: 'trial_balance', label: 'Trial Balance (Before/After)' },
+                        { id: 'profit_loss', label: 'Profit & Loss (Before/After)' },
+                        { id: 'balance_sheet', label: 'Balance Sheet (Before/After)' },
                         { id: 'validation', label: `Validation & Conflicts (${(previewData.validation?.invalid_transactions_count || 0) + (previewData.validation?.conflicts_count || 0) + (previewData.validation?.missing_ledger_references?.length || 0)})` }
                       ]
                     : [
@@ -1268,9 +1280,12 @@ const TallyImports = () => {
                         { id: 'closing_valuations', label: `Closing Valuations (${previewData.preview.closing_valuations?.length || 0})` },
                         { id: 'stock_items', label: `Stock Items (${previewData.preview.stock_items.length})` },
                         { id: 'vouchers', label: `Transactions (${previewData.preview.vouchers.length})` },
+                        { id: 'trial_balance', label: 'Trial Balance (Before/After)' },
+                        { id: 'profit_loss', label: 'Profit & Loss (Before/After)' },
+                        { id: 'balance_sheet', label: 'Balance Sheet (Before/After)' },
                         { id: 'validation', label: `Validation & Conflicts (${(previewData.validation?.invalid_transactions_count || 0) + (previewData.validation?.conflicts_count || 0) + (previewData.validation?.missing_ledger_references?.length || 0)})` }
                       ]
-                ).map((t) => (
+                )).map((t) => (
                   <button
                     key={t.id}
                     type="button"
@@ -1285,6 +1300,14 @@ const TallyImports = () => {
                   </button>
                 ))}
               </div>
+
+              {/* PRESENT / ADDED / PROJECTED FINANCIAL STATEMENT TABS */}
+              {['trial_balance', 'profit_loss', 'balance_sheet'].includes(previewSectionTab) && (
+                <ImportFinancialImpactTabs
+                  impact={previewData.financial_impact}
+                  activeTab={previewSectionTab}
+                />
+              )}
 
               {/* GROUPS PREVIEW TABLE */}
               {previewSectionTab === 'groups' && (
@@ -1586,6 +1609,19 @@ const TallyImports = () => {
             </div>
           )}
         </div>
+      )}
+
+      {/* TAB 2B: FINANCIAL PREVIEW & RECONCILIATION BEFORE TALLY XML EXPORT */}
+      {activeWorkspaceTab === 'export' && (
+        <TallyExportPreviewPanel
+          companyId={companyId}
+          companyName={user?.company_name}
+          branchId={lockedBranchId || branchId}
+          branchName={
+            user?.branch_name ||
+            branchesList.find((b) => String(b.branch_id) === String(branchId))?.branch_name
+          }
+        />
       )}
 
       {/* TAB 3: IMPORT HISTORY & SAVED SNAPSHOTS */}

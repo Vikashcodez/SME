@@ -636,13 +636,14 @@ export const createPurchaseInvoice = async (req, res) => {
 // 2. GET PURCHASE INVOICES
 export const getPurchaseInvoices = async (req, res) => {
     try {
-        const companyId = req.query.company_id || req.user?.company_id;
+        const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.query.branch_id || req.user?.branch_id || null;
         const vendorId = req.query.vendor_id;
         const paymentStatus = req.query.payment_status;
         const search = req.query.search;
 
         let query = `
-            SELECT 
+            SELECT
                 pi.*,
                 vp.vendor_trade_name,
                 vp.vendor_code,
@@ -662,6 +663,10 @@ export const getPurchaseInvoices = async (req, res) => {
             WHERE pi.company_id = $1
         `;
         const params = [companyId];
+        if (branchId) {
+            params.push(Number(branchId));
+            query += ` AND pi.branch_id = $${params.length}`;
+        }
 
         if (vendorId) {
             params.push(vendorId);
@@ -686,12 +691,14 @@ export const getPurchaseInvoices = async (req, res) => {
     }
 };
 
-// 3. GET SINGLE PURCHASE INVOICE BY ID
+// 3. GET SINGLE PURCHASE INVOICE BY ID (strictly company + branch scoped)
 export const getPurchaseInvoiceById = async (req, res) => {
     try {
         const { id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.user?.branch_id || null;
         const invRes = await pool.query(`
-            SELECT 
+            SELECT
                 pi.*,
                 vp.vendor_trade_name,
                 vp.vendor_legal_name,
@@ -708,8 +715,9 @@ export const getPurchaseInvoiceById = async (req, res) => {
             JOIN vendor_profiles vp ON pi.vendor_id = vp.vendor_profile_id
             LEFT JOIN vouchers v ON pi.accounting_voucher_id = v.voucher_id
             LEFT JOIN grns g ON pi.grn_id = g.id
-            WHERE pi.purchase_invoice_id = $1
-        `, [id]);
+            WHERE pi.purchase_invoice_id = $1 AND pi.company_id = $2
+              AND ($3::BIGINT IS NULL OR pi.branch_id = $3::BIGINT)
+        `, [id, companyId, branchId ? Number(branchId) : null]);
 
         if (invRes.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Purchase invoice not found' });

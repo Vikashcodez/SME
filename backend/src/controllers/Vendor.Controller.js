@@ -305,13 +305,16 @@ export const getAllVendors = async (req, res) => {
     }
 };
 
-// 3. Get single vendor by ID
+// 3. Get single vendor by ID (strictly scoped to caller's company & branch)
 export const getVendorById = async (req, res) => {
     try {
         const { vendor_id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.user?.branch_id || null;
 
-        const query = `
-            SELECT 
+        const params = [vendor_id, companyId];
+        let query = `
+            SELECT
                 v.*,
                 c.company_name,
                 c.company_code,
@@ -324,10 +327,14 @@ export const getVendorById = async (req, res) => {
             LEFT JOIN branches b ON v.branch_id = b.branch_id
             LEFT JOIN employees e1 ON v.created_by = e1.employee_id
             LEFT JOIN employees e2 ON v.updated_by = e2.employee_id
-            WHERE v.vendor_id = $1
+            WHERE v.vendor_id = $1 AND v.company_id = $2
         `;
+        if (branchId) {
+            params.push(Number(branchId));
+            query += ` AND (v.branch_id IS NULL OR v.branch_id = $${params.length})`;
+        }
 
-        const result = await pool.query(query, [vendor_id]);
+        const result = await pool.query(query, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({
@@ -350,10 +357,12 @@ export const getVendorById = async (req, res) => {
     }
 };
 
-// 4. Update vendor
+// 4. Update vendor (strictly scoped to caller's company & branch)
 export const updateVendor = async (req, res) => {
     try {
         const { vendor_id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const scopedBranchId = req.scopeBranchId || req.user?.branch_id || null;
         const {
             branch_id,
             vendor_code,
@@ -377,8 +386,13 @@ export const updateVendor = async (req, res) => {
 
         const updatedBy = req.user?.employee_id || null;
 
-        // Check if exists
-        const check = await pool.query('SELECT * FROM vendors WHERE vendor_id = $1', [vendor_id]);
+        const checkParams = [vendor_id, companyId];
+        let checkQuery = 'SELECT * FROM vendors WHERE vendor_id = $1 AND company_id = $2';
+        if (scopedBranchId) {
+            checkParams.push(Number(scopedBranchId));
+            checkQuery += ` AND (branch_id IS NULL OR branch_id = $${checkParams.length})`;
+        }
+        const check = await pool.query(checkQuery, checkParams);
         if (check.rows.length === 0) {
             return res.status(404).json({
                 success: false,
@@ -398,7 +412,7 @@ export const updateVendor = async (req, res) => {
             }
         };
 
-        addField('branch_id', branch_id !== undefined ? (branch_id || null) : undefined);
+        addField('branch_id', scopedBranchId ? Number(scopedBranchId) : (branch_id !== undefined ? (branch_id || null) : undefined));
         addField('vendor_code', vendor_code !== undefined ? vendor_code.trim().toUpperCase() : undefined);
         addField('vendor_name', vendor_name !== undefined ? vendor_name.trim() : undefined);
         addField('gstin', gstin !== undefined ? (gstin ? gstin.trim().toUpperCase() : null) : undefined);
@@ -423,11 +437,11 @@ export const updateVendor = async (req, res) => {
 
         updateFields.push(`updated_at = CURRENT_TIMESTAMP`);
 
-        values.push(vendor_id);
+        values.push(vendor_id, companyId);
         const query = `
             UPDATE vendors
             SET ${updateFields.join(', ')}
-            WHERE vendor_id = $${counter}
+            WHERE vendor_id = $${counter} AND company_id = $${counter + 1}
             RETURNING *
         `;
 
@@ -450,19 +464,27 @@ export const updateVendor = async (req, res) => {
 
 const createdByOrUpdatedBy = (val) => val || null;
 
-// 5. Soft delete / Deactivate vendor
+// 5. Soft delete / Deactivate vendor (strictly scoped)
 export const softDeleteVendor = async (req, res) => {
     try {
         const { vendor_id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const scopedBranchId = req.scopeBranchId || req.user?.branch_id || null;
+        const params = [vendor_id, companyId];
+        let scopeSql = `WHERE vendor_id = $1 AND company_id = $2`;
+        if (scopedBranchId) {
+            params.push(Number(scopedBranchId));
+            scopeSql += ` AND (branch_id IS NULL OR branch_id = $${params.length})`;
+        }
 
         const query = `
             UPDATE vendors
             SET is_active = false, status = 'Inactive', updated_at = CURRENT_TIMESTAMP
-            WHERE vendor_id = $1
+            ${scopeSql}
             RETURNING *
         `;
 
-        const result = await pool.query(query, [vendor_id]);
+        const result = await pool.query(query, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({
@@ -486,19 +508,27 @@ export const softDeleteVendor = async (req, res) => {
     }
 };
 
-// 6. Restore vendor
+// 6. Restore vendor (strictly scoped)
 export const restoreVendor = async (req, res) => {
     try {
         const { vendor_id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const scopedBranchId = req.scopeBranchId || req.user?.branch_id || null;
+        const params = [vendor_id, companyId];
+        let scopeSql = `WHERE vendor_id = $1 AND company_id = $2`;
+        if (scopedBranchId) {
+            params.push(Number(scopedBranchId));
+            scopeSql += ` AND (branch_id IS NULL OR branch_id = $${params.length})`;
+        }
 
         const query = `
             UPDATE vendors
             SET is_active = true, status = 'Active', updated_at = CURRENT_TIMESTAMP
-            WHERE vendor_id = $1
+            ${scopeSql}
             RETURNING *
         `;
 
-        const result = await pool.query(query, [vendor_id]);
+        const result = await pool.query(query, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({

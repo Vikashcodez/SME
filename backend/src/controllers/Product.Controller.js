@@ -424,10 +424,18 @@ export const updateProduct = async (req, res) => {
             raw_materials
         } = req.body;
 
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const scopedBranchId = req.scopeBranchId || req.user?.branch_id || null;
         const performedBy = req.user?.employee_id || null;
 
-        // Verify product exists
-        const checkRes = await client.query('SELECT * FROM products WHERE product_id = $1 AND is_active = true', [id]);
+        // Verify product exists strictly within tenant scope
+        const checkParams = [id, companyId];
+        let checkSql = 'SELECT * FROM products WHERE product_id = $1 AND company_id = $2 AND is_active = true';
+        if (scopedBranchId) {
+            checkParams.push(Number(scopedBranchId));
+            checkSql += ` AND (branch_id IS NULL OR branch_id = $${checkParams.length})`;
+        }
+        const checkRes = await client.query(checkSql, checkParams);
         if (checkRes.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Product not found.' });
         }
@@ -512,7 +520,7 @@ export const updateProduct = async (req, res) => {
                 status = COALESCE($20, status),
                 updated_by = $21,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE product_id = $22
+            WHERE product_id = $22 AND company_id = $23
             RETURNING *
         `;
 
@@ -538,7 +546,8 @@ export const updateProduct = async (req, res) => {
             workforce_required !== undefined ? parseInt(workforce_required, 10) : null,
             status || null,
             performedBy,
-            id
+            id,
+            companyId
         ]);
 
         // If raw_materials BOM was passed, sync the BOM table
@@ -595,18 +604,27 @@ export const updateProduct = async (req, res) => {
     }
 };
 
-// 5. Soft Delete Product
+// 5. Soft Delete Product (strictly company + branch scoped)
 export const softDeleteProduct = async (req, res) => {
     try {
         const { id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const scopedBranchId = req.scopeBranchId || req.user?.branch_id || null;
         const performedBy = req.user?.employee_id || null;
+
+        const params = [performedBy, id, companyId];
+        let scopeSql = 'WHERE product_id = $2 AND company_id = $3 AND is_active = true';
+        if (scopedBranchId) {
+            params.push(Number(scopedBranchId));
+            scopeSql += ` AND (branch_id IS NULL OR branch_id = $${params.length})`;
+        }
 
         const result = await pool.query(`
             UPDATE products
             SET is_active = false, status = 'Inactive', updated_by = $1, updated_at = CURRENT_TIMESTAMP
-            WHERE product_id = $2 AND is_active = true
+            ${scopeSql}
             RETURNING product_id, product_name
-        `, [performedBy, id]);
+        `, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Product not found or already deactivated.' });
@@ -626,18 +644,27 @@ export const softDeleteProduct = async (req, res) => {
     }
 };
 
-// 6. Restore Product
+// 6. Restore Product (strictly company + branch scoped)
 export const restoreProduct = async (req, res) => {
     try {
         const { id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const scopedBranchId = req.scopeBranchId || req.user?.branch_id || null;
         const performedBy = req.user?.employee_id || null;
+
+        const params = [performedBy, id, companyId];
+        let scopeSql = 'WHERE product_id = $2 AND company_id = $3';
+        if (scopedBranchId) {
+            params.push(Number(scopedBranchId));
+            scopeSql += ` AND (branch_id IS NULL OR branch_id = $${params.length})`;
+        }
 
         const result = await pool.query(`
             UPDATE products
             SET is_active = true, status = 'Active', updated_by = $1, updated_at = CURRENT_TIMESTAMP
-            WHERE product_id = $2
+            ${scopeSql}
             RETURNING product_id, product_name
-        `, [performedBy, id]);
+        `, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Product not found.' });

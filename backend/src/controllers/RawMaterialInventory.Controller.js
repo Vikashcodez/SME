@@ -735,20 +735,29 @@ export const getRawMaterialReturns = async (req, res) => {
     }
 };
 
-// 6. Update Material Return Status
+// 6. Update Material Return Status (strictly company + branch scoped)
 export const updateReturnStatus = async (req, res) => {
     try {
         const { return_id } = req.params;
+        const companyId = req.scopeCompanyId || req.user?.company_id;
+        const branchId = req.scopeBranchId || req.user?.branch_id || null;
         const { status, action_taken, reason_notes } = req.body;
+
+        const params = [status, action_taken, reason_notes, return_id, companyId];
+        let scopeSql = 'WHERE return_id = $4 AND company_id = $5';
+        if (branchId) {
+            params.push(Number(branchId));
+            scopeSql += ` AND branch_id = $${params.length}`;
+        }
 
         const result = await pool.query(`
             UPDATE raw_material_returns
             SET status = COALESCE($1, status),
                 action_taken = COALESCE($2, action_taken),
                 reason_notes = COALESCE($3, reason_notes)
-            WHERE return_id = $4
+            ${scopeSql}
             RETURNING *
-        `, [status, action_taken, reason_notes, return_id]);
+        `, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Return record not found.' });

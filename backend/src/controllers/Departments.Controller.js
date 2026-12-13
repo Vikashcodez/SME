@@ -1,10 +1,13 @@
 import pool from '../config/database.js';
 import { resolveBranchId } from '../services/ForeignKeyResolver.js';
+import { getTenantScope, enforceScopedBranchParam } from '../utils/tenantScope.js';
 
-// Create a new department
+// Create a new department (strictly within caller's company & branch)
 export const createDepartment = async (req, res) => {
     try {
-        const { company_id, branch_id, department_name, department_description, is_active } = req.body;
+        const { companyId: company_id, branchId: scopedBranchId } = getTenantScope(req);
+        const { department_name, department_description, is_active } = req.body;
+        const branch_id = scopedBranchId || req.body?.branch_id;
 
         // Validate required fields
         if (!company_id || !branch_id || !department_name) {
@@ -45,18 +48,20 @@ export const createDepartment = async (req, res) => {
     }
 };
 
-// Edit/Update a department
+// Edit/Update a department (strictly within caller's company & branch)
 export const updateDepartment = async (req, res) => {
     try {
         const { department_id } = req.params;
-        const { company_id, branch_id, department_name, department_description, is_active } = req.body;
+        const { companyId: company_id, branchId: scopedBranchId } = getTenantScope(req);
+        const { department_name, department_description, is_active } = req.body;
 
-        // Check if department exists and is not soft deleted
-        const checkQuery = `
-            SELECT * FROM departments 
-            WHERE department_id = $1 AND is_active = true
-        `;
-        const checkResult = await pool.query(checkQuery, [department_id]);
+        const checkParams = [department_id, company_id];
+        let checkQuery = `SELECT * FROM departments WHERE department_id = $1 AND company_id = $2 AND is_active = true`;
+        if (scopedBranchId) {
+            checkParams.push(scopedBranchId);
+            checkQuery += ` AND branch_id = $${checkParams.length}`;
+        }
+        const checkResult = await pool.query(checkQuery, checkParams);
 
         if (checkResult.rows.length === 0) {
             return res.status(404).json({
@@ -65,25 +70,13 @@ export const updateDepartment = async (req, res) => {
             });
         }
 
-        // Build dynamic update query
         let updateFields = [];
         let values = [];
         let paramCounter = 1;
 
-        if (company_id !== undefined) {
-            updateFields.push(`company_id = $${paramCounter}`);
-            values.push(company_id);
-            paramCounter++;
-        }
-        if (branch_id !== undefined) {
-            updateFields.push(`branch_id = $${paramCounter}`);
-            values.push(branch_id);
-            paramCounter++;
-        }
         if (department_name !== undefined) {
-            updateFields.push(`department_name = $${paramCounter}`);
+            updateFields.push(`department_name = $${paramCounter++}`);
             values.push(department_name);
-            paramCounter++;
         }
         if (department_description !== undefined) {
             updateFields.push(`department_description = $${paramCounter}`);
@@ -103,11 +96,16 @@ export const updateDepartment = async (req, res) => {
             });
         }
 
-        values.push(department_id);
+        values.push(department_id, company_id);
+        let whereClause = `WHERE department_id = $${paramCounter++} AND company_id = $${paramCounter++}`;
+        if (scopedBranchId) {
+            values.push(scopedBranchId);
+            whereClause += ` AND branch_id = $${paramCounter++}`;
+        }
         const query = `
-            UPDATE departments 
+            UPDATE departments
             SET ${updateFields.join(', ')}
-            WHERE department_id = $${paramCounter}
+            ${whereClause}
             RETURNING *
         `;
 
@@ -128,23 +126,24 @@ export const updateDepartment = async (req, res) => {
     }
 };
 
-// Display departments by branch_id (with optional filters)
+// Display departments by branch_id (enforces caller's authorized company & branch)
 export const getDepartmentsByBranch = async (req, res) => {
     try {
-        const { branch_id } = req.params;
-        const { is_active, company_id, department_name } = req.query;
+        const { allowed, effectiveBranchId } = enforceScopedBranchParam(req, res, req.params.branch_id);
+        if (!allowed) return;
+        const { companyId: scopedCompanyId } = getTenantScope(req);
+        const branch_id = effectiveBranchId || req.params.branch_id;
+        const { is_active, department_name } = req.query;
 
-        // Validate branch_id
-        if (!branch_id) {
+        if (!branch_id || !scopedCompanyId) {
             return res.status(400).json({
                 success: false,
-                message: 'branch_id is required'
+                message: 'company_id and branch_id are required'
             });
         }
 
-        // Build query with filters
         let query = `
-            SELECT 
+            SELECT
                 d.department_id,
                 d.company_id,
                 d.branch_id,
@@ -157,23 +156,15 @@ export const getDepartmentsByBranch = async (req, res) => {
             FROM departments d
             LEFT JOIN companies c ON d.company_id = c.company_id
             LEFT JOIN branches b ON d.branch_id = b.branch_id
-            WHERE d.branch_id = $1
+            WHERE d.branch_id = $1 AND d.company_id = $2
         `;
 
-        let values = [branch_id];
-        let paramCounter = 2;
+        let values = [branch_id, scopedCompanyId];
+        let paramCounter = 3;
 
-        // Apply filters
         if (is_active !== undefined) {
-            query += ` AND d.is_active = $${paramCounter}`;
+            query += ` AND d.is_active = $${paramCounter++}`;
             values.push(is_active === 'true' || is_active === true);
-            paramCounter++;
-        }
-
-        if (company_id) {
-            query += ` AND d.company_id = $${paramCounter}`;
-            values.push(company_id);
-            paramCounter++;
         }
 
         if (department_name) {
@@ -203,13 +194,15 @@ export const getDepartmentsByBranch = async (req, res) => {
     }
 };
 
-// Get a single department by ID
+// Get a single department by ID (strictly within caller's company & branch)
 export const getDepartmentById = async (req, res) => {
     try {
         const { department_id } = req.params;
+        const { companyId: scopedCompanyId, branchId: scopedBranchId } = getTenantScope(req);
+        const params = [department_id, scopedCompanyId];
 
-        const query = `
-            SELECT 
+        let query = `
+            SELECT
                 d.department_id,
                 d.company_id,
                 d.branch_id,
@@ -222,10 +215,14 @@ export const getDepartmentById = async (req, res) => {
             FROM departments d
             LEFT JOIN companies c ON d.company_id = c.company_id
             LEFT JOIN branches b ON d.branch_id = b.branch_id
-            WHERE d.department_id = $1 AND d.is_active = true
+            WHERE d.department_id = $1 AND d.company_id = $2 AND d.is_active = true
         `;
+        if (scopedBranchId) {
+            params.push(scopedBranchId);
+            query += ` AND d.branch_id = $${params.length}`;
+        }
 
-        const result = await pool.query(query, [department_id]);
+        const result = await pool.query(query, params);
 
         if (result.rows.length === 0) {
             return res.status(404).json({
@@ -248,34 +245,29 @@ export const getDepartmentById = async (req, res) => {
     }
 };
 
-// Soft delete a department (set is_active to false)
+// Soft delete a department (strictly within caller's company & branch)
 export const softDeleteDepartment = async (req, res) => {
     try {
         const { department_id } = req.params;
+        const { companyId: scopedCompanyId, branchId: scopedBranchId } = getTenantScope(req);
+        const params = [department_id, scopedCompanyId];
+        let scopeSql = `WHERE department_id = $1 AND company_id = $2 AND is_active = true`;
+        if (scopedBranchId) {
+            params.push(scopedBranchId);
+            scopeSql += ` AND branch_id = $${params.length}`;
+        }
 
-        // Check if department exists and is currently active
-        const checkQuery = `
-            SELECT * FROM departments 
-            WHERE department_id = $1 AND is_active = true
-        `;
-        const checkResult = await pool.query(checkQuery, [department_id]);
+        const result = await pool.query(
+            `UPDATE departments SET is_active = false ${scopeSql} RETURNING *`,
+            params
+        );
 
-        if (checkResult.rows.length === 0) {
+        if (result.rows.length === 0) {
             return res.status(404).json({
                 success: false,
                 message: 'Department not found or already deleted'
             });
         }
-
-        // Soft delete - set is_active to false
-        const query = `
-            UPDATE departments 
-            SET is_active = false
-            WHERE department_id = $1
-            RETURNING *
-        `;
-
-        const result = await pool.query(query, [department_id]);
 
         res.status(200).json({
             success: true,
@@ -292,34 +284,29 @@ export const softDeleteDepartment = async (req, res) => {
     }
 };
 
-// Restore a soft deleted department
+// Restore a soft deleted department (strictly within caller's company & branch)
 export const restoreDepartment = async (req, res) => {
     try {
         const { department_id } = req.params;
+        const { companyId: scopedCompanyId, branchId: scopedBranchId } = getTenantScope(req);
+        const params = [department_id, scopedCompanyId];
+        let scopeSql = `WHERE department_id = $1 AND company_id = $2 AND is_active = false`;
+        if (scopedBranchId) {
+            params.push(scopedBranchId);
+            scopeSql += ` AND branch_id = $${params.length}`;
+        }
 
-        // Check if department exists and is inactive
-        const checkQuery = `
-            SELECT * FROM departments 
-            WHERE department_id = $1 AND is_active = false
-        `;
-        const checkResult = await pool.query(checkQuery, [department_id]);
+        const result = await pool.query(
+            `UPDATE departments SET is_active = true ${scopeSql} RETURNING *`,
+            params
+        );
 
-        if (checkResult.rows.length === 0) {
+        if (result.rows.length === 0) {
             return res.status(404).json({
                 success: false,
                 message: 'Department not found or already active'
             });
         }
-
-        // Restore department - set is_active to true
-        const query = `
-            UPDATE departments 
-            SET is_active = true
-            WHERE department_id = $1
-            RETURNING *
-        `;
-
-        const result = await pool.query(query, [department_id]);
 
         res.status(200).json({
             success: true,
@@ -336,21 +323,24 @@ export const restoreDepartment = async (req, res) => {
     }
 };
 
-// Get departments with employee count (additional useful function)
+// Get departments with employee count (strictly within caller's authorized company & branch)
 export const getDepartmentsWithEmployeeCount = async (req, res) => {
     try {
-        const { branch_id } = req.params;
+        const { allowed, effectiveBranchId } = enforceScopedBranchParam(req, res, req.params.branch_id);
+        if (!allowed) return;
+        const { companyId: scopedCompanyId } = getTenantScope(req);
+        const branch_id = effectiveBranchId || req.params.branch_id;
         const { is_active } = req.query;
 
-        if (!branch_id) {
+        if (!branch_id || !scopedCompanyId) {
             return res.status(400).json({
                 success: false,
-                message: 'branch_id is required'
+                message: 'company_id and branch_id are required'
             });
         }
 
         let query = `
-            SELECT 
+            SELECT
                 d.department_id,
                 d.department_name,
                 d.department_description,
@@ -358,12 +348,12 @@ export const getDepartmentsWithEmployeeCount = async (req, res) => {
                 d.created_at,
                 COUNT(e.employee_id) as employee_count
             FROM departments d
-            LEFT JOIN employees e ON d.department_id = e.department_id AND e.is_active = true
-            WHERE d.branch_id = $1
+            LEFT JOIN employees e ON d.department_id = e.department_id AND COALESCE(e.is_active, TRUE) = TRUE
+            WHERE d.branch_id = $1 AND d.company_id = $2
         `;
 
-        let values = [branch_id];
-        let paramCounter = 2;
+        let values = [branch_id, scopedCompanyId];
+        let paramCounter = 3;
 
         if (is_active !== undefined) {
             query += ` AND d.is_active = $${paramCounter}`;
@@ -391,10 +381,11 @@ export const getDepartmentsWithEmployeeCount = async (req, res) => {
     }
 };
 
-// Bulk soft delete departments
+// Bulk soft delete departments (strictly within caller's company & branch)
 export const bulkSoftDeleteDepartments = async (req, res) => {
     try {
         const { department_ids } = req.body;
+        const { companyId: scopedCompanyId, branchId: scopedBranchId } = getTenantScope(req);
 
         if (!department_ids || !Array.isArray(department_ids) || department_ids.length === 0) {
             return res.status(400).json({
@@ -403,15 +394,17 @@ export const bulkSoftDeleteDepartments = async (req, res) => {
             });
         }
 
-        const query = `
-            UPDATE departments 
-            SET is_active = false
-            WHERE department_id = ANY($1::bigint[]) 
-            AND is_active = true
-            RETURNING *
-        `;
+        const params = [department_ids, scopedCompanyId];
+        let scopeSql = `WHERE department_id = ANY($1::bigint[]) AND company_id = $2 AND is_active = true`;
+        if (scopedBranchId) {
+            params.push(scopedBranchId);
+            scopeSql += ` AND branch_id = $${params.length}`;
+        }
 
-        const result = await pool.query(query, [department_ids]);
+        const result = await pool.query(
+            `UPDATE departments SET is_active = false ${scopeSql} RETURNING *`,
+            params
+        );
 
         if (result.rows.length === 0) {
             return res.status(404).json({
@@ -439,9 +432,8 @@ export const bulkSoftDeleteDepartments = async (req, res) => {
 export const bulkImportDepartments = async (req, res) => {
     const client = await pool.connect();
     try {
-        const { items, company_id, branch_id } = req.body;
-        const effectiveCompanyId = company_id || req.user?.company_id;
-        const defaultBranchId = branch_id || req.user?.branch_id || null;
+        const { items } = req.body;
+        const { companyId: effectiveCompanyId, branchId: defaultBranchId } = getTenantScope(req);
 
         if (!effectiveCompanyId) {
             return res.status(400).json({ success: false, message: 'Company ID is required.' });

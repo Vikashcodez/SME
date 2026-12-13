@@ -26,11 +26,18 @@ api.interceptors.request.use(
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
-      localStorage.removeItem('token');
-      localStorage.removeItem('user');
-      window.location.href = '/login';
-      toast.error('Session expired. Please login again.');
+    const reqUrl = String(error.config?.url || '');
+    const isLoginRequest = reqUrl.includes('/auth/login');
+    if (error.response?.status === 401 && !isLoginRequest) {
+      Object.keys(localStorage).forEach((k) => {
+        if (k === 'token' || k === 'user' || k === 'active_fy_id' || k.startsWith('active_branch_id_') || k.startsWith('active_fy_id_')) {
+          localStorage.removeItem(k);
+        }
+      });
+      if (window.location.pathname !== '/login') {
+        toast.error(error.response?.data?.message || 'Session expired. Please login again.');
+        window.location.href = '/login';
+      }
     }
     return Promise.reject(error);
   }
@@ -38,15 +45,18 @@ api.interceptors.response.use(
 
 export const auth = {
   login: (data) => api.post('/auth/login', data),
+  logout: () => api.post('/auth/logout'),
   verify: () => api.get('/auth/verify'),
   getCurrentUser: () => api.get('/auth/me'),
 };
 
 export const companies = {
-  getAll: () => api.get('/companies'),
+  getAll: (params) => api.get('/companies', { params }),
+  getMyCompany: () => api.get('/companies/my-company'),
   getById: (id) => api.get(`/companies/${id}`),
   create: (data) => api.post('/companies', data),
   update: (id, data) => api.put(`/companies/${id}`, data),
+  toggleStatus: (id, data) => api.patch(`/companies/${id}/status`, data),
   delete: (id) => api.delete(`/companies/${id}`),
 };
 
@@ -57,6 +67,8 @@ export const branches = {
   bulkImport: (data) => api.post('/branches/bulk-import', data),
   create: (data) => api.post('/branches', data),
   update: (id, data) => api.put(`/branches/${id}`, data),
+  toggleStatus: (id, data) => api.patch(`/branches/${id}/status`, data),
+  manageAdmin: (id, data) => api.put(`/branches/${id}/admin`, data),
   delete: (id) => api.delete(`/branches/${id}`),
 };
 
@@ -358,6 +370,12 @@ export const accounting = {
     }
     return api.post('/accounting/tally-imports/execute', payload);
   },
+  previewTallyXmlExport: (payload) =>
+    api.post('/accounting/tally-imports/export-preview', payload),
+  exportTallyXmlBundle: (payload) =>
+    api.post('/accounting/tally-imports/export-bundle', payload),
+  getTallyExportHistory: (params) =>
+    api.get('/accounting/tally-imports/export-history', { params }),
   exportTallyXml: (params) =>
     api.get('/accounting/tally-imports/export', { params, responseType: 'blob' }),
 };

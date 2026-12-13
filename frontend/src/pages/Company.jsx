@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import axios from 'axios';
 import { 
   FiPlus, 
@@ -22,11 +23,12 @@ import toast from 'react-hot-toast';
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
 
 const CompanyPage = () => {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [companyList, setCompanyList] = useState([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
   const [editingCompany, setEditingCompany] = useState(null);
-  const [isFormOpen, setIsFormOpen] = useState(false);
+  const [isFormOpen, setIsFormOpen] = useState(() => searchParams.get('action') === 'create');
   
   // State for View Modal
   const [isViewOpen, setIsViewOpen] = useState(false);
@@ -50,6 +52,15 @@ const CompanyPage = () => {
   useEffect(() => {
     fetchCompanies();
   }, []);
+
+  useEffect(() => {
+    if (searchParams.get('action') === 'create') {
+      setEditingCompany(null);
+      setIsFormOpen(true);
+      searchParams.delete('action');
+      setSearchParams(searchParams, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
 
   useEffect(() => {
     if (!isViewOpen && !isFormOpen) return;

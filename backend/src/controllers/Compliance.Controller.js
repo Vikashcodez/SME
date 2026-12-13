@@ -199,15 +199,30 @@ export const generateForm16 = async (req, res) => {
 export const listForm16 = async (req, res) => {
     try {
         const companyId = companyIdOf(req);
+        const isEmployee = req.user?.canonical_role === 'EMPLOYEE' || req.user?.is_employee === true;
+        const empId = req.user?.employee_id || null;
+        const branchId = req.scopeBranchId || req.user?.branch_id || null;
+
+        const params = [companyId];
+        let extraWhere = '';
+        if (isEmployee) {
+            if (!empId) return res.status(403).json({ success: false, message: 'Employee identity required.' });
+            params.push(Number(empId));
+            extraWhere += ` AND f.employee_id = $${params.length}`;
+        } else if (branchId) {
+            params.push(Number(branchId));
+            extraWhere += ` AND e.branch_id = $${params.length}`;
+        }
+
         const result = await pool.query(`
             SELECT f.*, e.employee_code, e.first_name, e.last_name, esp.pan
             FROM form16_records f
             JOIN employees e ON e.employee_id = f.employee_id
             LEFT JOIN employee_statutory_profiles esp
                 ON esp.employee_id = e.employee_id AND esp.company_id = f.company_id
-            WHERE f.company_id = $1
+            WHERE f.company_id = $1 ${extraWhere}
             ORDER BY f.financial_year DESC, e.first_name
-        `, [companyId]);
+        `, params);
         return res.json({ success: true, data: result.rows });
     } catch (error) { return res.status(500).json({ success: false, message: error.message }); }
 };
