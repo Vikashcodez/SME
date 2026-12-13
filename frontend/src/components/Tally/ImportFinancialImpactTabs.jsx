@@ -150,11 +150,55 @@ export const ImportFinancialImpactBanner = ({ impact, onSelectTab }) => {
         </div>
       </div>
 
-      <div className="text-[11px] text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
-        <span>Applied on Import: <strong>{cd.groups_added}</strong> new group(s)</span>
-        <span><strong>{cd.ledgers_created}</strong> new ledger(s), <strong>{cd.ledgers_updated}</strong> updated</span>
-        <span><strong>{cd.closing_valuations_applied}</strong> closing stock valuation(s)</span>
-        <span><strong>{cd.vouchers_applied}</strong> voucher(s) adding Dr {formatINR(cd.voucher_debit_added)} / Cr {formatINR(cd.voucher_credit_added)}</span>
+      <div className="pt-2 border-t border-[#dce6f2] space-y-1.5 text-[11px] text-slate-600">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <span>
+            <strong className="text-[#0f2544]">Applied on Import:</strong> <strong>{cd.groups_added}</strong> group(s),{' '}
+            <strong>{cd.ledgers_created}</strong> new / <strong>{cd.ledgers_updated}</strong> updated ledger(s),{' '}
+            <strong>{cd.closing_valuations_applied}</strong> closing stock valuation(s)
+          </span>
+          <span>
+            <strong>{impact.summary_breakdown?.accepted?.vouchers_total ?? cd.vouchers_applied}</strong> accepted voucher(s) (
+            {impact.summary_breakdown?.accepted?.entries_count ?? '—'} entries) adding{' '}
+            <strong className="font-mono text-[#0f2544]">
+              Dr {formatINR(impact.summary_breakdown?.accepted?.debit_total ?? cd.voucher_debit_added)} / Cr{' '}
+              {formatINR(impact.summary_breakdown?.accepted?.credit_total ?? cd.voucher_credit_added)}
+            </strong>
+          </span>
+          {impact.pre_import_reconciliation && (
+            <span
+              className={`px-2 py-0.5 rounded border font-semibold ${
+                impact.pre_import_reconciliation.is_reconciled
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-rose-50 text-rose-700 border-rose-200'
+              }`}
+            >
+              {impact.pre_import_reconciliation.is_reconciled
+                ? 'Pre-Import Reconciled'
+                : `Reconciliation Error (${impact.pre_import_reconciliation.error_count})`}
+            </span>
+          )}
+        </div>
+
+        {impact.summary_breakdown && (
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-slate-500">
+            <span>
+              Source XML: {impact.summary_breakdown.source.vouchers_count} voucher(s) (Dr{' '}
+              {formatINR(impact.summary_breakdown.source.debit_total)} / Cr{' '}
+              {formatINR(impact.summary_breakdown.source.credit_total)})
+            </span>
+            {(impact.summary_breakdown.skipped_and_rejected.duplicate_skipped_count > 0 ||
+              impact.summary_breakdown.skipped_and_rejected.invalid_rejected_count > 0 ||
+              impact.summary_breakdown.skipped_and_rejected.conflict_count > 0) && (
+              <span>
+                Skipped / Rejected: {impact.summary_breakdown.skipped_and_rejected.duplicate_skipped_count} duplicate(s),{' '}
+                {impact.summary_breakdown.skipped_and_rejected.invalid_rejected_count} invalid,{' '}
+                {impact.summary_breakdown.skipped_and_rejected.conflict_count} conflict(s) (Dr{' '}
+                {formatINR(impact.summary_breakdown.skipped_and_rejected.skipped_debit_total)} skipped)
+              </span>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

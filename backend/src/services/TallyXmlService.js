@@ -21,7 +21,8 @@ import {
 import {
     extractTallyExportDataset,
     previewTallyXmlExport,
-    buildImportFinancialImpact
+    buildImportFinancialImpact,
+    summarizeVoucherPostings
 } from './TallyExportPreviewService.js';
 import {
     decodeXmlBuffer,
@@ -1621,6 +1622,12 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
                 const lKey = line.ledger_name.trim().toLowerCase();
                 const existing = ledgerByName.get(lKey);
                 const inXml = incomingLedgerMap.has(lKey);
+                const isReservedLedger = Boolean(
+                    existing?.is_reserved_system_account ||
+                    existing?.system_role === 'PROFIT_AND_LOSS' ||
+                    (inXml && incomingLedgerMap.get(lKey)?.is_reserved_pnl) ||
+                    (reservedPnlLedger && lKey === String(reservedPnlLedger.ledger_name || '').trim().toLowerCase())
+                );
                 const fallbackGroupCode = guessTallyGroupForMissingLedger(
                     line.ledger_name,
                     v.voucher_type_raw,
@@ -1631,12 +1638,14 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
                     ...line,
                     matched_ledger_id: existing?.ledger_id || null,
                     matched_group_id: existing?.group_id || null,
+                    is_reserved_ledger: isReservedLedger,
                     will_create_ledger: !existing && !inXml,
                     inferred_group_code: inXml ? incomingLedgerMap.get(lKey).parent_group_name : fallbackGroupCode
                 };
             });
 
             const missingLedgerCount = enrichedLines.filter((x) => !x.matched_ledger_id && !incomingLedgerMap.has(x.ledger_name.trim().toLowerCase())).length;
+            const hasReservedNonJournal = v.voucher_type_code !== 'JOURNAL' && enrichedLines.some((x) => x.is_reserved_ledger);
 
             let action = 'CREATE';
             let reason = 'Matched with Master Data ledgers. Ready to post date-wise.';
@@ -1657,6 +1666,9 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
             } else if (!v.is_balanced) {
                 action = 'ERROR_UNBALANCED';
                 reason = `Unbalanced DR ₹${v.total_debit.toFixed(2)} vs CR ₹${v.total_credit.toFixed(2)}. Artificial balancing entries are prohibited.`;
+            } else if (hasReservedNonJournal) {
+                action = 'ERROR_RESERVED_LEDGER_NON_JOURNAL';
+                reason = `Voucher ${v.voucher_number} (${v.voucher_type_code}) cannot post to reserved system ledger outside Journal vouchers.`;
             } else if (matchedExistingVoucher || dupByIdemp) {
                 const existingAmt = Number(matchedExistingVoucher?.total_debit || 0);
                 if (matchedExistingVoucher && Math.abs(existingAmt - v.total_debit) > 0.05) {
@@ -1686,6 +1698,7 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
                 financial_year_label: expectedFyLabel || 'Auto FY',
                 will_auto_create_fy: Boolean(expectedFyLabel && !matchingFy),
                 missing_ledger_count: missingLedgerCount,
+                matched_voucher_id: matchedExistingVoucher?.voucher_id || null,
                 action,
                 reason
             };
@@ -1931,6 +1944,16 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
         });
     }
 
+    const sourceVoucherSummary = summarizeVoucherPostings(voucherPreview);
+    const unmappedFields = parsed.unmapped_financial_fields || [];
+    const unmappedFieldsSummary = {
+        total_count: unmappedFields.length,
+        financially_significant_count: unmappedFields.filter((f) => f.classification === 'FINANCIALLY_SIGNIFICANT').length,
+        accounting_config_count: unmappedFields.filter((f) => f.classification === 'ACCOUNTING_CONFIG').length,
+        optional_metadata_count: unmappedFields.filter((f) => f.classification === 'OPTIONAL_METADATA').length,
+        unsupported_count: unmappedFields.filter((f) => f.classification === 'UNSUPPORTED').length
+    };
+
     return {
         requested_module: moduleType,
         resolved_module: resolvedModule,
@@ -1960,7 +1983,8 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
             warnings: warningsList,
             missing_ledger_references: missingLedgerNames,
             duplicate_records_count: duplicateRecordsCount,
-            unsupported_or_unmapped_fields: parsed.unmapped_financial_fields || [],
+            unsupported_or_unmapped_fields: unmappedFields,
+            unmapped_fields_summary: unmappedFieldsSummary,
             invalid_transactions_count: invalidVouchers.length,
             invalid_transactions: invalidVouchers.slice(0, 25).map((v) => ({
                 voucher_number: v.voucher_number,
@@ -1993,13 +2017,14 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
             closing_valuations_count: closingValuationPreview.length,
             closing_valuations_total: +closingValuationPreview.reduce((s, c) => s + Number(c.amount || 0), 0).toFixed(2),
             vouchers_count: voucherPreview.length,
-            vouchers_debit_total: +voucherPreview.reduce((s, v) => s + v.total_debit, 0).toFixed(2),
-            vouchers_credit_total: +voucherPreview.reduce((s, v) => s + v.total_credit, 0).toFixed(2),
+            vouchers_debit_total: Number(sourceVoucherSummary.debit_total),
+            vouchers_credit_total: Number(sourceVoucherSummary.credit_total),
             trial_balance_debit_total: tbDebitTotal,
             trial_balance_credit_total: tbCreditTotal,
             trial_balance_difference: +Math.abs(tbDebitTotal - tbCreditTotal).toFixed(2)
         },
-        financial_impact: financialImpact
+        financial_impact: financialImpact,
+        pre_import_reconciliation: financialImpact?.pre_import_reconciliation || null
     };
 };
 
@@ -2797,6 +2822,9 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
         }
 
         // 4. Insert Double-Entry Vouchers
+        const insertedVoucherIds = [];
+        const executedAcceptedVouchers = [];
+
         if (importVouchers && previewBundle.preview.vouchers.length > 0 && ['AUTO_DETECT', 'UNIVERSAL_XML', 'COMBINED', 'DAY_BOOK', 'CUSTOM_XML'].includes(resolvedModule)) {
             const vtRes = await client.query(
                 `SELECT voucher_type_id, base_category, voucher_type_code FROM voucher_types WHERE company_id = $1 OR company_id IS NULL ORDER BY (company_id = $1) DESC`,
@@ -2817,13 +2845,20 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
             const fyCache = new Map();
 
             for (const v of sortedVouchers) {
-                if (v.action === 'CANCEL_EXISTING' && v.guid) {
-                    const cancelUpd = await client.query(`
-                        UPDATE vouchers
-                        SET is_cancelled = TRUE, cancelled_at = CURRENT_TIMESTAMP, cancellation_reason = 'Cancelled via XML sync'
-                        WHERE company_id = $1 AND tally_guid = $2 AND COALESCE(is_cancelled, FALSE) = FALSE
-                        RETURNING voucher_id
-                    `, [companyId, v.guid]);
+                if (v.action === 'CANCEL_EXISTING' && (v.matched_voucher_id || v.guid)) {
+                    const cancelUpd = v.guid
+                        ? await client.query(`
+                            UPDATE vouchers
+                            SET is_cancelled = TRUE, cancelled_at = CURRENT_TIMESTAMP, cancellation_reason = 'Cancelled via XML sync'
+                            WHERE company_id = $1 AND tally_guid = $2 AND COALESCE(is_cancelled, FALSE) = FALSE
+                            RETURNING voucher_id
+                        `, [companyId, v.guid])
+                        : await client.query(`
+                            UPDATE vouchers
+                            SET is_cancelled = TRUE, cancelled_at = CURRENT_TIMESTAMP, cancellation_reason = 'Cancelled via XML sync'
+                            WHERE company_id = $1 AND voucher_id = $2 AND ($3::BIGINT IS NULL OR branch_id = $3::BIGINT) AND COALESCE(is_cancelled, FALSE) = FALSE
+                            RETURNING voucher_id
+                        `, [companyId, v.matched_voucher_id, resolvedBranchId]);
                     if (cancelUpd.rows.length > 0) {
                         const lineLids = await client.query(`SELECT DISTINCT ledger_id FROM voucher_lines WHERE voucher_id = $1`, [cancelUpd.rows[0].voucher_id]);
                         for (const lr of lineLids.rows) touchedLedgerIdsNeedingRecalc.add(lr.ledger_id);
@@ -2846,7 +2881,7 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                     continue;
                 }
 
-                if (['ERROR_UNBALANCED', 'ERROR_DATE', 'ERROR_CLOSED_FY', 'CONFLICT_VOUCHER'].includes(v.action)) {
+                if (['ERROR_UNBALANCED', 'ERROR_DATE', 'ERROR_CLOSED_FY', 'ERROR_RESERVED_LEDGER_NON_JOURNAL', 'CONFLICT_VOUCHER'].includes(v.action)) {
                     summary.vouchers_failed++;
                     summary.errors.push(`Voucher ${v.voucher_number}: ${v.reason}`);
                     if (v.action === 'ERROR_CLOSED_FY' && allowClosedFy) {
@@ -3023,6 +3058,8 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                     compositeHash: v.composite_hash
                 });
 
+                insertedVoucherIds.push(voucherId);
+                executedAcceptedVouchers.push({ voucher_number: v.voucher_number, voucher_date: v.voucher_date, lines: resolvedLinePayloads });
                 summary.vouchers_created++;
                 touchedTables.add('vouchers');
                 touchedTables.add('voucher_lines');
@@ -3095,8 +3132,49 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
             await recalculateLedgerBalanceCentral(client, lId, companyId);
         }
 
+        // Stage 9 Post-Import Reconciliation Guard (verify actual persisted DB postings before commit)
+        const expectedExecTotals = summarizeVoucherPostings(executedAcceptedVouchers);
+        let actualDbVouchers = 0;
+        let actualDbDebit = 0;
+        let actualDbCredit = 0;
+        if (insertedVoucherIds.length > 0) {
+            const postVerifyRes = await client.query(`
+                SELECT COUNT(DISTINCT v.voucher_id)::INT AS v_cnt,
+                       COALESCE(SUM(vl.debit_amount), 0)::NUMERIC(18,2) AS dr_total,
+                       COALESCE(SUM(vl.credit_amount), 0)::NUMERIC(18,2) AS cr_total
+                FROM vouchers v
+                JOIN voucher_lines vl ON vl.voucher_id = v.voucher_id
+                WHERE v.company_id = $1 AND v.voucher_id = ANY($2::BIGINT[])
+            `, [companyId, insertedVoucherIds]);
+            actualDbVouchers = Number(postVerifyRes.rows[0]?.v_cnt || 0);
+            actualDbDebit = Number(postVerifyRes.rows[0]?.dr_total || 0);
+            actualDbCredit = Number(postVerifyRes.rows[0]?.cr_total || 0);
+
+            const dbDiff = Math.abs(actualDbDebit - actualDbCredit);
+            if (dbDiff > 0.01) {
+                throw createServiceError(
+                    `Post-import DB reconciliation failed: persisted debit (₹${actualDbDebit.toFixed(2)}) != credit (₹${actualDbCredit.toFixed(2)}). Transaction rolled back.`,
+                    422
+                );
+            }
+        }
+
+        const reconciliationSummary = {
+            expected_vouchers_count: executedAcceptedVouchers.length,
+            actual_vouchers_inserted: actualDbVouchers,
+            expected_debit_total: expectedExecTotals.debit_total,
+            actual_debit_total: actualDbDebit.toFixed(2),
+            expected_credit_total: expectedExecTotals.credit_total,
+            actual_credit_total: actualDbCredit.toFixed(2),
+            difference: Math.abs(actualDbDebit - actualDbCredit).toFixed(2),
+            is_balanced: Math.abs(actualDbDebit - actualDbCredit) <= 0.01 &&
+                Math.abs(actualDbDebit - Number(expectedExecTotals.debit_total)) <= 0.01 &&
+                Math.abs(actualDbCredit - Number(expectedExecTotals.credit_total)) <= 0.01
+        };
+
         summary.auto_created_financial_years = Array.from(autoCreatedFySet);
         summary.financial_years_touched = Array.from(touchedFyMap.values());
+        summary.reconciliation_summary = reconciliationSummary;
         touchedTables.add('tally_xml_imports');
 
         const periodFromToSave = fromDate || previewBundle.header.period_from || null;
@@ -3112,15 +3190,15 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                 company_id, branch_id, module_type, file_name,
                 period_month, from_date, to_date,
                 target_tables, summary_counts, snapshot_payload,
-                source_format, mapping_profile_id, validation_summary, file_hash,
+                source_format, mapping_profile_id, validation_summary, reconciliation_summary, file_hash,
                 status, imported_by
             ) VALUES (
                 $1, $2, $3, $4,
                 $5, $6, $7,
                 $8::jsonb, $9::jsonb, $10::jsonb,
-                $11, $12, $13::jsonb, $14,
-                $15, $16
-            ) RETURNING import_id, module_type, file_name, period_month, source_format, status, target_tables, summary_counts, created_at
+                $11, $12, $13::jsonb, $14::jsonb, $15,
+                $16, $17
+            ) RETURNING import_id, module_type, file_name, period_month, source_format, status, target_tables, summary_counts, reconciliation_summary, created_at
         `, [
             companyId,
             resolvedBranchId,
@@ -3135,6 +3213,7 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
             previewBundle.source_format,
             savedProfileId,
             JSON.stringify(previewBundle.validation),
+            JSON.stringify(reconciliationSummary),
             fileHash,
             importStatus,
             validUserId
@@ -3147,7 +3226,8 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
             resolved_module: resolvedModule,
             source_format: previewBundle.source_format,
             target_tables: Array.from(touchedTables),
-            summary
+            summary,
+            reconciliation_summary: reconciliationSummary
         };
     } catch (error) {
         await client.query('ROLLBACK');

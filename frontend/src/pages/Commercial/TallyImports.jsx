@@ -85,6 +85,7 @@ const ACTION_BADGE = {
   ERROR_UNBALANCED: 'bg-rose-50 text-rose-700 border-rose-200',
   ERROR_DATE: 'bg-rose-50 text-rose-700 border-rose-200',
   ERROR_CLOSED_FY: 'bg-rose-50 text-rose-700 border-rose-200',
+  ERROR_RESERVED_LEDGER_NON_JOURNAL: 'bg-rose-50 text-rose-700 border-rose-200',
   ERROR_CIRCULAR_GROUP: 'bg-rose-50 text-rose-700 border-rose-200',
   CONFLICT_VOUCHER: 'bg-amber-50 text-amber-800 border-amber-300',
   UPDATE: 'bg-blue-50 text-blue-700 border-blue-200',
@@ -850,6 +851,21 @@ const TallyImports = () => {
                   <div className="mt-1 text-[11px] text-emerald-700">
                     Tables updated: <code>{(lastExecutionResult.target_tables || []).join(', ')}</code>
                   </div>
+                  {lastExecutionResult.reconciliation_summary && (
+                    <div className="mt-1.5 text-[11px] bg-white border border-emerald-200 rounded px-2.5 py-1 inline-flex flex-wrap items-center gap-3 text-emerald-900">
+                      <span>
+                        <strong>Post-Import DB Reconciliation:</strong>{' '}
+                        {lastExecutionResult.reconciliation_summary.actual_vouchers_inserted} voucher(s) persisted
+                      </span>
+                      <span className="font-mono">
+                        DR {formatINR(lastExecutionResult.reconciliation_summary.actual_debit_total)} == CR{' '}
+                        {formatINR(lastExecutionResult.reconciliation_summary.actual_credit_total)}
+                      </span>
+                      <span className={lastExecutionResult.reconciliation_summary.is_balanced ? 'text-emerald-700 font-bold' : 'text-rose-700 font-bold'}>
+                        {lastExecutionResult.reconciliation_summary.is_balanced ? 'Verified Balanced' : `Diff: ${formatINR(lastExecutionResult.reconciliation_summary.difference)}`}
+                      </span>
+                    </div>
+                  )}
                   {lastExecutionResult.summary.financial_years_touched?.length > 0 && (
                     <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-emerald-900">
                       <span>Switch active Financial Year to view imported records:</span>
@@ -913,8 +929,9 @@ const TallyImports = () => {
                 <button
                   type="button"
                   onClick={handleExecuteImport}
-                  disabled={executing || previewData.requires_mapping}
-                  className="px-4 py-2 rounded-lg bg-[#0f2544] hover:bg-[#193866] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 transition"
+                  disabled={executing || previewData.requires_mapping || previewData.pre_import_reconciliation?.can_import === false}
+                  title={previewData.pre_import_reconciliation?.can_import === false ? 'Resolve Pre-Import Cross-Validation errors before storing in database' : ''}
+                  className="px-4 py-2 rounded-lg bg-[#0f2544] hover:bg-[#193866] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 transition"
                 >
                   {executing ? <RefreshCw size={14} className="animate-spin" /> : <Play size={14} />}
                   Confirm &amp; Store in Database
@@ -971,7 +988,16 @@ const TallyImports = () => {
                       {(previewData.validation?.invalid_transactions_count || 0) + (previewData.validation?.conflicts_count || 0)}
                     </div>
                     <div className="text-[10px] text-slate-500">
-                      Unmapped fields: {previewData.validation?.unsupported_or_unmapped_fields?.length || 0}
+                      {previewData.validation?.unmapped_fields_summary ? (
+                        <>
+                          Unmapped Financial: <strong>{previewData.validation.unmapped_fields_summary.financially_significant_count}</strong> · Config/Meta:{' '}
+                          {previewData.validation.unmapped_fields_summary.accounting_config_count +
+                            previewData.validation.unmapped_fields_summary.optional_metadata_count +
+                            previewData.validation.unmapped_fields_summary.unsupported_count}
+                        </>
+                      ) : (
+                        <>Unmapped fields: {previewData.validation?.unsupported_or_unmapped_fields?.length || 0}</>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1552,6 +1578,26 @@ const TallyImports = () => {
               {/* VALIDATION, CONFLICTS & UNMAPPED FIELDS TAB */}
               {previewSectionTab === 'validation' && (
                 <div className="space-y-3 text-xs">
+                  {previewData.pre_import_reconciliation && (
+                    <div className={`p-3 rounded-lg border space-y-1.5 ${
+                      previewData.pre_import_reconciliation.is_reconciled
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-rose-50 border-rose-200 text-rose-900'
+                    }`}>
+                      <div className="font-bold">
+                        Pre-Import Cross-Validation ({previewData.pre_import_reconciliation.is_reconciled ? 'All Financial Checks Passed' : 'Critical Reconciliation Failure — Import Blocked'})
+                      </div>
+                      {(previewData.pre_import_reconciliation.errors || []).map((err, i) => (
+                        <div key={`e-${i}`} className="text-rose-800">• <strong>[{err.code}] {err.title}:</strong> {err.message}</div>
+                      ))}
+                      {(previewData.pre_import_reconciliation.warnings || []).map((w, i) => (
+                        <div key={`w-${i}`} className="text-amber-800">• <strong>{w.title}:</strong> {w.message}</div>
+                      ))}
+                      {(previewData.pre_import_reconciliation.checks || []).map((chk, i) => (
+                        <div key={`c-${i}`} className="text-emerald-800">✓ <strong>{chk.title}:</strong> {chk.message}</div>
+                      ))}
+                    </div>
+                  )}
                   {previewData.validation?.warnings?.length > 0 && (
                     <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 space-y-1">
                       <div className="font-bold">Validation Warnings</div>
@@ -1583,14 +1629,44 @@ const TallyImports = () => {
                   )}
                   {previewData.validation?.unsupported_or_unmapped_fields?.length > 0 && (
                     <div className="border border-[#dce6f2] rounded-lg overflow-hidden">
-                      <div className="bg-[#f0f6fe] px-3 py-2 font-bold text-[#0f2544]">Unmapped Financially Significant XML Fields Detected</div>
-                      <div className="divide-y divide-[#ebf1f8] max-h-48 overflow-auto">
-                        {previewData.validation.unsupported_or_unmapped_fields.map((uf, idx) => (
-                          <div key={idx} className="px-3 py-1.5 flex items-center justify-between gap-2 font-mono text-[11px]">
-                            <span>{uf.xml_path}</span>
-                            <span className="text-slate-500">Count: {uf.occurrences} · Sample: {(uf.sample_values || []).join(', ')}</span>
-                          </div>
-                        ))}
+                      <div className="bg-[#f0f6fe] px-3 py-2 font-bold text-[#0f2544] flex flex-wrap items-center justify-between gap-2">
+                        <span>Unmapped XML Fields Classification ({previewData.validation.unsupported_or_unmapped_fields.length})</span>
+                        {previewData.validation?.unmapped_fields_summary && (
+                          <span className="text-[11px] font-normal text-slate-600">
+                            Financial: <strong className="text-rose-700">{previewData.validation.unmapped_fields_summary.financially_significant_count}</strong> ·
+                            Config: <strong>{previewData.validation.unmapped_fields_summary.accounting_config_count}</strong> ·
+                            Optional Meta: <strong>{previewData.validation.unmapped_fields_summary.optional_metadata_count}</strong> ·
+                            Unsupported: <strong>{previewData.validation.unmapped_fields_summary.unsupported_count}</strong>
+                          </span>
+                        )}
+                      </div>
+                      <div className="divide-y divide-[#ebf1f8] max-h-60 overflow-auto">
+                        {previewData.validation.unsupported_or_unmapped_fields.map((uf, idx) => {
+                          const clsBadge =
+                            uf.classification === 'FINANCIALLY_SIGNIFICANT'
+                              ? 'bg-rose-50 text-rose-700 border-rose-200'
+                              : uf.classification === 'ACCOUNTING_CONFIG'
+                                ? 'bg-blue-50 text-blue-700 border-blue-200'
+                                : uf.classification === 'UNSUPPORTED'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                  : 'bg-slate-100 text-slate-600 border-slate-200';
+                          return (
+                            <div key={idx} className="px-3 py-1.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 font-mono text-[11px]">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className={`px-1.5 py-0.5 rounded border text-[10px] font-sans font-semibold shrink-0 ${clsBadge}`}>
+                                  {uf.classification || 'UNMAPPED'}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[#0f2544] text-[10px] font-sans shrink-0">
+                                  {uf.object_type || 'XML'}
+                                </span>
+                                <span className="truncate" title={uf.xml_path}>{uf.xml_path}</span>
+                              </div>
+                              <span className="text-slate-500 shrink-0">
+                                Count: {uf.occurrences} · Sample: {(uf.sample_values || []).join(', ')}
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   )}

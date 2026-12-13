@@ -3,8 +3,61 @@ import { getCompanyGroupsHierarchy } from './AccountGroupService.js';
 import {
     computeSignedLedgerBalance,
     resolveReportingPeriodContext,
-    round2
+    round2,
+    scale4,
+    unscale4
 } from './AccountingBalanceService.js';
+
+/**
+ * Stage 3 Centralized Voucher Posting Aggregator (exact decimal arithmetic via scale4/unscale4).
+ * Aggregates Debit, Credit, Difference, and Individual Balance Status across normalized vouchers
+ * without dropping any valid special/reserved/primary/custom ledger posting.
+ */
+export const summarizeVoucherPostings = (vouchers = []) => {
+    let totalDebit4 = 0;
+    let totalCredit4 = 0;
+    let totalEntries = 0;
+    const unbalancedVouchers = [];
+
+    for (const v of vouchers) {
+        const lines = Array.isArray(v?.lines) ? v.lines : [];
+        let vDebit4 = 0;
+        let vCredit4 = 0;
+        for (const ln of lines) {
+            vDebit4 += scale4(ln.debit_amount || 0);
+            vCredit4 += scale4(ln.credit_amount || 0);
+            totalEntries += 1;
+        }
+        totalDebit4 += vDebit4;
+        totalCredit4 += vCredit4;
+
+        const diff4 = Math.abs(vDebit4 - vCredit4);
+        if (diff4 > 100 || lines.length < 2) {
+            unbalancedVouchers.push({
+                voucher_number: v?.voucher_number || 'UNKNOWN',
+                voucher_date: v?.voucher_date || null,
+                voucher_type: v?.voucher_type_raw || v?.voucher_type_name || v?.voucher_type || 'Voucher',
+                debit: round2(unscale4(vDebit4)).toFixed(2),
+                credit: round2(unscale4(vCredit4)).toFixed(2),
+                difference: round2(unscale4(diff4)).toFixed(2),
+                entries_count: lines.length
+            });
+        }
+    }
+
+    const totalDebit = round2(unscale4(totalDebit4));
+    const totalCredit = round2(unscale4(totalCredit4));
+    const diff = round2(Math.abs(unscale4(totalDebit4 - totalCredit4)));
+    return {
+        vouchers_count: vouchers.length,
+        entries_count: totalEntries,
+        debit_total: totalDebit.toFixed(2),
+        credit_total: totalCredit.toFixed(2),
+        difference: diff.toFixed(2),
+        is_balanced: Math.abs(totalDebit4 - totalCredit4) <= 100 && unbalancedVouchers.length === 0,
+        unbalanced_vouchers: unbalancedVouchers
+    };
+};
 
 const createServiceError = (message, statusCode = 400, details = null) => {
     const err = new Error(message);
@@ -203,7 +256,11 @@ export const extractTallyExportDataset = async (db, companyId, {
             LEFT JOIN account_groups ag ON ag.group_id = l.group_id
             LEFT JOIN fy_openings fyo ON fyo.ledger_id = l.ledger_id
             WHERE l.company_id = $1 AND l.is_active = TRUE
-              AND ($2::BIGINT IS NULL OR l.branch_id = $2::BIGINT)
+              AND (
+                  $2::BIGINT IS NULL
+                  OR l.branch_id = $2::BIGINT
+                  OR (COALESCE(l.is_reserved_system_account, FALSE) = TRUE AND l.branch_id IS NULL)
+              )
             ORDER BY l.ledger_name ASC, l.ledger_id ASC
         `, [Number(companyId), ctx.resolvedBranchId, fyId]),
         db.query(`
@@ -811,24 +868,26 @@ const buildContextFinancialReports = (dataset, txPreview) => {
     }
 
     for (const l of dataset.allLedgers) {
-        if (l.is_reserved) continue;
         const lid = String(l.ledger_id);
         const tx = periodTxByLedger.get(lid) || { debit: 0, credit: 0 };
         const isReferenced = referencedLedgerIds.has(lid);
         const hasOp = Math.abs(Number(l.effective_opening_balance || 0)) > 0.001;
 
+        const isNominal = !l.is_reserved && ['INCOME', 'EXPENSE'].includes(l.effective_nature);
+        const priorRec = contextMode === 'COMBINED' ? (dataset.priorByLedger.get(lid) || null) : null;
+        const useFyScopedPrior = Boolean(l.has_fy_opening_override) || (isNominal && Boolean(fyStart));
+        const priorDr = priorRec ? Number(useFyScopedPrior ? priorRec.fy_prior_dr : priorRec.all_prior_dr) : 0;
+        const priorCr = priorRec ? Number(useFyScopedPrior ? priorRec.fy_prior_cr : priorRec.all_prior_cr) : 0;
+
+        if (l.is_reserved && !hasOp && priorDr === 0 && priorCr === 0 && tx.debit === 0 && tx.credit === 0) {
+            continue;
+        }
         if (contextMode === 'TRANSACTION_ONLY' && !isReferenced) {
             continue;
         }
         if (contextMode === 'TRANSACTION_ONLY' && isReferenced && hasOp) {
             openingDepsCount += 1;
         }
-
-        const isNominal = ['INCOME', 'EXPENSE'].includes(l.effective_nature);
-        const priorRec = contextMode === 'COMBINED' ? (dataset.priorByLedger.get(lid) || null) : null;
-        const useFyScopedPrior = Boolean(l.has_fy_opening_override) || (isNominal && Boolean(fyStart));
-        const priorDr = priorRec ? Number(useFyScopedPrior ? priorRec.fy_prior_dr : priorRec.all_prior_dr) : 0;
-        const priorCr = priorRec ? Number(useFyScopedPrior ? priorRec.fy_prior_cr : priorRec.all_prior_cr) : 0;
 
         // Pre-FY nominal retained earnings delta (for Balance Sheet when combined across multiple FYs)
         const preFyRec = dataset.preFyNominalByLedger.get(lid);
@@ -844,7 +903,7 @@ const buildContextFinancialReports = (dataset, txPreview) => {
             periodCredit: tx.credit,
             effectiveNature: l.effective_nature,
             capabilities: l.capabilities,
-            isReservedSystemAccount: false
+            isReservedSystemAccount: Boolean(l.is_reserved)
         });
 
         const latestCv = includeClosingStock ? l.latest_closing_valuation : null;
@@ -1218,6 +1277,20 @@ const buildContextFinancialReports = (dataset, txPreview) => {
     };
 
     for (const l of ledgerSummaries) {
+        if (l.is_reserved) {
+            const netResCr = round2(l.closing_credit - l.closing_debit);
+            if (Math.abs(netResCr) > 0.001) {
+                bsLiabilities.capital_and_reserves.total += netResCr;
+                bsLiabilities.capital_and_reserves.ledgers.push({
+                    ledger_id: l.ledger_id,
+                    ledger_name: l.ledger_name,
+                    group_name: l.parent_name || 'Primary',
+                    amount: netResCr.toFixed(2),
+                    classification: 'RETAINED_PNL'
+                });
+            }
+            continue;
+        }
         if (['INCOME', 'EXPENSE'].includes(l.effective_nature)) continue;
         if (
             l.capabilities?.is_stock ||
@@ -2105,29 +2178,91 @@ export const buildImportFinancialImpact = async (db, companyId, {
     }
 
     let vouchersApplied = 0;
+    let vouchersAcceptedCreate = 0;
+    let vouchersAcceptedUpdate = 0;
     let vouchersCancelled = 0;
-    let addedTxDebit = 0;
-    let addedTxCredit = 0;
+    let addedTxDebit4 = 0;
+    let addedTxCredit4 = 0;
+    let acceptedEntriesCount = 0;
+    let cancelledDebit4 = 0;
+    let cancelledCredit4 = 0;
+    let duplicateSkippedCount = 0;
+    let cancelledSkippedCount = 0;
+    let optionalSkippedCount = 0;
+    let invalidRejectedCount = 0;
+    let conflictCount = 0;
+    let skippedDebit4 = 0;
+    let skippedCredit4 = 0;
+    let rejectedDebit4 = 0;
+    let rejectedCredit4 = 0;
+
+    const acceptedVoucherPayloads = [];
+    const acceptedDiscrepancyVouchers = [];
     const addedTxByLedger = new Map();
     let syntheticVoucherSeq = -30000;
     let syntheticLineSeq = -50000;
 
+    const sourceSummary = summarizeVoucherPostings(voucherPreview);
+
     if (importVouchers) {
         const cancelledIds = new Set();
         for (const v of voucherPreview) {
-            if (v.action === 'CANCEL_EXISTING' && v.matched_voucher_id) {
-                cancelledIds.add(String(v.matched_voucher_id));
+            const rawVDr4 = (v.lines || []).reduce((s, ln) => s + scale4(ln.debit_amount || 0), 0);
+            const rawVCr4 = (v.lines || []).reduce((s, ln) => s + scale4(ln.credit_amount || 0), 0);
+
+            if (v.action === 'CANCEL_EXISTING') {
+                const targetExisting = projVouchers.find((pv) => (
+                    (v.matched_voucher_id && String(pv.voucher_id) === String(v.matched_voucher_id)) ||
+                    (v.guid && pv.tally_guid && String(pv.tally_guid) === String(v.guid)) ||
+                    (v.voucher_number && v.voucher_date && String(pv.voucher_number) === String(v.voucher_number) && String(pv.voucher_date) === String(v.voucher_date))
+                ));
+                if (v.matched_voucher_id) cancelledIds.add(String(v.matched_voucher_id));
+                if (targetExisting?.voucher_id) cancelledIds.add(String(targetExisting.voucher_id));
+                const existingDr4 = targetExisting ? (targetExisting.lines || []).reduce((s, ln) => s + scale4(ln.debit_amount || 0), 0) : 0;
+                const existingCr4 = targetExisting ? (targetExisting.lines || []).reduce((s, ln) => s + scale4(ln.credit_amount || 0), 0) : 0;
                 vouchersCancelled += 1;
-                addedTxDebit -= round2(v.total_debit || 0);
-                addedTxCredit -= round2(v.total_credit || 0);
+                cancelledDebit4 += (rawVDr4 || existingDr4);
+                cancelledCredit4 += (rawVCr4 || existingCr4);
                 continue;
             }
+            if (v.action === 'SKIP_EXISTING') {
+                duplicateSkippedCount += 1;
+                skippedDebit4 += rawVDr4;
+                skippedCredit4 += rawVCr4;
+                continue;
+            }
+            if (v.action === 'SKIP_CANCELLED') {
+                cancelledSkippedCount += 1;
+                skippedDebit4 += rawVDr4;
+                skippedCredit4 += rawVCr4;
+                continue;
+            }
+            if (v.action === 'SKIP_OPTIONAL') {
+                optionalSkippedCount += 1;
+                skippedDebit4 += rawVDr4;
+                skippedCredit4 += rawVCr4;
+                continue;
+            }
+            if (v.action === 'CONFLICT_VOUCHER') {
+                conflictCount += 1;
+                rejectedDebit4 += rawVDr4;
+                rejectedCredit4 += rawVCr4;
+                continue;
+            }
+
             const canApply = v.action === 'CREATE' ||
+                v.action === 'UPDATE' ||
                 (v.action === 'READY_AUTO_LEDGER' && autoCreateMissingLedgers) ||
                 (v.action === 'ERROR_CLOSED_FY' && allowClosedFy);
-            if (!canApply) continue;
+            if (!canApply) {
+                invalidRejectedCount += 1;
+                rejectedDebit4 += rawVDr4;
+                rejectedCredit4 += rawVCr4;
+                continue;
+            }
 
             const mappedLines = [];
+            let lineValidationError = null;
             for (const ln of (v.lines || [])) {
                 const lKey = String(ln.ledger_name || '').trim().toLowerCase();
                 let target = (ln.matched_ledger_id && projLedgerById.get(String(ln.matched_ledger_id))) || projLedgerByName.get(lKey);
@@ -2168,65 +2303,121 @@ export const buildImportFinancialImpact = async (db, companyId, {
                     addedLedgerKeys.add(String(newLid));
                     ledgersCreated += 1;
                 }
-                if (!target || target.is_reserved) continue;
 
-                const dr = round2(ln.debit_amount || 0);
-                const cr = round2(ln.credit_amount || 0);
+                if (!target) {
+                    lineValidationError = `Ledger "${ln.ledger_name}" could not be resolved for voucher "${v.voucher_number}".`;
+                    break;
+                }
+
+                // Reserved system ledger policy (exact parity with executeTallyXmlImport):
+                // Allowed in JOURNAL (YEAR_END_CLOSING / Appropriation), rejected in routine non-Journal vouchers.
+                const isReservedTarget = Boolean(target.is_reserved) || Boolean(target.is_reserved_system_account) || target.system_role === 'PROFIT_AND_LOSS';
+                if (isReservedTarget && v.voucher_type_code !== 'JOURNAL') {
+                    lineValidationError = `Voucher "${v.voucher_number}" (${v.voucher_type_code}) cannot post to reserved system ledger "${target.ledger_name}" outside Journal vouchers.`;
+                    break;
+                }
+
+                const dr = round2(unscale4(scale4(ln.debit_amount || 0)));
+                const cr = round2(unscale4(scale4(ln.credit_amount || 0)));
                 mappedLines.push({
                     line_id: syntheticLineSeq--,
                     ledger_id: target.ledger_id,
                     ledger_name: target.ledger_name,
                     debit_amount: dr,
-                    credit_amount: cr
+                    credit_amount: cr,
+                    is_reserved_target: isReservedTarget
                 });
+            }
 
-                const lidStr = String(target.ledger_id);
+            if (lineValidationError || mappedLines.length !== (v.lines || []).length) {
+                invalidRejectedCount += 1;
+                rejectedDebit4 += rawVDr4;
+                rejectedCredit4 += rawVCr4;
+                acceptedDiscrepancyVouchers.push({
+                    voucher_number: v.voucher_number,
+                    voucher_date: v.voucher_date,
+                    reason: lineValidationError || 'Incomplete voucher lines during ledger resolution.'
+                });
+                continue;
+            }
+
+            const vDr4 = mappedLines.reduce((s, x) => s + scale4(x.debit_amount), 0);
+            const vCr4 = mappedLines.reduce((s, x) => s + scale4(x.credit_amount), 0);
+            if (Math.abs(vDr4 - vCr4) > 100) {
+                invalidRejectedCount += 1;
+                rejectedDebit4 += vDr4;
+                rejectedCredit4 += vCr4;
+                acceptedDiscrepancyVouchers.push({
+                    voucher_number: v.voucher_number,
+                    voucher_date: v.voucher_date,
+                    reason: `Voucher DR ${unscale4(vDr4).toFixed(2)} != CR ${unscale4(vCr4).toFixed(2)}.`
+                });
+                continue;
+            }
+
+            // Record every accepted line's ledger movement for the forecast window
+            for (const mln of mappedLines) {
+                const lidStr = String(mln.ledger_id);
                 if (!reqFrom || !v.voucher_date || (v.voucher_date >= reqFrom && (!reqTo || v.voucher_date <= reqTo))) {
                     const prevL = addedTxByLedger.get(lidStr) || { debit: 0, credit: 0 };
-                    prevL.debit = round2(prevL.debit + dr);
-                    prevL.credit = round2(prevL.credit + cr);
+                    prevL.debit = round2(unscale4(scale4(prevL.debit) + scale4(mln.debit_amount)));
+                    prevL.credit = round2(unscale4(scale4(prevL.credit) + scale4(mln.credit_amount)));
                     addedTxByLedger.set(lidStr, prevL);
                     updatedLedgerKeys.add(lidStr);
                 }
             }
 
-            if (mappedLines.length > 0) {
-                vouchersApplied += 1;
-                if (reqFrom && v.voucher_date && v.voucher_date < reqFrom) {
-                    for (const ln of mappedLines) {
-                        const lidStr = String(ln.ledger_id);
-                        const prevP = projPriorByLedger.get(lidStr) || { all_prior_dr: 0, all_prior_cr: 0, fy_prior_dr: 0, fy_prior_cr: 0 };
-                        prevP.all_prior_dr = Number(prevP.all_prior_dr || 0) + ln.debit_amount;
-                        prevP.all_prior_cr = Number(prevP.all_prior_cr || 0) + ln.credit_amount;
-                        if (!fyStart || v.voucher_date >= fyStart) {
-                            prevP.fy_prior_dr = Number(prevP.fy_prior_dr || 0) + ln.debit_amount;
-                            prevP.fy_prior_cr = Number(prevP.fy_prior_cr || 0) + ln.credit_amount;
-                        }
-                        projPriorByLedger.set(lidStr, prevP);
+            vouchersApplied += 1;
+            if (v.action === 'UPDATE') vouchersAcceptedUpdate += 1;
+            else vouchersAcceptedCreate += 1;
+            acceptedEntriesCount += mappedLines.length;
+            addedTxDebit4 += vDr4;
+            addedTxCredit4 += vCr4;
+            acceptedVoucherPayloads.push({
+                voucher_number: v.voucher_number,
+                voucher_date: v.voucher_date,
+                voucher_type_raw: v.voucher_type_raw,
+                lines: mappedLines
+            });
+
+            if (reqFrom && v.voucher_date && v.voucher_date < reqFrom) {
+                for (const ln of mappedLines) {
+                    const lidStr = String(ln.ledger_id);
+                    const prevP = projPriorByLedger.get(lidStr) || { all_prior_dr: 0, all_prior_cr: 0, fy_prior_dr: 0, fy_prior_cr: 0 };
+                    prevP.all_prior_dr = round2(unscale4(scale4(prevP.all_prior_dr) + scale4(ln.debit_amount)));
+                    prevP.all_prior_cr = round2(unscale4(scale4(prevP.all_prior_cr) + scale4(ln.credit_amount)));
+                    if (!fyStart || v.voucher_date >= fyStart) {
+                        prevP.fy_prior_dr = round2(unscale4(scale4(prevP.fy_prior_dr) + scale4(ln.debit_amount)));
+                        prevP.fy_prior_cr = round2(unscale4(scale4(prevP.fy_prior_cr) + scale4(ln.credit_amount)));
                     }
-                } else if (!reqTo || !v.voucher_date || v.voucher_date <= reqTo) {
-                    const vDr = round2(mappedLines.reduce((s, x) => s + x.debit_amount, 0));
-                    const vCr = round2(mappedLines.reduce((s, x) => s + x.credit_amount, 0));
-                    addedTxDebit = round2(addedTxDebit + vDr);
-                    addedTxCredit = round2(addedTxCredit + vCr);
-                    projVouchers.push({
-                        voucher_id: syntheticVoucherSeq--,
-                        voucher_number: v.voucher_number,
-                        voucher_date: v.voucher_date,
-                        effective_date: v.effective_date || v.voucher_date,
-                        voucher_type_name: v.voucher_type_raw || 'Journal',
-                        voucher_type_code: v.voucher_type_code,
-                        base_category: v.voucher_type_code,
-                        narration: v.narration || '',
-                        lines: mappedLines
-                    });
+                    projPriorByLedger.set(lidStr, prevP);
                 }
+            } else if (!reqTo || !v.voucher_date || v.voucher_date <= reqTo) {
+                projVouchers.push({
+                    voucher_id: syntheticVoucherSeq--,
+                    voucher_number: v.voucher_number,
+                    voucher_date: v.voucher_date,
+                    effective_date: v.effective_date || v.voucher_date,
+                    voucher_type_name: v.voucher_type_raw || 'Journal',
+                    voucher_type_code: v.voucher_type_code,
+                    base_category: v.voucher_type_code,
+                    narration: v.narration || '',
+                    lines: mappedLines
+                });
             }
         }
         if (cancelledIds.size > 0) {
             projVouchers = projVouchers.filter((pv) => !cancelledIds.has(String(pv.voucher_id)));
         }
+    } else if (voucherPreview.length > 0) {
+        // When user explicitly unchecked "Store Date-wise Transactions", mark all vouchers as skipped in forecast
+        skippedDebit4 = scale4(sourceSummary.debit_total);
+        skippedCredit4 = scale4(sourceSummary.credit_total);
     }
+
+    const addedTxDebit = round2(unscale4(addedTxDebit4));
+    const addedTxCredit = round2(unscale4(addedTxCredit4));
+    const acceptedPostingSummary = summarizeVoucherPostings(acceptedVoucherPayloads);
 
     const projectedDataset = {
         ...presentDataset,
@@ -2342,6 +2533,142 @@ export const buildImportFinancialImpact = async (db, companyId, {
     const pTb = presentReports.trial_balance.totals;
     const jTb = projectedReports.trial_balance.totals;
 
+    // Stage 6 Pre-Import Cross-Validation
+    const preReconErrors = [];
+    const preReconWarnings = [];
+    const preReconChecks = [];
+
+    if (acceptedDiscrepancyVouchers.length > 0) {
+        preReconErrors.push({
+            code: 'ACCEPTED_VOUCHER_LINE_DISCREPANCY',
+            title: 'Accepted Voucher Resolution / Balance Failure',
+            message: `${acceptedDiscrepancyVouchers.length} voucher(s) failed double-entry or ledger resolution (first: ${acceptedDiscrepancyVouchers[0].voucher_number} — ${acceptedDiscrepancyVouchers[0].reason}).`
+        });
+    } else if (vouchersApplied > 0) {
+        preReconChecks.push({
+            code: 'ALL_ACCEPTED_VOUCHERS_BALANCED',
+            title: 'Accepted Vouchers Individually Balanced',
+            message: `All ${vouchersApplied} accepted voucher(s) (${acceptedEntriesCount} entries) balanced cleanly within ₹0.01.`
+        });
+    }
+
+    const acceptedDebitCreditDiff = Math.abs(round2(addedTxDebit - addedTxCredit));
+    if (acceptedDebitCreditDiff > 0.01) {
+        preReconErrors.push({
+            code: 'APPLIED_DEBIT_CREDIT_MISMATCH',
+            title: 'Applied on Import Debit vs Credit Discrepancy',
+            message: `Accepted Debit (₹${addedTxDebit.toFixed(2)}) differs from Accepted Credit (₹${addedTxCredit.toFixed(2)}) by ₹${acceptedDebitCreditDiff.toFixed(2)}.`
+        });
+    } else {
+        preReconChecks.push({
+            code: 'APPLIED_ON_IMPORT_RECONCILED',
+            title: 'Applied on Import DR/CR Reconciled',
+            message: `Applied Debit (₹${addedTxDebit.toFixed(2)}) equals Applied Credit (₹${addedTxCredit.toFixed(2)}).`
+        });
+    }
+
+    const presOpDiffSigned = parseFloat(pTb.opening_difference_signed || 0);
+    const projOpDiffSigned = parseFloat(jTb.opening_difference_signed || 0);
+    const projTbDiffSigned = parseFloat(jTb.difference_signed || 0);
+    const projTbUnexplained = Math.abs(round2(projTbDiffSigned - projOpDiffSigned));
+    const projBsDiffSigned = parseFloat(jBs.difference || 0);
+    const projBsUnexplained = Math.abs(round2(projBsDiffSigned - projOpDiffSigned));
+
+    if (projTbUnexplained >= 0.05) {
+        preReconErrors.push({
+            code: 'PROJECTED_TB_IMBALANCE',
+            title: 'Projected Trial Balance Does Not Reconcile',
+            message: `Projected Trial Balance unexplained difference of ₹${projTbUnexplained.toFixed(2)} (Closing Dr ${jTb.total_debit} vs Cr ${jTb.total_credit}).`
+        });
+    } else {
+        preReconChecks.push({
+            code: 'PROJECTED_TB_RECONCILED',
+            title: 'Projected Trial Balance Reconciled',
+            message: `Projected Closing DR (${jTb.total_debit}) vs CR (${jTb.total_credit}) reconciles cleanly.`
+        });
+    }
+
+    if (projBsUnexplained >= 0.05) {
+        preReconErrors.push({
+            code: 'PROJECTED_BS_IMBALANCE',
+            title: 'Projected Balance Sheet Equation Discrepancy',
+            message: `Projected Assets (${jBs.total_assets}) vs Equity & Liabilities (${jBs.total_equity_and_liabilities}) differ unexpectedly by ₹${projBsUnexplained.toFixed(2)}.`
+        });
+    } else {
+        preReconChecks.push({
+            code: 'PROJECTED_BS_RECONCILED',
+            title: 'Projected Balance Sheet & P&L Reconciled',
+            message: `Projected Assets (${jBs.total_assets}) reconcile cleanly with Equity, Retained P&L & Liabilities (${jBs.total_equity_and_liabilities}).`
+        });
+    }
+
+    if (Math.abs(projOpDiffSigned) >= 0.05 && Math.abs(projOpDiffSigned - presOpDiffSigned) >= 0.05) {
+        preReconWarnings.push({
+            code: 'PROJECTED_OPENING_DIFF',
+            title: 'Opening Balance Difference in Imported Masters',
+            message: `Opening Debit vs Credit differs by ₹${Math.abs(projOpDiffSigned).toFixed(2)} after applying master openings.`
+        });
+    }
+
+    const summaryBreakdown = {
+        source: {
+            vouchers_count: sourceSummary.vouchers_count,
+            entries_count: sourceSummary.entries_count,
+            debit_total: sourceSummary.debit_total,
+            credit_total: sourceSummary.credit_total,
+            difference: sourceSummary.difference,
+            is_balanced: sourceSummary.is_balanced
+        },
+        accepted: {
+            vouchers_create: vouchersAcceptedCreate,
+            vouchers_update: vouchersAcceptedUpdate,
+            vouchers_cancel: vouchersCancelled,
+            vouchers_total: vouchersApplied + vouchersCancelled,
+            entries_count: acceptedEntriesCount,
+            debit_total: addedTxDebit.toFixed(2),
+            credit_total: addedTxCredit.toFixed(2),
+            cancelled_debit_total: round2(unscale4(cancelledDebit4)).toFixed(2),
+            cancelled_credit_total: round2(unscale4(cancelledCredit4)).toFixed(2),
+            difference: acceptedDebitCreditDiff.toFixed(2),
+            is_balanced: acceptedDebitCreditDiff <= 0.01 && acceptedDiscrepancyVouchers.length === 0
+        },
+        skipped_and_rejected: {
+            duplicate_skipped_count: duplicateSkippedCount,
+            cancelled_skipped_count: cancelledSkippedCount,
+            optional_skipped_count: optionalSkippedCount,
+            invalid_rejected_count: invalidRejectedCount,
+            conflict_count: conflictCount,
+            skipped_debit_total: round2(unscale4(skippedDebit4)).toFixed(2),
+            skipped_credit_total: round2(unscale4(skippedCredit4)).toFixed(2),
+            rejected_debit_total: round2(unscale4(rejectedDebit4)).toFixed(2),
+            rejected_credit_total: round2(unscale4(rejectedCredit4)).toFixed(2)
+        },
+        net_financial_impact: {
+            opening_debit_delta: pair(pTb.total_opening_debit, jTb.total_opening_debit).added,
+            opening_credit_delta: pair(pTb.total_opening_credit, jTb.total_opening_credit).added,
+            closing_stock_delta: pair(pPnl.closing_stock.total, jPnl.closing_stock.total).added,
+            tb_closing_debit_delta: pair(pTb.total_debit, jTb.total_debit).added,
+            tb_closing_credit_delta: pair(pTb.total_credit, jTb.total_credit).added,
+            sales_delta: pair(pPnl.sales_accounts.total, jPnl.sales_accounts.total).added,
+            purchases_delta: pair(pPnl.purchase_accounts.total, jPnl.purchase_accounts.total).added,
+            net_profit_delta: pair(pPnl.net_profit, jPnl.net_profit).added,
+            assets_delta: pair(pBs.total_assets, jBs.total_assets).added,
+            liabilities_equity_delta: pair(pBs.total_equity_and_liabilities, jBs.total_equity_and_liabilities).added
+        }
+    };
+
+    const preImportReconciliation = {
+        is_reconciled: preReconErrors.length === 0,
+        can_import: preReconErrors.length === 0,
+        checks_count: preReconChecks.length,
+        warning_count: preReconWarnings.length,
+        error_count: preReconErrors.length,
+        checks: preReconChecks,
+        warnings: preReconWarnings,
+        errors: preReconErrors,
+        discrepancies: acceptedDiscrepancyVouchers
+    };
+
     return {
         period_context: {
             company_id: Number(companyId),
@@ -2365,6 +2692,8 @@ export const buildImportFinancialImpact = async (db, companyId, {
             voucher_debit_added: round2(addedTxDebit).toFixed(2),
             voucher_credit_added: round2(addedTxCredit).toFixed(2)
         },
+        summary_breakdown: summaryBreakdown,
+        pre_import_reconciliation: preImportReconciliation,
         overview: {
             opening_debit: pair(pTb.total_opening_debit, jTb.total_opening_debit),
             opening_credit: pair(pTb.total_opening_credit, jTb.total_opening_credit),
@@ -2438,6 +2767,7 @@ export default {
     normalizeExportModuleType,
     extractTallyExportDataset,
     computeExportSnapshotHash,
+    summarizeVoucherPostings,
     previewTallyXmlExport,
     recordTallyXmlExport,
     listTallyXmlExports,

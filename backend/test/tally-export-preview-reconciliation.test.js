@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
@@ -997,6 +999,253 @@ test('6. Validation Edge Cases (Empty Export, Invalid Date Range, Circular Group
         assert.equal(fy2Prev.financial_impact.overview.total_assets.added, '18000.00');
         assert.equal(fy2Prev.financial_impact.overview.total_assets.projected, '58000.00');
         assert.equal(fy2Prev.financial_impact.balance_sheet.difference.projected, '0.00');
+    });
+});
+
+test('7. Special Reserved Ledger Journal Postings, Non-Journal Block, Cancelled/Conflict Vouchers, Unmapped Classification & Post-Import DB Reconciliation', async () => {
+    await withIsolatedTransaction(async (client) => {
+        const compRes = await client.query(
+            `INSERT INTO companies (company_name, company_code, phone_number, email_id, is_active)
+             VALUES ('Special Ledger Co', 'SPC-07', '9000000040', 'spc07@tectum.local', TRUE) RETURNING company_id`
+        );
+        const companyId = compRes.rows[0].company_id;
+        const brRes = await client.query(
+            `INSERT INTO branches (company_id, branch_name, branch_code, phone_number, email_id, is_active)
+             VALUES ($1, 'Special Branch', 'SPC-BR', '9000000041', 'spcbr@tectum.local', TRUE) RETURNING branch_id`,
+            [companyId]
+        );
+        const branchId = brRes.rows[0].branch_id;
+        await seedStandardAccountingMasters(client, companyId);
+
+        const fyRes = await client.query(`
+            INSERT INTO financial_years (company_id, year_label, start_date, end_date, is_current)
+            VALUES ($1, 'FY 2025-2026', '2025-04-01', '2026-03-31', TRUE) RETURNING financial_year_id
+        `, [companyId]);
+        const fyId = fyRes.rows[0].financial_year_id;
+
+        const grpRes = await client.query(`SELECT group_id, group_code FROM account_groups WHERE company_id = $1`, [companyId]);
+        const gByCode = new Map(grpRes.rows.map((r) => [r.group_code, r.group_id]));
+
+        // Reserve & Cash & Capital ledgers + Reserved "Profit & Loss A/c"
+        const insLed = async (name, code, gCode, op, opType) => {
+            const r = await client.query(`
+                INSERT INTO ledgers (company_id, branch_id, group_id, ledger_name, ledger_code, opening_balance, opening_balance_type, current_balance, current_balance_type, is_active)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$6,$7,TRUE) RETURNING ledger_id
+            `, [companyId, branchId, gByCode.get(gCode), name, code, op, opType]);
+            return r.rows[0].ledger_id;
+        };
+        const cashId = await insLed('Special Cash', 'SPC-CASH', 'CASH_IN_HAND', 50000, 'DR');
+        await insLed('Reserve Appropriation', 'SPC-RES', 'RESERVES_SURPLUS', 0, 'CR');
+        await insLed('Owner Equity', 'SPC-CAP', 'CAPITAL_ACCOUNT', 50000, 'CR');
+        await insLed('Misc Sales', 'SPC-SAL', 'SALES_ACCOUNTS', 0, 'CR');
+
+        // Seed 1 existing voucher that will be CANCELLED by XML and 1 that has CONFLICT amount
+        const vtRes = await client.query(`SELECT voucher_type_id, voucher_type_code FROM voucher_types`);
+        const vtMap = new Map(vtRes.rows.map((r) => [r.voucher_type_code, r.voucher_type_id]));
+
+        const cancelTarget = await client.query(`
+            INSERT INTO vouchers (company_id, branch_id, financial_year_id, voucher_type_id, voucher_number, voucher_date, narration, tally_guid, is_posted)
+            VALUES ($1,$2,$3,$4,'CNL-1','2025-07-01','To cancel','guid-cancel-1',TRUE) RETURNING voucher_id
+        `, [companyId, branchId, fyId, vtMap.get('VCH-SALES')]);
+        const salesIdRes = await client.query(`SELECT ledger_id FROM ledgers WHERE company_id=$1 AND ledger_code='SPC-SAL'`, [companyId]);
+        await client.query(`INSERT INTO voucher_lines (voucher_id, line_number, ledger_id, debit_amount, credit_amount) VALUES ($1,1,$2,2000,0),($1,2,$3,0,2000)`, [cancelTarget.rows[0].voucher_id, cashId, salesIdRes.rows[0].ledger_id]);
+
+        const conflictTarget = await client.query(`
+            INSERT INTO vouchers (company_id, branch_id, financial_year_id, voucher_type_id, voucher_number, voucher_date, narration, tally_guid, is_posted)
+            VALUES ($1,$2,$3,$4,'CNF-1','2025-07-05','Conflict voucher','guid-conflict-1',TRUE) RETURNING voucher_id
+        `, [companyId, branchId, fyId, vtMap.get('VCH-SALES')]);
+        await client.query(`INSERT INTO voucher_lines (voucher_id, line_number, ledger_id, debit_amount, credit_amount) VALUES ($1,1,$2,3000,0),($1,2,$3,0,3000)`, [conflictTarget.rows[0].voucher_id, cashId, salesIdRes.rows[0].ledger_id]);
+
+        // XML contains:
+        // 1) Journal Credit of 25,000.00 to Reserved "Profit & Loss A/c" (must be ACCEPTED cleanly!)
+        // 2) Normal Sales of 12,000.00
+        // 3) Invalid non-Journal Sales posting to "Profit & Loss A/c" (must be flagged ERROR_RESERVED_LEDGER_NON_JOURNAL)
+        // 4) Cancelled Sales 'CNL-1' (CANCEL_EXISTING)
+        // 5) Conflict Sales 'CNF-1' with altered amount 4,500 vs DB 3,000 (CONFLICT_VOUCHER)
+        // 6) Unmapped tags across FINANCIALLY_SIGNIFICANT, ACCOUNTING_CONFIG & OPTIONAL_METADATA
+        const xmlSpecial = `<ENVELOPE>
+  <HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
+  <BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>All Vouchers</REPORTNAME></REQUESTDESC><REQUESTDATA>
+    <TALLYMESSAGE>
+      <VOUCHER VCHTYPE="Journal" ACTION="Create">
+        <GUID>guid-jrn-pnl-1</GUID>
+        <DATE>20250801</DATE>
+        <VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>
+        <VOUCHERNUMBER>JRN-PNL-1</VOUCHERNUMBER>
+        <GSTREGISTRATION>Telangana Registration</GSTREGISTRATION>
+        <FORJOBCOSTING>No</FORJOBCOSTING>
+        <CUSTOMSURCHARGEAMOUNT>125.50</CUSTOMSURCHARGEAMOUNT>
+        <ALLLEDGERENTRIES.LIST><LEDGERNAME>Reserve Appropriation</LEDGERNAME><ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>-25000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+        <ALLLEDGERENTRIES.LIST><LEDGERNAME>Profit &amp; Loss A/c</LEDGERNAME><ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE><AMOUNT>25000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+      </VOUCHER>
+    </TALLYMESSAGE>
+    <TALLYMESSAGE>
+      <VOUCHER VCHTYPE="Sales" ACTION="Create">
+        <GUID>guid-sal-valid-1</GUID>
+        <DATE>20250802</DATE>
+        <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+        <VOUCHERNUMBER>SAL-OK-1</VOUCHERNUMBER>
+        <ALLLEDGERENTRIES.LIST><LEDGERNAME>Special Cash</LEDGERNAME><ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>-12000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+        <ALLLEDGERENTRIES.LIST><LEDGERNAME>Misc Sales</LEDGERNAME><ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE><AMOUNT>12000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+      </VOUCHER>
+    </TALLYMESSAGE>
+    <TALLYMESSAGE>
+      <VOUCHER VCHTYPE="Sales" ACTION="Create">
+        <GUID>guid-sal-bad-pnl</GUID>
+        <DATE>20250803</DATE>
+        <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+        <VOUCHERNUMBER>SAL-BAD-PNL</VOUCHERNUMBER>
+        <ALLLEDGERENTRIES.LIST><LEDGERNAME>Special Cash</LEDGERNAME><ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>-900.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+        <ALLLEDGERENTRIES.LIST><LEDGERNAME>Profit &amp; Loss A/c</LEDGERNAME><ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE><AMOUNT>900.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+      </VOUCHER>
+    </TALLYMESSAGE>
+    <TALLYMESSAGE>
+      <VOUCHER VCHTYPE="Sales" ACTION="Cancel">
+        <GUID>guid-cancel-1</GUID>
+        <DATE>20250701</DATE>
+        <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+        <VOUCHERNUMBER>CNL-1</VOUCHERNUMBER>
+        <ISCANCELLED>Yes</ISCANCELLED>
+        <ALLLEDGERENTRIES.LIST><LEDGERNAME>Special Cash</LEDGERNAME><ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>-2000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+        <ALLLEDGERENTRIES.LIST><LEDGERNAME>Misc Sales</LEDGERNAME><ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE><AMOUNT>2000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+      </VOUCHER>
+    </TALLYMESSAGE>
+    <TALLYMESSAGE>
+      <VOUCHER VCHTYPE="Sales" ACTION="Alter">
+        <GUID>guid-conflict-1</GUID>
+        <DATE>20250705</DATE>
+        <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+        <VOUCHERNUMBER>CNF-1</VOUCHERNUMBER>
+        <ALLLEDGERENTRIES.LIST><LEDGERNAME>Special Cash</LEDGERNAME><ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>-4500.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+        <ALLLEDGERENTRIES.LIST><LEDGERNAME>Misc Sales</LEDGERNAME><ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE><AMOUNT>4500.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+      </VOUCHER>
+    </TALLYMESSAGE>
+  </REQUESTDATA></IMPORTDATA></BODY>
+</ENVELOPE>`;
+
+        const prev = await previewTallyXmlImport(client, companyId, {
+            xmlContent: xmlSpecial,
+            moduleType: 'DAY_BOOK',
+            branchId
+        });
+
+        // 1. Validate actions per voucher
+        const byNo = new Map(prev.preview.vouchers.map((v) => [v.voucher_number, v]));
+        assert.equal(byNo.get('JRN-PNL-1').action, 'CREATE');
+        assert.equal(byNo.get('SAL-OK-1').action, 'CREATE');
+        assert.equal(byNo.get('SAL-BAD-PNL').action, 'ERROR_RESERVED_LEDGER_NON_JOURNAL');
+        assert.equal(byNo.get('CNL-1').action, 'CANCEL_EXISTING');
+        assert.equal(byNo.get('CNF-1').action, 'CONFLICT_VOUCHER');
+
+        // 2. Verify Applied on Import (accepted = JRN-PNL-1 (25,000) + SAL-OK-1 (12,000) = 37,000 DR == 37,000 CR!)
+        // Reserve Profit & Loss A/c credit MUST NOT be dropped!
+        const sb = prev.financial_impact.summary_breakdown;
+        assert.equal(sb.accepted.vouchers_create, 2);
+        assert.equal(sb.accepted.vouchers_cancel, 1);
+        assert.equal(sb.accepted.debit_total, '37000.00');
+        assert.equal(sb.accepted.credit_total, '37000.00');
+        assert.equal(sb.accepted.difference, '0.00');
+        assert.equal(sb.accepted.is_balanced, true);
+        assert.equal(sb.skipped_and_rejected.conflict_count, 1);
+        assert.equal(sb.skipped_and_rejected.invalid_rejected_count, 1);
+
+        // 3. Projected TB & BS must reconcile cleanly with Profit & Loss A/c retained credit included!
+        assert.equal(prev.financial_impact.trial_balance.totals.difference.projected, '0.00');
+        assert.equal(prev.financial_impact.balance_sheet.difference.projected, '0.00');
+        assert.equal(prev.pre_import_reconciliation.is_reconciled, true);
+
+        // 4. Verify dynamic Unmapped Fields classification
+        const uSum = prev.validation.unmapped_fields_summary;
+        assert.equal(uSum.financially_significant_count, 1, 'CUSTOMSURCHARGEAMOUNT=125.50 classified FINANCIALLY_SIGNIFICANT');
+        assert.equal(uSum.accounting_config_count, 1, 'GSTREGISTRATION=Telangana Registration classified ACCOUNTING_CONFIG');
+        assert.equal(uSum.optional_metadata_count, 1, 'FORJOBCOSTING=No classified OPTIONAL_METADATA');
+
+        // 5. Execute actual DB import and verify Post-Import Reconciliation
+        const execRes = await executeTallyXmlImport(client, companyId, null, {
+            xmlContent: xmlSpecial,
+            moduleType: 'DAY_BOOK',
+            branchId
+        });
+        assert.equal(execRes.summary.vouchers_created, 2);
+        assert.equal(execRes.summary.vouchers_cancelled, 1);
+        assert.equal(execRes.reconciliation_summary.actual_vouchers_inserted, 2);
+        assert.equal(execRes.reconciliation_summary.actual_debit_total, '37000.00');
+        assert.equal(execRes.reconciliation_summary.actual_credit_total, '37000.00');
+        assert.equal(execRes.reconciliation_summary.difference, '0.00');
+        assert.equal(execRes.reconciliation_summary.is_balanced, true);
+    });
+});
+
+test('8. Real Master.xml + DayBook.xml Import Preview Reconciliation (Resolves Rs. 19,77,90,175.65 P&L A/c Journal Discrepancy)', async () => {
+    const masterPath = path.resolve(process.cwd(), '../Master.xml');
+    const dayBookPath = path.resolve(process.cwd(), '../DayBook.xml');
+    if (!fs.existsSync(masterPath) || !fs.existsSync(dayBookPath)) {
+        return; // Skip only if workspace XMLs are absent
+    }
+
+    await withIsolatedTransaction(async (client) => {
+        const compRes = await client.query(
+            `INSERT INTO companies (company_name, company_code, phone_number, email_id, is_active)
+             VALUES ('LiveDayBook Co', 'LDB-08', '9000000050', 'ldb08@tectum.local', TRUE) RETURNING company_id`
+        );
+        const companyId = compRes.rows[0].company_id;
+        const brRes = await client.query(
+            `INSERT INTO branches (company_id, branch_name, branch_code, phone_number, email_id, is_active)
+             VALUES ($1, 'HYD BRANCH', 'LDB-HYD', '9000000051', 'hyd08@tectum.local', TRUE) RETURNING branch_id`,
+            [companyId]
+        );
+        const branchId = brRes.rows[0].branch_id;
+        await seedStandardAccountingMasters(client, companyId);
+        await client.query(`
+            INSERT INTO financial_years (company_id, year_label, start_date, end_date, is_current)
+            VALUES ($1, 'FY 2024-2025', '2024-04-01', '2025-03-31', TRUE)
+        `, [companyId]);
+
+        const mBuf = fs.readFileSync(masterPath);
+        const dBuf = fs.readFileSync(dayBookPath);
+
+        await executeTallyXmlImport(client, companyId, null, {
+            xmlContent: mBuf,
+            fileName: 'Master.xml',
+            moduleType: 'AUTO_DETECT',
+            branchId,
+            updateExistingLedgerOpening: true
+        });
+
+        const dPrev = await previewTallyXmlImport(client, companyId, {
+            xmlContent: dBuf,
+            moduleType: 'AUTO_DETECT',
+            branchId
+        });
+
+        // Applied on Import MUST match Source XML exactly (no missing 19,77,90,175.65 P&L credits!)
+        assert.equal(dPrev.financial_impact.summary_breakdown.source.vouchers_count, 810);
+        assert.equal(dPrev.financial_impact.summary_breakdown.accepted.vouchers_total, 810);
+        assert.equal(dPrev.financial_impact.summary_breakdown.accepted.debit_total, dPrev.financial_impact.summary_breakdown.source.debit_total);
+        assert.equal(dPrev.financial_impact.summary_breakdown.accepted.credit_total, dPrev.financial_impact.summary_breakdown.source.credit_total);
+        assert.equal(dPrev.financial_impact.summary_breakdown.accepted.difference, '0.00');
+        assert.equal(dPrev.financial_impact.counts_delta.voucher_debit_added, dPrev.financial_impact.counts_delta.voucher_credit_added);
+
+        // Projected TB & Projected BS must reconcile cleanly with 0.00 difference
+        assert.equal(dPrev.financial_impact.trial_balance.totals.closing_debit.projected, dPrev.financial_impact.trial_balance.totals.closing_credit.projected);
+        assert.equal(dPrev.financial_impact.trial_balance.totals.difference.projected, '0.00');
+        assert.equal(dPrev.financial_impact.balance_sheet.difference.projected, '0.00');
+        assert.equal(dPrev.pre_import_reconciliation.is_reconciled, true);
+
+        // Unmapped fields must NOT be truncated at hardcoded 50
+        assert.ok(dPrev.validation.unsupported_or_unmapped_fields.length > 50);
+        assert.ok(dPrev.validation.unmapped_fields_summary.total_count > 50);
+
+        const dExec = await executeTallyXmlImport(client, companyId, null, {
+            xmlContent: dBuf,
+            fileName: 'DayBook.xml',
+            moduleType: 'AUTO_DETECT',
+            branchId
+        });
+        assert.equal(dExec.reconciliation_summary.actual_vouchers_inserted, 810);
+        assert.equal(dExec.reconciliation_summary.actual_debit_total, dPrev.financial_impact.summary_breakdown.accepted.debit_total);
+        assert.equal(dExec.reconciliation_summary.actual_credit_total, dPrev.financial_impact.summary_breakdown.accepted.credit_total);
+        assert.equal(dExec.reconciliation_summary.is_balanced, true);
     });
 });
 

@@ -267,8 +267,12 @@ export const detectXmlSourceFormat = (scanResult, { mappingProfile = null, custo
     };
 };
 
+const BOOLEAN_LIKE_RE = /^(yes|no|true|false|0|1|not applicable|none)$/i;
+const NUMERIC_MONEY_RE = /^[₹$€£+\-()\s,\d]*\d[\d,.\s]*(?:cr|dr|%)?$/i;
+
 /**
- * Inspect Tally XML nodes for unmapped financially significant fields so nothing is silently ignored.
+ * Inspect Tally XML nodes dynamically for unmapped fields and classify each into:
+ * FINANCIALLY_SIGNIFICANT | ACCOUNTING_CONFIG | OPTIONAL_METADATA | UNSUPPORTED
  */
 export const detectUnmappedFinancialFields = (scanResult, sourceFormat) => {
     const paths = scanResult.structureSummary || [];
@@ -276,21 +280,49 @@ export const detectUnmappedFinancialFields = (scanResult, sourceFormat) => {
 
     if ([RECOGNIZED_FORMATS.TALLY_PRIME, RECOGNIZED_FORMATS.TALLY_ERP9, RECOGNIZED_FORMATS.TALLY_COMPATIBLE, RECOGNIZED_FORMATS.TECTUM_INTERCHANGE].includes(sourceFormat)) {
         for (const p of paths) {
-            const leaf = p.path.split('/').pop();
+            const segments = p.path.split('/').filter(Boolean);
+            const leaf = segments[segments.length - 1];
             if (!leaf || KNOWN_TALLY_NON_FINANCIAL_TAGS.has(leaf)) continue;
-            if (p.samples.length === 0) continue; // empty boilerplate list/tag
-            const looksFinancial = FINANCIAL_FIELD_KEYWORDS.some((kw) => leaf.includes(kw));
-            if (looksFinancial) {
+            if (!p.samples || p.samples.length === 0) continue; // empty boilerplate tag
+
+            const samples = p.samples.slice(0, 3).map((s) => String(s ?? '').trim()).filter(Boolean);
+            if (samples.length === 0) continue;
+
+            const objectType = segments.find((seg) => TALLY_ENTITY_TAGS.has(seg)) || segments[segments.length - 2] || 'DOCUMENT';
+            const upperLeaf = leaf.toUpperCase();
+            const hasFinancialKeyword = FINANCIAL_FIELD_KEYWORDS.some((kw) => upperLeaf.includes(kw));
+            const allBooleanLike = samples.every((s) => BOOLEAN_LIKE_RE.test(s));
+            const hasNumericValue = samples.some((s) => NUMERIC_MONEY_RE.test(s) && !/^(0|1)$/.test(s));
+            const looksConfigTag = /(GST|TAX|TDS|TCS|STATE|REGISTRATION|CLASS|UNIT|TYPE|STATUS|APPLICABLE|NATURE|MODE|METHOD)/i.test(upperLeaf);
+
+            let classification = 'UNSUPPORTED';
+            let isFinancial = false;
+            if (hasFinancialKeyword && hasNumericValue && !allBooleanLike) {
+                classification = 'FINANCIALLY_SIGNIFICANT';
+                isFinancial = true;
+            } else if (allBooleanLike) {
+                classification = 'OPTIONAL_METADATA';
+            } else if (looksConfigTag || hasFinancialKeyword) {
+                classification = 'ACCOUNTING_CONFIG';
+            }
+
+            if (hasFinancialKeyword || classification === 'FINANCIALLY_SIGNIFICANT' || classification === 'ACCOUNTING_CONFIG') {
                 unmapped.push({
                     xml_path: p.path,
                     tag_name: leaf,
+                    object_type: objectType,
+                    classification,
+                    is_financial: isFinancial,
                     occurrences: p.count,
-                    sample_values: p.samples.slice(0, 2)
+                    sample_values: samples.slice(0, 2)
                 });
             }
         }
     }
-    return unmapped.slice(0, 50);
+
+    const order = { FINANCIALLY_SIGNIFICANT: 0, ACCOUNTING_CONFIG: 1, UNSUPPORTED: 2, OPTIONAL_METADATA: 3 };
+    unmapped.sort((a, b) => (order[a.classification] ?? 9) - (order[b.classification] ?? 9) || b.occurrences - a.occurrences);
+    return unmapped;
 };
 
 /**
