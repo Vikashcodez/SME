@@ -25,6 +25,12 @@ import {
 import {
     previewTallyXmlExport
 } from '../src/services/TallyExportPreviewService.js';
+import {
+    getTrialBalance,
+    getProfitAndLoss,
+    getBalanceSheet,
+    getLedgerStatement
+} from '../src/controllers/Accounting.Controller.js';
 
 const withIsolatedTransaction = async (runFn) => {
     const client = await pool.connect();
@@ -1246,6 +1252,221 @@ test('8. Real Master.xml + DayBook.xml Import Preview Reconciliation (Resolves R
         assert.equal(dExec.reconciliation_summary.actual_debit_total, dPrev.financial_impact.summary_breakdown.accepted.debit_total);
         assert.equal(dExec.reconciliation_summary.actual_credit_total, dPrev.financial_impact.summary_breakdown.accepted.credit_total);
         assert.equal(dExec.reconciliation_summary.is_balanced, true);
+
+        // Verify Multi-FY Carry-Forward continuity on Real Master.xml + DayBook.xml -> FY 2025-2026 (synthetic) -> FY 2026-2027 (zero tx)
+        const fy2627Res = await client.query(`
+            INSERT INTO financial_years (company_id, year_label, start_date, end_date, is_current)
+            VALUES ($1, 'FY 2026-2027', '2026-04-01', '2027-03-31', FALSE)
+            ON CONFLICT (company_id, start_date, end_date)
+            DO UPDATE SET year_label = EXCLUDED.year_label
+            RETURNING financial_year_id
+        `, [companyId]);
+        const fy2627Id = fy2627Res.rows[0].financial_year_id;
+
+        const callCtrl = async (fn, query) => {
+            const out = { statusCode: 200, body: null };
+            const res = {
+                status(code) { out.statusCode = code; return this; },
+                json(payload) { out.body = payload; return this; }
+            };
+            await fn({ scopeCompanyId: companyId, query: { company_id: companyId, branch_id: branchId, ...query }, user: { company_id: companyId, branch_id: branchId } }, res);
+            return out;
+        };
+
+        const tb2627 = await callCtrl(getTrialBalance, { financial_year_id: fy2627Id, as_on_date: '2027-03-31' });
+        assert.equal(tb2627.statusCode, 200);
+        assert.equal(tb2627.body.data.totals.has_opening_difference, false);
+        assert.equal(tb2627.body.data.totals.opening_difference, '0.00');
+        assert.equal(tb2627.body.data.rows.some((r) => r.is_balancing_account), false, 'Must not emit Diff. in Opening Balances when opening balances reconcile');
+        assert.equal(tb2627.body.data.totals.total_opening_debit, '2038219257.77');
+        assert.equal(tb2627.body.data.totals.total_opening_credit, '2038219257.77');
+        assert.equal(tb2627.body.data.totals.total_debit, '2038219257.77');
+        assert.equal(tb2627.body.data.totals.total_credit, '2038219257.77');
+
+        // Reject inconsistent FY + out-of-range report date combinations at the backend (400 DATE_OUTSIDE_FINANCIAL_YEAR)
+        const mismatchTb = await callCtrl(getTrialBalance, { financial_year_id: fy2627Id, as_on_date: '2025-03-31' });
+        assert.equal(mismatchTb.statusCode, 400);
+        assert.equal(mismatchTb.body.details?.code, 'DATE_OUTSIDE_FINANCIAL_YEAR');
+        const mismatchBs = await callCtrl(getBalanceSheet, { financial_year_id: fy2627Id, as_on_date: '2025-03-31' });
+        assert.equal(mismatchBs.statusCode, 400);
+        const defaultDateTb = await callCtrl(getTrialBalance, { financial_year_id: fy2627Id });
+        assert.equal(defaultDateTb.statusCode, 200);
+        assert.equal(defaultDateTb.body.data.as_on_date, '2027-03-31');
+        assert.equal(defaultDateTb.body.data.totals.has_opening_difference, false);
+
+        const pnl2627 = await callCtrl(getProfitAndLoss, { financial_year_id: fy2627Id, from_date: '2026-04-01', to_date: '2027-03-31' });
+        assert.equal(pnl2627.statusCode, 200);
+        assert.equal(pnl2627.body.data.trading_account.debit.opening_stock, '85994550.00');
+        assert.equal(pnl2627.body.data.trading_account.credit.closing_stock.total, '85994550.00');
+        assert.equal(pnl2627.body.data.profit_and_loss.debit.indirect_expenses.total, '0.00');
+        assert.equal(pnl2627.body.data.profit_and_loss.net_profit, '0.00');
+
+        const bs2627 = await callCtrl(getBalanceSheet, { financial_year_id: fy2627Id, as_on_date: '2027-03-31' });
+        assert.equal(bs2627.statusCode, 200);
+        assert.equal(bs2627.body.data.summary.is_balanced, true);
+        assert.equal(bs2627.body.data.summary.has_opening_difference, false);
+        assert.equal(bs2627.body.data.summary.total_assets, '2038219257.77');
+        assert.equal(bs2627.body.data.summary.total_liabilities, '2038219257.77');
+        assert.equal(Number(bs2627.body.data.liabilities.profit_and_loss.total), 0);
+
+        // Synthetic intermediate year FY 2025-2026 (no financial_years row) must also reconcile identically!
+        const tb2526 = await callCtrl(getTrialBalance, { as_on_date: '2026-03-31' });
+        assert.equal(tb2526.body.data.totals.has_opening_difference, false);
+        assert.equal(tb2526.body.data.totals.total_opening_debit, '2038219257.77');
+        assert.equal(tb2526.body.data.totals.total_opening_credit, '2038219257.77');
+
+        // Pre-Import Forecast in FY 2026-2027 must also reflect exact carried Present TB & BS
+        const fy2627ImportXml = `<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER><BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>Day Book</REPORTNAME></REQUESTDESC><REQUESTDATA><TALLYMESSAGE><VOUCHER VCHTYPE="Receipt" ACTION="Create"><DATE>20260415</DATE><VOUCHERTYPENAME>Receipt</VOUCHERTYPENAME><VOUCHERNUMBER>FY26-RCPT-1</VOUCHERNUMBER><ALLLEDGERENTRIES.LIST><LEDGERNAME>EPF EXCESS PAID</LEDGERNAME><ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE><AMOUNT>1000.00</AMOUNT></ALLLEDGERENTRIES.LIST><ALLLEDGERENTRIES.LIST><LEDGERNAME>CLOSING STOCK</LEDGERNAME><ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>-1000.00</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER></TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>`;
+        const fy2627Forecast = await previewTallyXmlImport(client, companyId, {
+            xmlContent: fy2627ImportXml,
+            moduleType: 'DAY_BOOK',
+            branchId,
+            financialYearId: fy2627Id
+        });
+        assert.equal(fy2627Forecast.financial_impact.trial_balance.totals.closing_debit.present, '2038219257.77');
+        assert.equal(fy2627Forecast.financial_impact.trial_balance.totals.closing_credit.present, '2038219257.77');
+        assert.equal(fy2627Forecast.financial_impact.overview.net_profit.present, '0.00');
+        assert.equal(fy2627Forecast.financial_impact.balance_sheet.difference.present, '0.00');
+    });
+});
+
+test('9. Multi-FY Carry-Forward Engine: Consecutive Zero-Tx Years, Nominal Reset, Dated Valuation Continuity, Loss Carry-Forward, Explicit Snapshot Guard & Read-Only Integrity', async () => {
+    await withIsolatedTransaction(async (client) => {
+        const compRes = await client.query(
+            `INSERT INTO companies (company_name, company_code, phone_number, email_id, is_active)
+             VALUES ('CarryForward Dynamics Co', 'CF-09', '9000000060', 'cf09@tectum.local', TRUE) RETURNING company_id`
+        );
+        const companyId = compRes.rows[0].company_id;
+        const brRes = await client.query(
+            `INSERT INTO branches (company_id, branch_name, branch_code, phone_number, email_id, is_active)
+             VALUES ($1, 'Main Branch', 'CF-BR1', '9000000061', 'cfbr@tectum.local', TRUE) RETURNING branch_id`,
+            [companyId]
+        );
+        const branchId = brRes.rows[0].branch_id;
+        await seedStandardAccountingMasters(client, companyId);
+
+        const upsertFy = async (label, sd, ed, isCurr) => (await client.query(`
+            INSERT INTO financial_years (company_id, year_label, start_date, end_date, is_current)
+            VALUES ($1,$2,$3,$4,$5)
+            ON CONFLICT (company_id, start_date, end_date)
+            DO UPDATE SET year_label = EXCLUDED.year_label, is_current = EXCLUDED.is_current
+            RETURNING financial_year_id
+        `, [companyId, label, sd, ed, isCurr])).rows[0].financial_year_id;
+        const fy1 = await upsertFy('FY 2024-25', '2024-04-01', '2025-03-31', false);
+        const fy2 = await upsertFy('FY 2025-26', '2025-04-01', '2026-03-31', false);
+        const fy3 = await upsertFy('FY 2026-27', '2026-04-01', '2027-03-31', true);
+        const fy4 = await upsertFy('FY 2027-28', '2027-04-01', '2028-03-31', false);
+
+        // Import FY1 masters: Cash 10000 DR, Inventory Pool 5000 DR, Prior Prepaid Expense (Nominal!) 1000 DR, Share Capital 16000 CR + 2025-03-31 closing stock 7000 DR
+        // Import FY1 vouchers: Sales 4000 CR / Cash 4000 DR -> FY1 Net Profit = 4000 (Sales) - 1000 (Expense Op) + (7000 - 5000 Stock gain) = 5000!
+        const fy1Xml = `<ENVELOPE>
+  <HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
+  <BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>Combined</REPORTNAME></REQUESTDESC><REQUESTDATA>
+    <TALLYMESSAGE>
+      <LEDGER NAME="CF Cash"><PARENT>Cash-in-Hand</PARENT><STARTINGFROM>20240401</STARTINGFROM><OPENINGBALANCE>-10000.00</OPENINGBALANCE></LEDGER>
+      <LEDGER NAME="CF Inventory"><PARENT>Stock-in-hand</PARENT><STARTINGFROM>20240401</STARTINGFROM><OPENINGBALANCE>-5000.00</OPENINGBALANCE>
+        <LEDGERCLOSINGVALUES.LIST><DATE>20250331</DATE><AMOUNT>-7000.00</AMOUNT></LEDGERCLOSINGVALUES.LIST>
+      </LEDGER>
+      <LEDGER NAME="CF Historical Expense"><PARENT>Indirect Expenses</PARENT><STARTINGFROM>20240401</STARTINGFROM><OPENINGBALANCE>-1000.00</OPENINGBALANCE></LEDGER>
+      <LEDGER NAME="CF Capital"><PARENT>Capital Account</PARENT><STARTINGFROM>20240401</STARTINGFROM><OPENINGBALANCE>16000.00</OPENINGBALANCE></LEDGER>
+      <LEDGER NAME="CF Sales"><PARENT>Sales Accounts</PARENT><STARTINGFROM>20240401</STARTINGFROM><OPENINGBALANCE>0</OPENINGBALANCE></LEDGER>
+      <VOUCHER VCHTYPE="Sales" ACTION="Create"><GUID>cf-vch-1</GUID><DATE>20241115</DATE><VOUCHERTYPENAME>Sales</VOUCHERTYPENAME><VOUCHERNUMBER>CF-1</VOUCHERNUMBER>
+        <ALLLEDGERENTRIES.LIST><LEDGERNAME>CF Cash</LEDGERNAME><ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>-4000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+        <ALLLEDGERENTRIES.LIST><LEDGERNAME>CF Sales</LEDGERNAME><ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE><AMOUNT>4000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+      </VOUCHER>
+    </TALLYMESSAGE>
+  </REQUESTDATA></IMPORTDATA></BODY>
+</ENVELOPE>`;
+        await executeTallyXmlImport(client, companyId, null, {
+            xmlContent: fy1Xml, fileName: 'cf_fy1.xml', moduleType: 'AUTO_DETECT', branchId, updateExistingLedgerOpening: true
+        });
+
+        const callCtrl = async (fn, params = {}, query = {}) => {
+            const out = { statusCode: 200, body: null };
+            const res = { status(c) { out.statusCode = c; return this; }, json(p) { out.body = payloadOr(p); return this; } };
+            function payloadOr(p) { return p; }
+            await fn({ params, scopeCompanyId: companyId, query: { company_id: companyId, branch_id: branchId, ...query }, user: { company_id: companyId, branch_id: branchId } }, res);
+            return out;
+        };
+
+        const invLedgerId = (await client.query(`SELECT ledger_id FROM ledgers WHERE company_id=$1 AND ledger_name='CF Inventory'`, [companyId])).rows[0].ledger_id;
+        const expLedgerId = (await client.query(`SELECT ledger_id FROM ledgers WHERE company_id=$1 AND ledger_name='CF Historical Expense'`, [companyId])).rows[0].ledger_id;
+
+        // FY1 check: Net Profit = 5000, Assets = 14000 Cash + 7000 Stock = 21000
+        const pnl1 = await callCtrl(getProfitAndLoss, {}, { financial_year_id: fy1, from_date: '2024-04-01', to_date: '2025-03-31' });
+        assert.equal(pnl1.body.data.profit_and_loss.net_profit, '5000.00');
+        const bs1 = await callCtrl(getBalanceSheet, {}, { financial_year_id: fy1, as_on_date: '2025-03-31' });
+        assert.equal(bs1.body.data.summary.total_assets, '21000.00');
+        assert.equal(bs1.body.data.summary.difference, '0.00');
+
+        // FY2 (ZERO transactions): MUST carry Stock=7000, Cash=14000, Capital=16000, P&L=5000, reset Expense=0 -> TB 21000==21000 (diff 0)
+        const tb2 = await callCtrl(getTrialBalance, {}, { financial_year_id: fy2, as_on_date: '2026-03-31' });
+        assert.equal(tb2.body.data.totals.has_opening_difference, false);
+        assert.equal(tb2.body.data.totals.total_opening_debit, '21000.00');
+        assert.equal(tb2.body.data.totals.total_opening_credit, '21000.00');
+        const pnl2 = await callCtrl(getProfitAndLoss, {}, { financial_year_id: fy2, from_date: '2025-04-01', to_date: '2026-03-31' });
+        assert.equal(pnl2.body.data.trading_account.debit.opening_stock, '7000.00');
+        assert.equal(pnl2.body.data.profit_and_loss.net_profit, '0.00');
+        const bs2 = await callCtrl(getBalanceSheet, {}, { financial_year_id: fy2, as_on_date: '2026-03-31' });
+        assert.equal(bs2.body.data.summary.total_assets, '21000.00');
+        assert.equal(bs2.body.data.summary.total_liabilities, '21000.00');
+        assert.equal(bs2.body.data.summary.has_opening_difference, false);
+
+        // FY3: Post a Loss voucher (Expense 6500 DR / Cash 6500 CR) -> FY3 Net Loss = -6500; also verifies Statement opening balances!
+        const stmtExp3 = await callCtrl(getLedgerStatement, { ledger_id: expLedgerId }, { financial_year_id: fy3, from_date: '2026-04-01', to_date: '2027-03-31' });
+        assert.equal(stmtExp3.body.data.period_opening_balance, '0.00', 'Nominal expense must reset to 0 in FY3');
+        const stmtInv3 = await callCtrl(getLedgerStatement, { ledger_id: invLedgerId }, { financial_year_id: fy3, from_date: '2026-04-01', to_date: '2027-03-31' });
+        assert.equal(stmtInv3.body.data.period_opening_balance, '7000.00', 'Prior closing stock must be FY3 opening stock');
+
+        await executeTallyXmlImport(client, companyId, null, {
+            xmlContent: `<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER><BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>Day Book</REPORTNAME></REQUESTDESC><REQUESTDATA><TALLYMESSAGE><VOUCHER VCHTYPE="Payment" ACTION="Create"><GUID>cf-vch-fy3</GUID><DATE>20260910</DATE><VOUCHERTYPENAME>Payment</VOUCHERTYPENAME><VOUCHERNUMBER>CF-FY3-1</VOUCHERNUMBER><ALLLEDGERENTRIES.LIST><LEDGERNAME>CF Historical Expense</LEDGERNAME><ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>-6500.00</AMOUNT></ALLLEDGERENTRIES.LIST><ALLLEDGERENTRIES.LIST><LEDGERNAME>CF Cash</LEDGERNAME><ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE><AMOUNT>6500.00</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER></TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>`,
+            fileName: 'cf_fy3.xml', moduleType: 'DAY_BOOK', branchId
+        });
+        const pnl3 = await callCtrl(getProfitAndLoss, {}, { financial_year_id: fy3, from_date: '2026-04-01', to_date: '2027-03-31' });
+        assert.equal(pnl3.body.data.profit_and_loss.net_profit, '-6500.00');
+        const bs3 = await callCtrl(getBalanceSheet, {}, { financial_year_id: fy3, as_on_date: '2027-03-31' });
+        assert.equal(bs3.body.data.summary.total_assets, '14500.00', '7500 Cash + 7000 Stock');
+        assert.equal(bs3.body.data.summary.total_liabilities, '14500.00', '16000 Cap + 5000 Retained - 6500 Loss');
+        assert.equal(bs3.body.data.summary.difference, '0.00');
+
+        // FY4 (ZERO transactions after FY3 loss): Opening Retained Loss net = 5000 - 6500 = -1500 DR on Profit & Loss A/c -> Opening TB 16000 == 16000 (diff 0), Assets 14500 == Liab+Eq 14500!
+        const tb4 = await callCtrl(getTrialBalance, {}, { financial_year_id: fy4, as_on_date: '2028-03-31' });
+        assert.equal(tb4.body.data.totals.has_opening_difference, false);
+        assert.equal(tb4.body.data.totals.total_opening_debit, '16000.00', '7500 Cash + 7000 Stock + 1500 Accumulated Loss DR');
+        assert.equal(tb4.body.data.totals.total_opening_credit, '16000.00', '16000 Share Capital CR');
+        const bs4 = await callCtrl(getBalanceSheet, {}, { financial_year_id: fy4, as_on_date: '2028-03-31' });
+        assert.equal(bs4.body.data.summary.total_assets, '14500.00');
+        assert.equal(bs4.body.data.summary.total_liabilities, '14500.00');
+        assert.equal(bs4.body.data.summary.difference, '0.00');
+
+        // Verify Read-Only Guarantee: report calls wrote 0 rows into ledger_opening_balances / vouchers
+        const lobCount = await client.query(`SELECT COUNT(DISTINCT financial_year_id)::int AS c FROM ledger_opening_balances WHERE company_id=$1`, [companyId]);
+        assert.equal(lobCount.rows[0].c, 1, 'Live reports must calculate FY2/FY3/FY4 dynamically without writing snapshot rows');
+
+        // Explicit Carry-Forward Master Snapshot in FY4: must NOT double-count FY1-FY3 P&L or old base openings!
+        const fy4CarryXml = `<ENVELOPE>
+  <HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
+  <BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>Master Data</REPORTNAME></REQUESTDESC><REQUESTDATA>
+    <TALLYMESSAGE>
+      <LEDGER NAME="CF Cash"><PARENT>Cash-in-Hand</PARENT><STARTINGFROM>20270401</STARTINGFROM><OPENINGBALANCE>-7500.00</OPENINGBALANCE></LEDGER>
+      <LEDGER NAME="CF Inventory"><PARENT>Stock-in-hand</PARENT><STARTINGFROM>20270401</STARTINGFROM><OPENINGBALANCE>-7000.00</OPENINGBALANCE></LEDGER>
+      <LEDGER NAME="CF Historical Expense"><PARENT>Indirect Expenses</PARENT><STARTINGFROM>20270401</STARTINGFROM><OPENINGBALANCE>0.00</OPENINGBALANCE></LEDGER>
+      <LEDGER NAME="CF Capital"><PARENT>Capital Account</PARENT><STARTINGFROM>20270401</STARTINGFROM><OPENINGBALANCE>16000.00</OPENINGBALANCE></LEDGER>
+      <LEDGER NAME="Profit &amp; Loss A/c"><PARENT>Primary</PARENT><STARTINGFROM>20270401</STARTINGFROM><OPENINGBALANCE>-1500.00</OPENINGBALANCE></LEDGER>
+    </TALLYMESSAGE>
+  </REQUESTDATA></IMPORTDATA></BODY>
+</ENVELOPE>`;
+        await executeTallyXmlImport(client, companyId, null, {
+            xmlContent: fy4CarryXml, fileName: 'cf_fy4_explicit.xml', moduleType: 'MASTER_DATA', branchId, updateExistingLedgerOpening: true
+        });
+        const tb4Explicit = await callCtrl(getTrialBalance, {}, { financial_year_id: fy4, as_on_date: '2028-03-31' });
+        assert.equal(tb4Explicit.body.data.totals.has_opening_difference, false);
+        assert.equal(tb4Explicit.body.data.totals.total_opening_debit, '16000.00', 'Must not double-count FY1-FY3 P&L when FY4 has explicit carry-forward snapshot');
+        assert.equal(tb4Explicit.body.data.totals.total_opening_credit, '16000.00');
+        const bs4Explicit = await callCtrl(getBalanceSheet, {}, { financial_year_id: fy4, as_on_date: '2028-03-31' });
+        assert.equal(bs4Explicit.body.data.summary.total_assets, '14500.00');
+        assert.equal(bs4Explicit.body.data.summary.total_liabilities, '14500.00');
+        assert.equal(bs4Explicit.body.data.summary.difference, '0.00');
     });
 });
 

@@ -109,13 +109,21 @@ const TrialBalance = () => {
   const branchIdParam = user?.branch_id || undefined;
 
   const todayISO = useMemo(() => new Date().toISOString().split('T')[0], []);
-  const defaultAsOnDate = useMemo(
-    () => (activeFY?.end_date ? String(activeFY.end_date).slice(0, 10) : todayISO),
-    [activeFY, todayISO]
-  );
-  const defaultFromDate = useMemo(
+  const fyStartDate = useMemo(
     () => (activeFY?.start_date ? String(activeFY.start_date).slice(0, 10) : ''),
     [activeFY]
+  );
+  const fyEndDate = useMemo(
+    () => (activeFY?.end_date ? String(activeFY.end_date).slice(0, 10) : ''),
+    [activeFY]
+  );
+  const defaultAsOnDate = useMemo(
+    () => (activeFY ? getDefaultRangeForFY(activeFY).asOnDate : todayISO),
+    [activeFY, getDefaultRangeForFY, todayISO]
+  );
+  const defaultFromDate = useMemo(
+    () => fyStartDate,
+    [fyStartDate]
   );
 
   // URL-driven Tally drill-down state:
@@ -131,8 +139,24 @@ const TrialBalance = () => {
   const currentVoucherId = searchParams.get('voucherId') || '';
   const pathGroupIds = useMemo(() => parsePathIds(searchParams.get('path')), [searchParams]);
 
-  const asOnDate = searchParams.get('asOnDate') || defaultAsOnDate;
-  const fromDate = searchParams.get('fromDate') || defaultFromDate;
+  // Synchronously validate & clamp report dates against the active Financial Year
+  // so stale URL parameters or cross-FY navigation never pair an out-of-range date with activeFY.
+  const rawAsOnDate = searchParams.get('asOnDate') || '';
+  const rawFromDate = searchParams.get('fromDate') || '';
+  const asOnDate = useMemo(() => {
+    if (!fyStartDate || !fyEndDate) return rawAsOnDate || defaultAsOnDate;
+    if (!rawAsOnDate || rawAsOnDate < fyStartDate || rawAsOnDate > fyEndDate) {
+      return defaultAsOnDate;
+    }
+    return rawAsOnDate;
+  }, [rawAsOnDate, fyStartDate, fyEndDate, defaultAsOnDate]);
+  const fromDate = useMemo(() => {
+    if (!fyStartDate || !fyEndDate) return rawFromDate || defaultFromDate;
+    if (!rawFromDate || rawFromDate < fyStartDate || rawFromDate > fyEndDate || rawFromDate > asOnDate) {
+      return defaultFromDate;
+    }
+    return rawFromDate;
+  }, [rawFromDate, fyStartDate, fyEndDate, defaultFromDate, asOnDate]);
 
   const [showZeroRows, setShowZeroRows] = useState(false);
 
@@ -219,25 +243,41 @@ const TrialBalance = () => {
     [asOnDate, fromDate, viewMode, currentNature, pathGroupIds, currentGroupId, currentLedgerId, currentVoucherId]
   );
 
-  // When top-bar Financial Year changes, align Trial Balance dates to that FY
+  // When top-bar Financial Year changes or URL carries an out-of-range date for activeFY,
+  // align Trial Balance URL dates and clear stale cached report data cleanly.
   useEffect(() => {
     const nextFyId = activeFY?.financial_year_id ? String(activeFY.financial_year_id) : '';
-    if (!nextFyId) return;
-    if (!prevActiveFyIdRef.current) {
-      prevActiveFyIdRef.current = nextFyId;
-      return;
+    if (!nextFyId || !fyStartDate || !fyEndDate) return;
+
+    const fyChanged = Boolean(prevActiveFyIdRef.current && prevActiveFyIdRef.current !== nextFyId);
+    prevActiveFyIdRef.current = nextFyId;
+
+    const range = getDefaultRangeForFY(activeFY);
+    const outOfRange = !rawAsOnDate || rawAsOnDate < fyStartDate || rawAsOnDate > fyEndDate ||
+      (rawFromDate && (rawFromDate < fyStartDate || rawFromDate > fyEndDate));
+
+    if (fyChanged || outOfRange) {
+      const targetAsOn = fyChanged ? range.asOnDate : asOnDate;
+      const targetFrom = fyChanged ? range.fromDate : fromDate;
+      Promise.resolve().then(() => {
+        if (fyChanged) {
+          setTbData(null);
+          setGroupData(null);
+          setStatementData(null);
+          setPreviewGroupCache({});
+        }
+        if (rawAsOnDate !== targetAsOn || rawFromDate !== targetFrom) {
+          setSearchParams(
+            buildParams({
+              fromDate: targetFrom,
+              asOnDate: targetAsOn
+            }),
+            { replace: true }
+          );
+        }
+      });
     }
-    if (prevActiveFyIdRef.current !== nextFyId) {
-      prevActiveFyIdRef.current = nextFyId;
-      const range = getDefaultRangeForFY(activeFY);
-      setSearchParams(
-        buildParams({
-          fromDate: range.fromDate,
-          asOnDate: range.asOnDate
-        })
-      );
-    }
-  }, [activeFY, getDefaultRangeForFY, setSearchParams, buildParams]);
+  }, [activeFY, fyStartDate, fyEndDate, rawAsOnDate, rawFromDate, asOnDate, fromDate, getDefaultRangeForFY, setSearchParams, buildParams]);
 
   // Fetch authoritative Trial Balance bundle (used for Level 1 & Level 2 instant navigation)
   useEffect(() => {
@@ -1125,16 +1165,22 @@ const TrialBalance = () => {
 
   const handleFySelect = async (fyId) => {
     const picked = financialYears.find((f) => String(f.financial_year_id) === String(fyId));
-    if (switchFinancialYear) {
-      await switchFinancialYear(fyId, true);
-    }
+    setTbData(null);
+    setGroupData(null);
+    setStatementData(null);
+    setPreviewGroupCache({});
     if (picked) {
+      const range = getDefaultRangeForFY(picked);
       setSearchParams(
         buildParams({
-          fromDate: picked.start_date ? String(picked.start_date).slice(0, 10) : '',
-          asOnDate: picked.end_date ? String(picked.end_date).slice(0, 10) : todayISO
-        })
+          fromDate: range.fromDate || (picked.start_date ? String(picked.start_date).slice(0, 10) : ''),
+          asOnDate: range.asOnDate || (picked.end_date ? String(picked.end_date).slice(0, 10) : todayISO)
+        }),
+        { replace: true }
       );
+    }
+    if (switchFinancialYear) {
+      await switchFinancialYear(fyId, true);
     }
   };
 
@@ -1254,7 +1300,18 @@ const TrialBalance = () => {
               ref={dateInputRef}
               type="date"
               value={asOnDate}
-              onChange={(e) => setSearchParams(buildParams({ asOnDate: e.target.value }))}
+              min={fyStartDate || undefined}
+              max={fyEndDate || undefined}
+              onChange={(e) => {
+                const pickedDate = e.target.value;
+                if (!pickedDate) return;
+                if (fyStartDate && fyEndDate && (pickedDate < fyStartDate || pickedDate > fyEndDate)) {
+                  toast.error(`Please select a date within ${activeFY?.year_label || 'the active financial year'} (${fyStartDate} to ${fyEndDate}).`);
+                  setSearchParams(buildParams({ asOnDate: defaultAsOnDate }), { replace: true });
+                  return;
+                }
+                setSearchParams(buildParams({ asOnDate: pickedDate }));
+              }}
               aria-label="As on date"
               className="bg-transparent font-medium text-[#0f2544] focus:outline-none tabular-nums"
             />

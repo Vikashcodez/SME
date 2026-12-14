@@ -29,8 +29,28 @@ const ProfitAndLoss = () => {
   const homePath = isBranchAdmin ? '/branch-dashboard' : '/company-dashboard';
 
   const initialRange = getDefaultRangeForFY();
-  const [fromDate, setFromDate] = useState(initialRange.fromDate);
-  const [toDate, setToDate] = useState(initialRange.toDate);
+  const fyStartDate = useMemo(
+    () => (activeFY?.start_date ? String(activeFY.start_date).slice(0, 10) : ''),
+    [activeFY]
+  );
+  const fyEndDate = useMemo(
+    () => (activeFY?.end_date ? String(activeFY.end_date).slice(0, 10) : ''),
+    [activeFY]
+  );
+  const [rawFromDate, setRawFromDate] = useState(initialRange.fromDate);
+  const [rawToDate, setRawToDate] = useState(initialRange.toDate);
+  const fromDate = useMemo(() => {
+    if (!fyStartDate || !fyEndDate) return rawFromDate;
+    if (!rawFromDate || rawFromDate < fyStartDate || rawFromDate > fyEndDate) return fyStartDate;
+    return rawFromDate;
+  }, [rawFromDate, fyStartDate, fyEndDate]);
+  const toDate = useMemo(() => {
+    if (!fyStartDate || !fyEndDate) return rawToDate;
+    if (!rawToDate || rawToDate < fyStartDate || rawToDate > fyEndDate || rawToDate < fromDate) {
+      return getDefaultRangeForFY(activeFY).toDate;
+    }
+    return rawToDate;
+  }, [rawToDate, fyStartDate, fyEndDate, fromDate, activeFY, getDefaultRangeForFY]);
   const [loading, setLoading] = useState(false);
   const [reportData, setReportData] = useState(null);
   const [selectedSectionKey, setSelectedSectionKey] = useState('indirect_expenses');
@@ -60,6 +80,7 @@ const ProfitAndLoss = () => {
         const res = await accountingApi.getLedgerStatement(ledger.ledger_id, {
           company_id: companyId,
           branch_id: branchIdParam,
+          financial_year_id: activeFY?.financial_year_id || undefined,
           from_date: fromDate,
           to_date: toDate
         });
@@ -71,24 +92,33 @@ const ProfitAndLoss = () => {
         setStatementLoading(false);
       }
     },
-    [companyId, branchIdParam, fromDate, toDate]
+    [companyId, branchIdParam, activeFY, fromDate, toDate]
   );
 
-  useEffect(() => {
-    if (activeFY) {
-      const r = getDefaultRangeForFY(activeFY);
-      setFromDate(r.fromDate);
-      setToDate(r.toDate);
+  const handleSelectFY = useCallback(async (fyId) => {
+    const picked = financialYears.find((f) => String(f.financial_year_id) === String(fyId));
+    setReportData(null);
+    setStatementLedger(null);
+    setStatementData(null);
+    if (picked) {
+      const r = getDefaultRangeForFY(picked);
+      setRawFromDate(r.fromDate);
+      setRawToDate(r.toDate);
     }
-  }, [activeFY?.financial_year_id]);
+    await switchFinancialYear(fyId, true);
+  }, [financialYears, getDefaultRangeForFY, switchFinancialYear]);
 
   const fetchPL = useCallback(async () => {
     if (!companyId) return;
     try {
       setLoading(true);
+      const matchesActiveFy = activeFY?.financial_year_id &&
+        fromDate >= String(activeFY.start_date || '').slice(0, 10) &&
+        toDate <= String(activeFY.end_date || '').slice(0, 10);
       const res = await accountingApi.getProfitAndLoss({
         company_id: companyId,
         branch_id: branchIdParam,
+        financial_year_id: matchesActiveFy ? activeFY.financial_year_id : undefined,
         from_date: fromDate,
         to_date: toDate
       });
@@ -99,7 +129,7 @@ const ProfitAndLoss = () => {
     } finally {
       setLoading(false);
     }
-  }, [companyId, branchIdParam, fromDate, toDate]);
+  }, [companyId, branchIdParam, activeFY, fromDate, toDate]);
 
   useEffect(() => {
     fetchPL();
@@ -277,7 +307,7 @@ const ProfitAndLoss = () => {
               <CalendarRange className="w-4 h-4 text-[#1d6ce0] shrink-0" />
               <select
                 value={String(activeFY.financial_year_id)}
-                onChange={(e) => switchFinancialYear(e.target.value, true)}
+                onChange={(e) => handleSelectFY(e.target.value)}
                 className="bg-transparent font-medium text-[#0f2544] focus:outline-none cursor-pointer"
                 aria-label="Financial Year"
               >
@@ -296,7 +326,18 @@ const ProfitAndLoss = () => {
               ref={fromDateRef}
               type="date"
               value={fromDate}
-              onChange={(e) => setFromDate(e.target.value)}
+              min={fyStartDate || undefined}
+              max={fyEndDate || undefined}
+              onChange={(e) => {
+                const picked = e.target.value;
+                if (!picked) return;
+                if (fyStartDate && fyEndDate && (picked < fyStartDate || picked > fyEndDate)) {
+                  toast.error(`Date must fall within ${activeFY?.year_label || 'the active financial year'} (${fyStartDate} to ${fyEndDate}).`);
+                  setRawFromDate(fyStartDate);
+                  return;
+                }
+                setRawFromDate(picked);
+              }}
               aria-label="From date"
               className="bg-transparent font-medium text-[#0f2544] focus:outline-none tabular-nums"
             />
@@ -304,8 +345,18 @@ const ProfitAndLoss = () => {
             <input
               type="date"
               value={toDate}
-              min={fromDate}
-              onChange={(e) => setToDate(e.target.value)}
+              min={fromDate || fyStartDate || undefined}
+              max={fyEndDate || undefined}
+              onChange={(e) => {
+                const picked = e.target.value;
+                if (!picked) return;
+                if (fyStartDate && fyEndDate && (picked < fyStartDate || picked > fyEndDate)) {
+                  toast.error(`Date must fall within ${activeFY?.year_label || 'the active financial year'} (${fyStartDate} to ${fyEndDate}).`);
+                  setRawToDate(getDefaultRangeForFY(activeFY).toDate);
+                  return;
+                }
+                setRawToDate(picked);
+              }}
               aria-label="To date"
               className="bg-transparent font-medium text-[#0f2544] focus:outline-none tabular-nums"
             />

@@ -17,7 +17,10 @@ import {
     getGroupSummary,
     recalculateLedgerBalanceCentral,
     reconcileCompanyLedgerBalances,
-    resolvePeriodStockValuation
+    resolvePeriodStockValuation,
+    scale4,
+    unscale4,
+    round2
 } from '../services/AccountingBalanceService.js';
 import {
     enrichLedgersWithAncestry,
@@ -743,19 +746,19 @@ export const getLedgers = async (req, res) => {
                     SELECT COUNT(*)::INT 
                     FROM voucher_lines vl 
                     JOIN vouchers v ON vl.voucher_id = v.voucher_id 
-                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
+                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
                 ), 0) AS total_transactions,
                 COALESCE((
                     SELECT SUM(vl.debit_amount)::NUMERIC(16,2)
                     FROM voucher_lines vl 
                     JOIN vouchers v ON vl.voucher_id = v.voucher_id 
-                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
+                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
                 ), 0) AS total_debit,
                 COALESCE((
                     SELECT SUM(vl.credit_amount)::NUMERIC(16,2)
                     FROM voucher_lines vl 
                     JOIN vouchers v ON vl.voucher_id = v.voucher_id 
-                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
+                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
                 ), 0) AS total_credit
             FROM ledgers l
             LEFT JOIN account_groups ag ON l.group_id = ag.group_id
@@ -831,19 +834,19 @@ export const getLedgerById = async (req, res) => {
                     SELECT COUNT(*)::INT 
                     FROM voucher_lines vl 
                     JOIN vouchers v ON vl.voucher_id = v.voucher_id 
-                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND ($3::BIGINT IS NULL OR v.branch_id = $3::BIGINT)
+                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE AND ($3::BIGINT IS NULL OR v.branch_id = $3::BIGINT)
                 ), 0) AS total_transactions,
                 COALESCE((
                     SELECT SUM(vl.debit_amount)::NUMERIC(16,2)
                     FROM voucher_lines vl 
                     JOIN vouchers v ON vl.voucher_id = v.voucher_id 
-                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND ($3::BIGINT IS NULL OR v.branch_id = $3::BIGINT)
+                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE AND ($3::BIGINT IS NULL OR v.branch_id = $3::BIGINT)
                 ), 0) AS total_debit,
                 COALESCE((
                     SELECT SUM(vl.credit_amount)::NUMERIC(16,2)
                     FROM voucher_lines vl 
                     JOIN vouchers v ON vl.voucher_id = v.voucher_id 
-                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND ($3::BIGINT IS NULL OR v.branch_id = $3::BIGINT)
+                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE AND ($3::BIGINT IS NULL OR v.branch_id = $3::BIGINT)
                 ), 0) AS total_credit
             FROM ledgers l
             LEFT JOIN account_groups ag ON l.group_id = ag.group_id
@@ -1448,12 +1451,12 @@ export const getLedgerStatement = async (req, res) => {
         const isDebitNature = ['ASSET', 'EXPENSE'].includes(ledger.nature);
 
         // Date range determination
-        let effectiveFromDate = from_date;
-        let effectiveToDate = to_date;
+        let effectiveFromDate = from_date ? String(from_date).slice(0, 10) : null;
+        let effectiveToDate = to_date ? String(to_date).slice(0, 10) : null;
 
         if (financial_year_id) {
             const fyRes = await pool.query(
-                `SELECT start_date, end_date FROM financial_years WHERE financial_year_id = $1 AND company_id = $2`,
+                `SELECT TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date, TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date FROM financial_years WHERE financial_year_id = $1 AND company_id = $2`,
                 [financial_year_id, companyId]
             );
             if (fyRes.rows.length > 0) {
@@ -1462,37 +1465,32 @@ export const getLedgerStatement = async (req, res) => {
             }
         }
 
-        // 1. Calculate Period Opening Balance via Centralized Signed Balance Engine
-        let priorDr = 0;
-        let priorCr = 0;
-        if (effectiveFromDate) {
-            const priorRes = await pool.query(`
-                SELECT 
-                    COALESCE(SUM(vl.debit_amount), 0)::NUMERIC(16,4) AS prior_dr,
-                    COALESCE(SUM(vl.credit_amount), 0)::NUMERIC(16,4) AS prior_cr
-                FROM voucher_lines vl
-                JOIN vouchers v ON vl.voucher_id = v.voucher_id
-                WHERE vl.ledger_id = $1 AND v.company_id = $2
-                  AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
-                  AND ($4::BIGINT IS NULL OR v.branch_id = $4::BIGINT)
-                  AND v.voucher_date < $3
-            `, [ledger_id, companyId, effectiveFromDate, branchId]);
-
-            priorDr = parseFloat(priorRes.rows[0].prior_dr) || 0;
-            priorCr = parseFloat(priorRes.rows[0].prior_cr) || 0;
-        }
-
-        const openingSummary = computeSignedLedgerBalance({
+        // 1. Resolve Period Opening Balance via Centralized Multi-FY Carry-Forward Engine
+        const statementBundle = await getCompanyLedgerBalances(pool, companyId, {
+            financialYearId: financial_year_id || null,
+            fromDate: effectiveFromDate,
+            toDate: effectiveToDate,
+            branchId,
+            includeInactive: true,
+            includeReserved: true,
+            nominalScopeFromFyStart: true
+        });
+        const centralLedger = statementBundle.ledgers.find((l) => String(l.ledger_id) === String(ledger_id));
+        const openingSummary = centralLedger || computeSignedLedgerBalance({
             openingBalance: ledger.opening_balance,
             openingBalanceType: ledger.opening_balance_type,
-            priorDebit: priorDr,
-            priorCredit: priorCr,
             effectiveNature: ledger.nature,
             isReservedSystemAccount: Boolean(ledger.is_reserved_system_account)
         });
-        let runningSigned = openingSummary.signed_opening;
-        const periodOpeningBalance = openingSummary.opening_balance;
-        const periodOpeningBalanceType = openingSummary.opening_balance_type;
+        let runningSigned = Number(openingSummary.signed_opening || 0);
+        const periodOpeningBalance = Number(openingSummary.opening_balance || 0);
+        const periodOpeningBalanceType = openingSummary.opening_balance_type || 'DR';
+        if (!effectiveFromDate && statementBundle.period_context?.fy_start_date) {
+            effectiveFromDate = statementBundle.period_context.fy_start_date;
+        }
+        if (!effectiveToDate && statementBundle.period_context?.effective_to_date) {
+            effectiveToDate = statementBundle.period_context.effective_to_date;
+        }
 
         // 2. Fetch voucher lines for this ledger within the range
         let query = `
@@ -1592,7 +1590,7 @@ export const getLedgerStatement = async (req, res) => {
 
     } catch (error) {
         console.error('Error in getLedgerStatement:', error);
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message, ...(error.details ? { details: error.details } : {}) });
     }
 };
 
@@ -2139,27 +2137,28 @@ export const deleteVoucher = async (req, res) => {
 export const getTrialBalance = async (req, res) => {
     try {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
-        const asOnDate = req.query.as_on_date || new Date().toISOString().split('T')[0];
+        const financialYearId = req.query.financial_year_id || null;
+        const requestedAsOnDate = req.query.as_on_date || null;
         const fromDate = req.query.from_date || null;
         const toDate = req.query.to_date || null;
-        const financialYearId = req.query.financial_year_id || null;
         const branchId = resolveBranchScope(req);
 
         const bundle = await getRecursiveGroupBalances(pool, companyId, {
-            asOnDate,
+            asOnDate: requestedAsOnDate || (financialYearId ? null : new Date().toISOString().split('T')[0]),
             fromDate,
             toDate,
             financialYearId,
             branchId,
             includeInactive: true
         });
+        const asOnDate = requestedAsOnDate || bundle.period_context?.effective_to_date || new Date().toISOString().split('T')[0];
 
-        let totalOpeningDebit = 0;
-        let totalOpeningCredit = 0;
-        let totalPeriodDebit = 0;
-        let totalPeriodCredit = 0;
-        let totalClosingDebit = 0;
-        let totalClosingCredit = 0;
+        let totalOpeningDebit4 = 0;
+        let totalOpeningCredit4 = 0;
+        let totalPeriodDebit4 = 0;
+        let totalPeriodCredit4 = 0;
+        let totalClosingDebit4 = 0;
+        let totalClosingCredit4 = 0;
 
         let totalIncome = 0;
         let totalExpense = 0;
@@ -2169,23 +2168,26 @@ export const getTrialBalance = async (req, res) => {
 
         const rows = [];
         for (const r of bundle.ledgers) {
-            if (r.is_reserved_system_account && Number(r.opening_balance || 0) === 0 && Number(r.period_debit || 0) === 0 && Number(r.period_credit || 0) === 0) {
+            if (r.is_reserved_system_account && Number(r.opening_debit || 0) === 0 && Number(r.opening_credit || 0) === 0 && Number(r.period_debit || 0) === 0 && Number(r.period_credit || 0) === 0) {
                 continue;
             }
-            const opDr = parseFloat(r.opening_debit) || 0;
-            const opCr = parseFloat(r.opening_credit) || 0;
-            const pDr = parseFloat(r.period_debit) || 0;
-            const pCr = parseFloat(r.period_credit) || 0;
-            const closingDebit = parseFloat(r.closing_debit) || 0;
-            const closingCredit = parseFloat(r.closing_credit) || 0;
+            const opDr4 = scale4(r.opening_debit || 0);
+            const opCr4 = scale4(r.opening_credit || 0);
+            const pDr4 = scale4(r.period_debit || 0);
+            const pCr4 = scale4(r.period_credit || 0);
+            const closingDebit4 = scale4(r.closing_debit || 0);
+            const closingCredit4 = scale4(r.closing_credit || 0);
             const effNature = r.effective_nature || r.nature;
 
-            totalOpeningDebit += opDr;
-            totalOpeningCredit += opCr;
-            totalPeriodDebit += pDr;
-            totalPeriodCredit += pCr;
-            totalClosingDebit += closingDebit;
-            totalClosingCredit += closingCredit;
+            totalOpeningDebit4 += opDr4;
+            totalOpeningCredit4 += opCr4;
+            totalPeriodDebit4 += pDr4;
+            totalPeriodCredit4 += pCr4;
+            totalClosingDebit4 += closingDebit4;
+            totalClosingCredit4 += closingCredit4;
+
+            const closingDebit = round2(unscale4(closingDebit4));
+            const closingCredit = round2(unscale4(closingCredit4));
 
             if (effNature === 'INCOME') {
                 totalIncome += closingCredit - closingDebit;
@@ -2206,10 +2208,10 @@ export const getTrialBalance = async (req, res) => {
             rows.push({
                 ...r,
                 nature: effNature,
-                opening_debit: opDr.toFixed(2),
-                opening_credit: opCr.toFixed(2),
-                period_debit: pDr.toFixed(2),
-                period_credit: pCr.toFixed(2),
+                opening_debit: round2(unscale4(opDr4)).toFixed(2),
+                opening_credit: round2(unscale4(opCr4)).toFixed(2),
+                period_debit: round2(unscale4(pDr4)).toFixed(2),
+                period_credit: round2(unscale4(pCr4)).toFixed(2),
                 closing_debit: closingDebit.toFixed(2),
                 closing_credit: closingCredit.toFixed(2),
                 closing_balance: (parseFloat(r.closing_balance) || 0).toFixed(2),
@@ -2217,9 +2219,17 @@ export const getTrialBalance = async (req, res) => {
             });
         }
 
-        // Report historical opening imbalance separately (Tally-style Diff. in Opening Balances)
-        const rawOpeningDiff = +(totalOpeningDebit - totalOpeningCredit).toFixed(2);
-        const hasOpeningDiff = Math.abs(rawOpeningDiff) > 0.001;
+        const totalOpeningDebit = round2(unscale4(totalOpeningDebit4));
+        const totalOpeningCredit = round2(unscale4(totalOpeningCredit4));
+        const totalPeriodDebit = round2(unscale4(totalPeriodDebit4));
+        const totalPeriodCredit = round2(unscale4(totalPeriodCredit4));
+        let totalClosingDebit = round2(unscale4(totalClosingDebit4));
+        let totalClosingCredit = round2(unscale4(totalClosingCredit4));
+
+        // Calculate opening imbalance dynamically using final effective opening balances
+        const rawOpeningDiff4 = totalOpeningDebit4 - totalOpeningCredit4;
+        const rawOpeningDiff = round2(unscale4(rawOpeningDiff4));
+        const hasOpeningDiff = Math.abs(rawOpeningDiff) >= 0.01;
         let openingDiffAmount = 0;
         let openingDiffSide = 'CR';
 
@@ -2250,21 +2260,22 @@ export const getTrialBalance = async (req, res) => {
             });
 
             if (isExcessDebit) {
-                totalClosingCredit += openingDiffAmount;
+                totalClosingCredit = round2(totalClosingCredit + openingDiffAmount);
                 totalEquity += openingDiffAmount;
             } else {
-                totalClosingDebit += openingDiffAmount;
+                totalClosingDebit = round2(totalClosingDebit + openingDiffAmount);
                 totalEquity -= openingDiffAmount;
             }
         }
 
         const netProfitLoss = +(totalIncome - totalExpense).toFixed(2);
-        const closingDiff = Math.abs(totalClosingDebit - totalClosingCredit);
+        const closingDiff = Math.abs(round2(totalClosingDebit - totalClosingCredit));
 
         return res.json({
             success: true,
             data: {
                 as_on_date: asOnDate,
+                period_context: bundle.period_context,
                 rows,
                 group_summary: bundle.groups,
                 totals: {
@@ -2298,7 +2309,7 @@ export const getTrialBalance = async (req, res) => {
 
     } catch (error) {
         console.error('Error in getTrialBalance:', error);
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message, ...(error.details ? { details: error.details } : {}) });
     }
 };
 
@@ -2328,6 +2339,12 @@ export const getDayBook = async (req, res) => {
         if (!fromDate) fromDate = activeFy?.start_date || new Date().toISOString().split('T')[0];
         if (!toDate) toDate = activeFy?.end_date || date || fromDate;
 
+        if (activeFy && ((fromDate && (fromDate < activeFy.start_date || fromDate > activeFy.end_date)) || (toDate && (toDate < activeFy.start_date || toDate > activeFy.end_date)))) {
+            return res.status(400).json({
+                success: false,
+                message: `Selected date range (${fromDate} to ${toDate}) falls outside ${activeFy.year_label} (${activeFy.start_date} to ${activeFy.end_date}).`
+            });
+        }
         if (fromDate > toDate) {
             return res.status(400).json({
                 success: false,
@@ -2383,8 +2400,20 @@ export const getDayBook = async (req, res) => {
             groupCode: 'CASH_IN_HAND,BANK_ACCOUNTS'
         });
 
-        const openingCashRes = cashBankGroupIds?.length
-            ? await pool.query(`
+        let openingCash = 0;
+        if (cashBankGroupIds?.length && !voucherType) {
+            const cbBundle = await getCompanyLedgerBalances(pool, companyId, {
+                financialYearId: financialYearId || null,
+                fromDate,
+                toDate,
+                branchId,
+                groupIds: cashBankGroupIds,
+                includeInactive: false,
+                includeReserved: false
+            });
+            openingCash = cbBundle.ledgers.reduce((s, l) => s + Number(l.signed_opening || 0), 0);
+        } else if (cashBankGroupIds?.length) {
+            const openingCashRes = await pool.query(`
                 SELECT COALESCE(SUM(
                     CASE WHEN l.opening_balance_type = 'CR'
                         THEN -l.opening_balance
@@ -2396,8 +2425,9 @@ export const getDayBook = async (req, res) => {
                   AND l.group_id = ANY($2::BIGINT[])
                   AND ($3::BIGINT IS NULL OR l.branch_id = $3::BIGINT)
                   AND l.is_active = TRUE
-            `, [companyId, cashBankGroupIds, branchId])
-            : { rows: [{ opening_cash: 0 }] };
+            `, [companyId, cashBankGroupIds, branchId]);
+            openingCash = parseFloat(openingCashRes.rows[0]?.opening_cash || 0);
+        }
 
         const cashMovementParams = [companyId, toDate, cashBankGroupIds || [], branchId];
         let cashMovementQuery = cashBankGroupIds?.length
@@ -2436,7 +2466,6 @@ export const getDayBook = async (req, res) => {
         }
         const cashMovementsRes = await pool.query(cashMovementQuery, cashBankGroupIds?.length ? cashMovementParams : []);
 
-        const openingCash = parseFloat(openingCashRes.rows[0]?.opening_cash || 0);
         const movementByDate = new Map(cashMovementsRes.rows.map((row) => {
             const date = row.voucher_date.toISOString
                 ? row.voucher_date.toISOString().split('T')[0]
@@ -2451,11 +2480,14 @@ export const getDayBook = async (req, res) => {
                 ? row.voucher_date.toISOString().split('T')[0]
                 : String(row.voucher_date).split('T')[0])
         ]);
+        // When openingCash was pre-resolved as-of fromDate via getCompanyLedgerBalances, only accumulate
+        // movements from >= fromDate forward; otherwise (voucherType filtered) start from base openingCash.
         let runningCash = openingCash;
         const dailyBalances = [];
         for (const date of Array.from(balanceDates).sort()) {
             if (date > toDate) continue;
             const movement = movementByDate.get(date) || 0;
+            if (!voucherType && date < fromDate) continue;
             const openingBalance = runningCash;
             runningCash += movement;
             if (date >= fromDate && date <= toDate) {
@@ -2549,15 +2581,15 @@ export const getProfitAndLoss = async (req, res) => {
         const financialYearId = req.query.financial_year_id || null;
         const today = new Date();
         const fiscalYearStart = today.getMonth() >= 3 ? today.getFullYear() : today.getFullYear() - 1;
-        const fromDate = req.query.from_date || `${fiscalYearStart}-04-01`;
-        const toDate = req.query.to_date || today.toISOString().split('T')[0];
+        const requestedFrom = req.query.from_date || null;
+        const requestedTo = req.query.to_date || null;
 
-        // 1. Authoritative Ledger Balances (FY-scoped for nominal accounts) + Tax Group IDs
+        // 1. Authoritative Ledger Balances (FY-scoped for nominal accounts with dynamic carry-forward) + Tax Group IDs
         const [balanceBundle, taxGroupIds] = await Promise.all([
             getCompanyLedgerBalances(pool, companyId, {
                 financialYearId,
-                fromDate,
-                toDate,
+                fromDate: requestedFrom,
+                toDate: requestedTo || (financialYearId ? null : today.toISOString().split('T')[0]),
                 branchId,
                 nominalScopeFromFyStart: true,
                 includeInactive: true,
@@ -2565,6 +2597,9 @@ export const getProfitAndLoss = async (req, res) => {
             }),
             resolveFilterGroupIds(pool, companyId, { groupCode: 'DUTIES_TAXES' })
         ]);
+        const periodCtx = balanceBundle.period_context || {};
+        const fromDate = requestedFrom || periodCtx.effective_from_date || periodCtx.fy_start_date || `${fiscalYearStart}-04-01`;
+        const toDate = requestedTo || periodCtx.effective_to_date || periodCtx.fy_end_date || today.toISOString().split('T')[0];
 
         // 2. Authoritative Period Opening & Closing Stock Valuation (Integrated Inventory + Dated Stock Valuations)
         const stockVal = await resolvePeriodStockValuation(pool, companyId, {
@@ -2579,7 +2614,6 @@ export const getProfitAndLoss = async (req, res) => {
         const openingStock = stockVal.opening_stock;
         const closingStock = stockVal.closing_stock;
 
-        const periodCtx = balanceBundle.period_context || {};
         const includeNominalOpening = !periodCtx.fy_start_date || fromDate <= periodCtx.fy_start_date;
 
         // 3. Classify Income & Expense ledgers strictly by recursive Group Ancestry & effective_affects_gross_profit
@@ -2602,7 +2636,7 @@ export const getProfitAndLoss = async (req, res) => {
             const deb = parseFloat(row.period_debit) || 0;
             const cred = parseFloat(row.period_credit) || 0;
             const baseOpDr = includeNominalOpening
-                ? ((row.opening_balance_type === 'CR' ? -1 : 1) * (parseFloat(row.has_fy_opening_override ? row.fy_opening_balance : row.opening_balance) || 0))
+                ? (parseFloat(row.effective_fy_opening_signed) || 0)
                 : 0;
 
             if (effNature === 'INCOME') {
@@ -2749,7 +2783,7 @@ export const getProfitAndLoss = async (req, res) => {
         });
     } catch (error) {
         console.error('Error in getProfitAndLoss:', error);
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message, ...(error.details ? { details: error.details } : {}) });
     }
 };
 
@@ -2759,16 +2793,17 @@ export const getBalanceSheet = async (req, res) => {
         const companyId = req.scopeCompanyId || req.query.company_id || req.user?.company_id;
         const branchId = resolveBranchScope(req);
         const financialYearId = req.query.financial_year_id || null;
-        const asOnDate = req.query.as_on_date || new Date().toISOString().split('T')[0];
+        const requestedAsOnDate = req.query.as_on_date || null;
 
         const balanceBundle = await getCompanyLedgerBalances(pool, companyId, {
             financialYearId,
-            asOnDate,
+            asOnDate: requestedAsOnDate || (financialYearId ? null : new Date().toISOString().split('T')[0]),
             branchId,
             includeInactive: true,
             includeReserved: true,
             nominalScopeFromFyStart: true
         });
+        const asOnDate = requestedAsOnDate || balanceBundle.period_context?.effective_to_date || new Date().toISOString().split('T')[0];
 
         const stockVal = await resolvePeriodStockValuation(pool, companyId, {
             financialYearId,
@@ -2826,9 +2861,8 @@ export const getBalanceSheet = async (req, res) => {
 
         for (const l of balanceBundle.ledgers) {
             if (l.is_reserved_system_account) {
-                const opBal = parseFloat(l.opening_balance || 0);
-                if (l.opening_balance_type === 'CR') openingCredit += opBal;
-                else openingDebit += opBal;
+                openingDebit += parseFloat(l.opening_debit || 0);
+                openingCredit += parseFloat(l.opening_credit || 0);
                 const netResCr = -(parseFloat(l.signed_closing ?? l.signed_closing_balance) || 0);
                 if (Math.abs(netResCr) > 0.001) {
                     liabilities.capital_and_reserves.total += netResCr;
@@ -2967,8 +3001,15 @@ export const getBalanceSheet = async (req, res) => {
             is_profit: currentPeriodNetProfit >= 0
         };
 
-        const priorFyRetainedProfit = +(priorFyNominalNet + (stockVal.prior_fy_stock_adjustment || 0)).toFixed(2);
-        if (Math.abs(priorFyRetainedProfit) > 0.001) {
+        // Only emit synthetic Prior-Period P&L if centralized engine did not already resolve carry-forward / explicit snapshot
+        const priorFyHandledCentrally = Boolean(
+            balanceBundle.carry_forward_summary?.applied ||
+            balanceBundle.carry_forward_summary?.is_explicit_fy_snapshot
+        );
+        const priorFyRetainedProfit = priorFyHandledCentrally
+            ? 0
+            : +(priorFyNominalNet + (stockVal.prior_fy_stock_adjustment || 0)).toFixed(2);
+        if (!priorFyHandledCentrally && Math.abs(priorFyRetainedProfit) > 0.001) {
             liabilities.capital_and_reserves.total += priorFyRetainedProfit;
             liabilities.capital_and_reserves.ledgers.push({
                 ledger_id: 'prior-period-retained-pnl',
@@ -3062,7 +3103,7 @@ export const getBalanceSheet = async (req, res) => {
         });
     } catch (error) {
         console.error('Error in getBalanceSheet:', error);
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(error.statusCode || 500).json({ success: false, message: error.message, ...(error.details ? { details: error.details } : {}) });
     }
 };
 
@@ -3263,30 +3304,19 @@ export const getDayBookMonthlySummary = async (req, res) => {
             }])
         );
 
-        // Compute Cash/Bank opening balance at start of FY (master opening + pre-FY cash/bank movements)
-        const baseCashRes = cashBankIdArr.length
-            ? await pool.query(`
-                SELECT COALESCE(SUM(
-                    CASE WHEN l.opening_balance_type = 'CR' THEN -l.opening_balance ELSE l.opening_balance END
-                ), 0)::NUMERIC(16,2) AS base_cash
-                FROM ledgers l
-                WHERE l.company_id = $1 AND ($3::BIGINT IS NULL OR l.branch_id = $3::BIGINT) AND l.group_id = ANY($2::BIGINT[]) AND l.is_active = TRUE
-            `, [companyId, cashBankIdArr, branchId])
-            : { rows: [{ base_cash: 0 }] };
-
-        const priorCashRes = cashBankIdArr.length
-            ? await pool.query(`
-                SELECT COALESCE(SUM(vl.debit_amount - vl.credit_amount), 0)::NUMERIC(16,2) AS prior_mov
-                FROM vouchers v
-                JOIN voucher_lines vl ON vl.voucher_id = v.voucher_id
-                JOIN ledgers l ON l.ledger_id = vl.ledger_id
-                WHERE v.company_id = $1 AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
-                  AND ($4::BIGINT IS NULL OR v.branch_id = $4::BIGINT)
-                  AND v.voucher_date < $2 AND l.group_id = ANY($3::BIGINT[])
-            `, [companyId, fyFrom, cashBankIdArr, branchId])
-            : { rows: [{ prior_mov: 0 }] };
-
-        let runningCash = (parseFloat(baseCashRes.rows[0]?.base_cash || 0) || 0) + (parseFloat(priorCashRes.rows[0]?.prior_mov || 0) || 0);
+        let runningCash = 0;
+        if (cashBankIdArr.length) {
+            const cbMonthBundle = await getCompanyLedgerBalances(pool, companyId, {
+                financialYearId: fyRow.financial_year_id,
+                fromDate: fyFrom,
+                toDate: fyTo,
+                branchId,
+                groupIds: cashBankIdArr,
+                includeInactive: false,
+                includeReserved: false
+            });
+            runningCash = cbMonthBundle.ledgers.reduce((s, l) => s + Number(l.signed_opening || 0), 0);
+        }
         let fyTotalIncome = 0;
         let fyTotalExpense = 0;
         let fyTotalVouchers = 0;

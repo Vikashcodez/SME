@@ -2560,6 +2560,24 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                     if (existingRes && l.guid && !existingRes.tally_guid) {
                         await client.query(`UPDATE ledgers SET tally_guid = $1 WHERE ledger_id = $2 AND tally_guid IS NULL`, [l.guid, existingRes.ledger_id]);
                     }
+                    if (existingRes && openingFyContext && !l.opening_is_missing && Number(l.opening_balance || 0) > 0) {
+                        await client.query(`
+                            INSERT INTO ledger_opening_balances (
+                                company_id, branch_id, financial_year_id, ledger_id,
+                                opening_balance, opening_balance_type, effective_date, source_type
+                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'MIGRATION')
+                            ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), financial_year_id, ledger_id)
+                            DO UPDATE SET
+                                opening_balance = CASE WHEN $8 THEN EXCLUDED.opening_balance ELSE ledger_opening_balances.opening_balance END,
+                                opening_balance_type = CASE WHEN $8 THEN EXCLUDED.opening_balance_type ELSE ledger_opening_balances.opening_balance_type END,
+                                updated_at = CURRENT_TIMESTAMP
+                        `, [
+                            companyId, existingRes.branch_id ?? masterBranchId, openingFyContext.financial_year_id, existingRes.ledger_id,
+                            l.opening_balance, l.opening_balance_type, l.starting_from || openingRefDate || null,
+                            Boolean(updateExistingLedgerOpening)
+                        ]);
+                        touchedTables.add('ledger_opening_balances');
+                    }
                     summary.ledgers_skipped++;
                     continue;
                 }

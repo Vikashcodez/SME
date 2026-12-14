@@ -145,11 +145,12 @@ const resolveExportContext = async (db, companyId, {
     if (!financialYear && (reqFrom || reqTo)) {
         const periodCtx = await resolveReportingPeriodContext(db, companyId, {
             fromDate: reqFrom,
-            toDate: reqTo
+            toDate: reqTo,
+            allowReversedDateRange: true
         });
-        if (periodCtx.financial_year_id) {
+        if (periodCtx.financial_year_id || periodCtx.fy_start_date) {
             financialYear = {
-                financial_year_id: periodCtx.financial_year_id,
+                financial_year_id: periodCtx.financial_year_id || null,
                 year_label: periodCtx.year_label,
                 start_date: periodCtx.fy_start_date,
                 end_date: periodCtx.fy_end_date,
@@ -206,7 +207,43 @@ export const extractTallyExportDataset = async (db, companyId, {
         toDate
     });
 
-    const fyId = ctx.financialYear ? Number(ctx.financialYear.financial_year_id) : null;
+    const fyId = ctx.financialYear ? ctx.financialYear.financial_year_id : null;
+    const fyStart = ctx.financialYear?.start_date || null;
+
+    let ctxFlags = {
+        has_prior_fy: false,
+        has_prior_vouchers: false,
+        has_prior_valuations: false,
+        latest_lob_fy_start: null
+    };
+    if (fyStart) {
+        const flagRes = await db.query(`
+            SELECT
+                EXISTS(SELECT 1 FROM financial_years WHERE company_id = $1 AND start_date < $2::DATE) AS has_prior_fy,
+                EXISTS(
+                    SELECT 1 FROM vouchers
+                    WHERE company_id = $1 AND is_posted = TRUE AND COALESCE(is_cancelled, FALSE) = FALSE
+                      AND ($3::BIGINT IS NULL OR branch_id = $3::BIGINT)
+                      AND voucher_date < $2::DATE
+                ) AS has_prior_vouchers,
+                EXISTS(
+                    SELECT 1 FROM ledger_closing_valuations
+                    WHERE company_id = $1 AND is_active = TRUE
+                      AND ($3::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $3::BIGINT)
+                      AND valuation_date < $2::DATE
+                ) AS has_prior_valuations,
+                (
+                    SELECT TO_CHAR(MAX(lfy.start_date), 'YYYY-MM-DD')
+                    FROM ledger_opening_balances lob
+                    INNER JOIN financial_years lfy ON lfy.financial_year_id = lob.financial_year_id
+                    WHERE lob.company_id = $1
+                      AND ($3::BIGINT IS NULL OR lob.branch_id IS NULL OR lob.branch_id = $3::BIGINT)
+                      AND lfy.start_date <= $2::DATE
+                ) AS latest_lob_fy_start
+        `, [Number(companyId), fyStart, ctx.resolvedBranchId]);
+        ctxFlags = flagRes.rows[0] || ctxFlags;
+    }
+    const anchorBoundaryDate = fyStart || ctx.effToDate || null;
 
     const [
         rawGroupsRes,
@@ -233,13 +270,23 @@ export const extractTallyExportDataset = async (db, companyId, {
         db.query(`
             WITH fy_openings AS (
                 SELECT DISTINCT ON (lob.ledger_id)
-                       lob.ledger_id, lob.opening_balance AS fy_ob, lob.opening_balance_type AS fy_ob_type,
-                       TO_CHAR(lob.effective_date, 'YYYY-MM-DD') AS fy_eff_date, lob.updated_at AS lob_updated_at
+                       lob.ledger_id,
+                       lob.financial_year_id AS lob_fy_id,
+                       lob.opening_balance AS fy_ob,
+                       lob.opening_balance_type AS fy_ob_type,
+                       TO_CHAR(lfy.start_date, 'YYYY-MM-DD') AS lob_fy_start,
+                       TO_CHAR(lob.effective_date, 'YYYY-MM-DD') AS fy_eff_date,
+                       lob.updated_at AS lob_updated_at
                 FROM ledger_opening_balances lob
+                INNER JOIN financial_years lfy ON lfy.financial_year_id = lob.financial_year_id
                 WHERE lob.company_id = $1
-                  AND ($3::BIGINT IS NOT NULL AND lob.financial_year_id = $3::BIGINT)
+                  AND ($3::DATE IS NULL OR lfy.start_date <= $3::DATE)
                   AND ($2::BIGINT IS NULL OR lob.branch_id IS NULL OR lob.branch_id = $2::BIGINT)
-                ORDER BY lob.ledger_id, (lob.branch_id = $2::BIGINT) DESC NULLS LAST, lob.branch_id DESC NULLS LAST
+                ORDER BY lob.ledger_id,
+                         lfy.start_date DESC,
+                         (lob.branch_id = $2::BIGINT) DESC NULLS LAST,
+                         lob.branch_id DESC NULLS LAST,
+                         lob.opening_balance_id DESC
             )
             SELECT l.ledger_id, l.company_id, l.branch_id, l.group_id, l.ledger_code, l.ledger_name, l.alias,
                    l.tally_guid, l.master_id, l.remote_id,
@@ -250,8 +297,9 @@ export const extractTallyExportDataset = async (db, companyId, {
                    l.maintain_bill_by_bill, l.is_cost_centres_applicable, l.tax_type,
                    l.mailing_details, l.banking_details, l.tax_details,
                    l.is_reserved_system_account, l.system_role, l.updated_at,
-                   fyo.fy_ob, fyo.fy_ob_type, fyo.fy_eff_date, fyo.lob_updated_at,
-                   (fyo.ledger_id IS NOT NULL) AS has_fy_opening_override
+                   fyo.lob_fy_id, fyo.lob_fy_start, fyo.fy_ob, fyo.fy_ob_type, fyo.fy_eff_date, fyo.lob_updated_at,
+                   (fyo.ledger_id IS NOT NULL AND $4::DATE IS NOT NULL AND fyo.lob_fy_start = TO_CHAR($4::DATE, 'YYYY-MM-DD')) AS has_fy_opening_override,
+                   (fyo.ledger_id IS NOT NULL) AS has_anchor_lob
             FROM ledgers l
             LEFT JOIN account_groups ag ON ag.group_id = l.group_id
             LEFT JOIN fy_openings fyo ON fyo.ledger_id = l.ledger_id
@@ -262,7 +310,7 @@ export const extractTallyExportDataset = async (db, companyId, {
                   OR (COALESCE(l.is_reserved_system_account, FALSE) = TRUE AND l.branch_id IS NULL)
               )
             ORDER BY l.ledger_name ASC, l.ledger_id ASC
-        `, [Number(companyId), ctx.resolvedBranchId, fyId]),
+        `, [Number(companyId), ctx.resolvedBranchId, anchorBoundaryDate, fyStart]),
         db.query(`
             SELECT lcv.valuation_id, lcv.company_id, lcv.branch_id, lcv.ledger_id, lcv.financial_year_id,
                    lcv.valuation_type, TO_CHAR(lcv.valuation_date, 'YYYY-MM-DD') AS valuation_date,
@@ -272,9 +320,8 @@ export const extractTallyExportDataset = async (db, companyId, {
             WHERE lcv.company_id = $1 AND lcv.is_active = TRUE
               AND ($2::BIGINT IS NULL OR lcv.branch_id IS NULL OR lcv.branch_id = $2::BIGINT)
               AND ($3::DATE IS NULL OR lcv.valuation_date <= $3::DATE)
-              AND ($4::BIGINT IS NULL OR lcv.financial_year_id IS NULL OR lcv.financial_year_id = $4::BIGINT)
             ORDER BY lcv.ledger_id ASC, lcv.valuation_date ASC, lcv.valuation_id ASC
-        `, [Number(companyId), ctx.resolvedBranchId, ctx.effToDate, fyId]),
+        `, [Number(companyId), ctx.resolvedBranchId, ctx.effToDate]),
         db.query(`
             SELECT product_id, product_name, category, unit_of_measure, hsn_code, gst_rate, selling_price, tally_guid, updated_at
             FROM products
@@ -337,41 +384,62 @@ export const extractTallyExportDataset = async (db, companyId, {
     const rawGroupById = new Map(rawGroupsRes.rows.map((g) => [String(g.group_id), g]));
 
     // Build prior movement lookup (for COMBINED partial window reconciliation after FY start)
-    const fyStart = ctx.financialYear?.start_date || null;
     const priorByLedger = new Map();
     if (ctx.effFromDate && contextMode === 'COMBINED') {
         const priorRes = await db.query(`
+            WITH anchor_lobs AS (
+                SELECT DISTINCT ON (lob.ledger_id)
+                       lob.ledger_id, lfy.start_date AS lob_fy_start_date
+                FROM ledger_opening_balances lob
+                INNER JOIN financial_years lfy ON lfy.financial_year_id = lob.financial_year_id
+                WHERE lob.company_id = $1
+                  AND ($2::BIGINT IS NULL OR lob.branch_id IS NULL OR lob.branch_id = $2::BIGINT)
+                  AND ($3::DATE IS NULL OR lfy.start_date <= $3::DATE)
+                ORDER BY lob.ledger_id, lfy.start_date DESC
+            )
             SELECT vl.ledger_id,
-                   COALESCE(SUM(vl.debit_amount), 0)::NUMERIC(18,4) AS all_prior_dr,
-                   COALESCE(SUM(vl.credit_amount), 0)::NUMERIC(18,4) AS all_prior_cr,
+                   COALESCE(SUM(CASE WHEN (COALESCE(alob.lob_fy_start_date, $5::DATE) IS NULL OR v.voucher_date >= COALESCE(alob.lob_fy_start_date, $5::DATE)) THEN vl.debit_amount ELSE 0 END), 0)::NUMERIC(18,4) AS all_prior_dr,
+                   COALESCE(SUM(CASE WHEN (COALESCE(alob.lob_fy_start_date, $5::DATE) IS NULL OR v.voucher_date >= COALESCE(alob.lob_fy_start_date, $5::DATE)) THEN vl.credit_amount ELSE 0 END), 0)::NUMERIC(18,4) AS all_prior_cr,
                    COALESCE(SUM(CASE WHEN ($3::DATE IS NULL OR v.voucher_date >= $3::DATE) THEN vl.debit_amount ELSE 0 END), 0)::NUMERIC(18,4) AS fy_prior_dr,
                    COALESCE(SUM(CASE WHEN ($3::DATE IS NULL OR v.voucher_date >= $3::DATE) THEN vl.credit_amount ELSE 0 END), 0)::NUMERIC(18,4) AS fy_prior_cr
             FROM voucher_lines vl
             JOIN vouchers v ON v.voucher_id = vl.voucher_id
+            LEFT JOIN anchor_lobs alob ON alob.ledger_id = vl.ledger_id
             WHERE v.company_id = $1 AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
               AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
               AND v.voucher_date < $4::DATE
             GROUP BY vl.ledger_id
-        `, [Number(companyId), ctx.resolvedBranchId, fyStart, ctx.effFromDate]);
+        `, [Number(companyId), ctx.resolvedBranchId, fyStart, ctx.effFromDate, ctxFlags.latest_lob_fy_start || null]);
         for (const r of priorRes.rows) {
             priorByLedger.set(String(r.ledger_id), r);
         }
     }
 
-    // Also inspect pre-FY nominal totals for Balance Sheet retained P&L when combined without FY override
+    // Also inspect pre-FY nominal totals for Balance Sheet retained P&L when combined across multiple FYs
     const preFyNominalByLedger = new Map();
     if (fyStart && contextMode === 'COMBINED') {
         const preFyRes = await db.query(`
+            WITH anchor_lobs AS (
+                SELECT DISTINCT ON (lob.ledger_id)
+                       lob.ledger_id, lfy.start_date AS lob_fy_start_date
+                FROM ledger_opening_balances lob
+                INNER JOIN financial_years lfy ON lfy.financial_year_id = lob.financial_year_id
+                WHERE lob.company_id = $1
+                  AND ($2::BIGINT IS NULL OR lob.branch_id IS NULL OR lob.branch_id = $2::BIGINT)
+                  AND lfy.start_date <= $3::DATE
+                ORDER BY lob.ledger_id, lfy.start_date DESC
+            )
             SELECT vl.ledger_id,
-                   COALESCE(SUM(vl.debit_amount), 0)::NUMERIC(18,4) AS pre_dr,
-                   COALESCE(SUM(vl.credit_amount), 0)::NUMERIC(18,4) AS pre_cr
+                   COALESCE(SUM(CASE WHEN (COALESCE(alob.lob_fy_start_date, $4::DATE) IS NULL OR v.voucher_date >= COALESCE(alob.lob_fy_start_date, $4::DATE)) THEN vl.debit_amount ELSE 0 END), 0)::NUMERIC(18,4) AS pre_dr,
+                   COALESCE(SUM(CASE WHEN (COALESCE(alob.lob_fy_start_date, $4::DATE) IS NULL OR v.voucher_date >= COALESCE(alob.lob_fy_start_date, $4::DATE)) THEN vl.credit_amount ELSE 0 END), 0)::NUMERIC(18,4) AS pre_cr
             FROM voucher_lines vl
             JOIN vouchers v ON v.voucher_id = vl.voucher_id
+            LEFT JOIN anchor_lobs alob ON alob.ledger_id = vl.ledger_id
             WHERE v.company_id = $1 AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE
               AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
               AND v.voucher_date < $3::DATE
             GROUP BY vl.ledger_id
-        `, [Number(companyId), ctx.resolvedBranchId, fyStart]);
+        `, [Number(companyId), ctx.resolvedBranchId, fyStart, ctxFlags.latest_lob_fy_start || null]);
         for (const r of preFyRes.rows) {
             preFyNominalByLedger.set(String(r.ledger_id), r);
         }
@@ -413,9 +481,9 @@ export const extractTallyExportDataset = async (db, companyId, {
         const isReserved = Boolean(l.is_reserved_system_account) || l.system_role === 'PROFIT_AND_LOSS';
         const gInfo = l.group_id ? hierarchyById.get(String(l.group_id)) : null;
         const effectiveOpeningBal = incOpenings
-            ? Number(l.has_fy_opening_override ? l.fy_ob : (l.opening_balance || 0))
+            ? Number(l.has_anchor_lob ? l.fy_ob : (l.opening_balance || 0))
             : 0;
-        const effectiveOpeningType = (l.has_fy_opening_override ? l.fy_ob_type : l.opening_balance_type) || 'DR';
+        const effectiveOpeningType = (l.has_anchor_lob ? l.fy_ob_type : l.opening_balance_type) || 'DR';
         const effectiveDate = l.fy_eff_date || l.starting_from || l.opening_balance_date || ctx.financialYear?.start_date || null;
         const ledgerVals = valuationsByLedger.get(String(l.ledger_id)) || [];
         const latestVal = ledgerVals.length > 0 ? ledgerVals[ledgerVals.length - 1] : null;
@@ -487,7 +555,8 @@ export const extractTallyExportDataset = async (db, companyId, {
         allWindowVouchers: voucherRows,
         billsByLine,
         priorByLedger,
-        preFyNominalByLedger
+        preFyNominalByLedger,
+        companyContextFlags: ctxFlags
     };
 
     activeDataset.snapshot_hash = computeExportSnapshotHash(activeDataset);
@@ -867,17 +936,119 @@ const buildContextFinancialReports = (dataset, txPreview) => {
         });
     }
 
+    // Dynamic multi-FY carry-forward normalization for COMBINED reports (forecast / full-context)
+    const ctxFlags = dataset.companyContextFlags || {};
+    const carryForwardActive = Boolean(contextMode === 'COMBINED' && includeMasterOpening && fyStart);
+    const companyHasPriorPeriod = Boolean(
+        carryForwardActive && fyStart && (
+            ctxFlags.has_prior_fy ||
+            ctxFlags.has_prior_vouchers ||
+            ctxFlags.has_prior_valuations ||
+            (ctxFlags.latest_lob_fy_start && ctxFlags.latest_lob_fy_start < fyStart)
+        )
+    );
+    const isRequestedFyExplicitSnapshot = Boolean(
+        carryForwardActive && fyStart && ctxFlags.latest_lob_fy_start && ctxFlags.latest_lob_fy_start === fyStart
+    );
+
+    let preFyNomVouchersNet = 0;
+    let preFyNomResetNet = 0;
+    let preFyStockAdjNet = 0;
+    const preparedLedgers = [];
+
     for (const l of dataset.allLedgers) {
         const lid = String(l.ledger_id);
         const tx = periodTxByLedger.get(lid) || { debit: 0, credit: 0 };
         const isReferenced = referencedLedgerIds.has(lid);
-        const hasOp = Math.abs(Number(l.effective_opening_balance || 0)) > 0.001;
-
+        const rawAnchorBal = Number(l.effective_opening_balance || 0);
+        const rawAnchorType = l.effective_opening_type || 'DR';
+        const rawAnchorSigned = (rawAnchorType === 'CR' ? -1 : 1) * Math.abs(rawAnchorBal);
         const isNominal = !l.is_reserved && ['INCOME', 'EXPENSE'].includes(l.effective_nature);
+        const isStockLedger = !l.is_reserved && (
+            Boolean(l.capabilities?.is_stock) ||
+            (l.predefined_ancestor_codes || []).includes('STOCK_IN_HAND') ||
+            ['GRP-STOCK', 'STOCK_IN_HAND'].includes(l.group_info?.group_code)
+        );
         const priorRec = contextMode === 'COMBINED' ? (dataset.priorByLedger.get(lid) || null) : null;
-        const useFyScopedPrior = Boolean(l.has_fy_opening_override) || (isNominal && Boolean(fyStart));
+        const preFyRec = dataset.preFyNominalByLedger.get(lid);
+        const preFyDr = (contextMode === 'COMBINED' && fyStart && preFyRec) ? Number(preFyRec.pre_dr || 0) : 0;
+        const preFyCr = (contextMode === 'COMBINED' && fyStart && preFyRec) ? Number(preFyRec.pre_cr || 0) : 0;
+
+        let effectiveBaseOpBal = rawAnchorBal;
+        let effectiveBaseOpType = rawAnchorType;
+        let nominalWasReset = false;
+        let appliedPriorStockVal = false;
+        const ledgerAnchorBeforeFy = Boolean((l.lob_fy_start && fyStart && l.lob_fy_start < fyStart) || companyHasPriorPeriod);
+
+        if (carryForwardActive && isNominal && !l.has_fy_opening_override && ledgerAnchorBeforeFy) {
+            effectiveBaseOpBal = 0;
+            nominalWasReset = true;
+        }
+        if (carryForwardActive && isNominal && !l.has_fy_opening_override && companyHasPriorPeriod && !isRequestedFyExplicitSnapshot) {
+            preFyNomVouchersNet = round2(preFyNomVouchersNet + (preFyCr - preFyDr));
+            const anchorBelongsBeforeTarget = Boolean(
+                (l.lob_fy_start && l.lob_fy_start < fyStart) ||
+                (!l.lob_fy_start && (!ctxFlags.latest_lob_fy_start || ctxFlags.latest_lob_fy_start < fyStart))
+            );
+            if (nominalWasReset && anchorBelongsBeforeTarget && Math.abs(rawAnchorSigned) > 0.0001) {
+                preFyNomResetNet = round2(preFyNomResetNet - rawAnchorSigned);
+            }
+        }
+
+        const rawStockBookAtFyStart = round2(rawAnchorSigned + preFyDr - preFyCr);
+        if (
+            carryForwardActive &&
+            isStockLedger &&
+            !l.has_fy_opening_override &&
+            l.prior_fy_valuation &&
+            (!l.lob_fy_start || l.prior_fy_valuation.valuation_date >= l.lob_fy_start)
+        ) {
+            const pfv = Number(l.prior_fy_valuation.amount || 0);
+            const valSigned = l.prior_fy_valuation.balance_type === 'CR' ? -pfv : pfv;
+            effectiveBaseOpBal = Math.abs(valSigned);
+            effectiveBaseOpType = valSigned < 0 ? 'CR' : 'DR';
+            appliedPriorStockVal = true;
+            if (!isRequestedFyExplicitSnapshot) {
+                preFyStockAdjNet = round2(preFyStockAdjNet + (valSigned - rawStockBookAtFyStart));
+            }
+        }
+
+        const hasOp = Math.abs(effectiveBaseOpBal) > 0.001;
+        const useFyScopedPrior = Boolean(l.has_fy_opening_override) || Boolean(appliedPriorStockVal) || (isNominal && Boolean(fyStart));
         const priorDr = priorRec ? Number(useFyScopedPrior ? priorRec.fy_prior_dr : priorRec.all_prior_dr) : 0;
         const priorCr = priorRec ? Number(useFyScopedPrior ? priorRec.fy_prior_cr : priorRec.all_prior_cr) : 0;
+
+        preparedLedgers.push({
+            l, tx, isReferenced, hasOp, isNominal, isStockLedger,
+            effectiveBaseOpBal, effectiveBaseOpType, rawStockBookAtFyStart,
+            priorDr, priorCr, preFyDr, preFyCr
+        });
+    }
+
+    const totalPriorFyUnclosedProfit = (carryForwardActive && companyHasPriorPeriod && !isRequestedFyExplicitSnapshot)
+        ? round2(preFyNomVouchersNet + preFyNomResetNet + preFyStockAdjNet)
+        : 0;
+    let targetReservedPrep = null;
+    for (const item of preparedLedgers) {
+        if (item.l.is_reserved) {
+            targetReservedPrep = item;
+            break;
+        }
+    }
+    const priorProfitAppliedToReserved = Boolean(targetReservedPrep && Math.abs(totalPriorFyUnclosedProfit) > 0.001);
+
+    for (const item of preparedLedgers) {
+        const { l, tx, isReferenced, priorDr, priorCr, preFyDr, preFyCr } = item;
+        let baseOpBal = item.effectiveBaseOpBal;
+        let baseOpType = item.effectiveBaseOpType;
+
+        if (targetReservedPrep && item === targetReservedPrep && Math.abs(totalPriorFyUnclosedProfit) > 0.001 && !l.has_fy_opening_override) {
+            const existingSigned = (baseOpType === 'CR' ? -1 : 1) * Math.abs(baseOpBal);
+            const combinedSigned = round2(existingSigned - totalPriorFyUnclosedProfit);
+            baseOpBal = Math.abs(combinedSigned);
+            baseOpType = combinedSigned <= 0 ? 'CR' : 'DR';
+        }
+        const hasOp = Math.abs(baseOpBal) > 0.001;
 
         if (l.is_reserved && !hasOp && priorDr === 0 && priorCr === 0 && tx.debit === 0 && tx.credit === 0) {
             continue;
@@ -885,18 +1056,13 @@ const buildContextFinancialReports = (dataset, txPreview) => {
         if (contextMode === 'TRANSACTION_ONLY' && !isReferenced) {
             continue;
         }
-        if (contextMode === 'TRANSACTION_ONLY' && isReferenced && hasOp) {
+        if (contextMode === 'TRANSACTION_ONLY' && isReferenced && Math.abs(Number(l.effective_opening_balance || 0)) > 0.001) {
             openingDepsCount += 1;
         }
 
-        // Pre-FY nominal retained earnings delta (for Balance Sheet when combined across multiple FYs)
-        const preFyRec = dataset.preFyNominalByLedger.get(lid);
-        const priorFyDr = (!l.has_fy_opening_override && isNominal && fyStart && preFyRec) ? Number(preFyRec.pre_dr || 0) : 0;
-        const priorFyCr = (!l.has_fy_opening_override && isNominal && fyStart && preFyRec) ? Number(preFyRec.pre_cr || 0) : 0;
-
         const computed = computeSignedLedgerBalance({
-            openingBalance: includeMasterOpening ? l.effective_opening_balance : 0,
-            openingBalanceType: l.effective_opening_type,
+            openingBalance: includeMasterOpening ? baseOpBal : 0,
+            openingBalanceType: baseOpType,
             priorDebit: contextMode === 'COMBINED' ? priorDr : 0,
             priorCredit: contextMode === 'COMBINED' ? priorCr : 0,
             periodDebit: tx.debit,
@@ -910,6 +1076,7 @@ const buildContextFinancialReports = (dataset, txPreview) => {
 
         const ledgerItem = {
             ...l,
+            raw_stock_book_at_fy_start: item.rawStockBookAtFyStart,
             opening_debit: computed.opening_debit,
             opening_credit: computed.opening_credit,
             prior_debit: round2(priorDr),
@@ -922,8 +1089,8 @@ const buildContextFinancialReports = (dataset, txPreview) => {
             signed_closing: computed.signed_closing,
             closing_balance: computed.closing_balance,
             closing_balance_type: computed.closing_balance_type,
-            prior_fy_nominal_dr: round2(priorFyDr),
-            prior_fy_nominal_cr: round2(priorFyCr),
+            prior_fy_nominal_dr: round2(preFyDr),
+            prior_fy_nominal_cr: round2(preFyCr),
             closing_valuation_amount: latestCv ? round2(latestCv.amount) : null,
             closing_valuation_type: latestCv ? latestCv.balance_type : null,
             closing_valuation_date: latestCv ? latestCv.valuation_date : null
@@ -1088,21 +1255,22 @@ const buildContextFinancialReports = (dataset, txPreview) => {
     }
 
     for (const l of stockLedgers) {
-        const lBaseOpen = includeMasterOpening ? l.signed_opening : 0;
-        baseOpeningStock += lBaseOpen;
+        const lCurrentOpen = includeMasterOpening ? l.signed_opening : 0;
+        const lRawBookOpen = includeMasterOpening ? (l.raw_stock_book_at_fy_start ?? lCurrentOpen) : 0;
+        baseOpeningStock += lRawBookOpen;
 
         if (includeMasterOpening && l.prior_fy_valuation && !l.has_fy_opening_override) {
             const fv = Number(l.prior_fy_valuation.amount || 0);
             fyEntryStock += l.prior_fy_valuation.balance_type === 'CR' ? -fv : fv;
         } else {
-            fyEntryStock += lBaseOpen;
+            fyEntryStock += lRawBookOpen;
         }
 
-        if (includeMasterOpening && l.prior_period_valuation) {
+        if (includeMasterOpening && l.prior_period_valuation && !l.has_fy_opening_override) {
             const pv = Number(l.prior_period_valuation.amount || 0);
-            openingStock += l.prior_period_valuation.balance_type === 'CR' ? -pv : pv;
+            openingStock += pv === 0 ? 0 : (l.prior_period_valuation.balance_type === 'CR' ? -pv : pv);
         } else {
-            openingStock += lBaseOpen;
+            openingStock += lCurrentOpen;
         }
 
         if (includeClosingStock && l.latest_closing_valuation) {
@@ -1141,7 +1309,7 @@ const buildContextFinancialReports = (dataset, txPreview) => {
             missingValuationLedgers.push({
                 ledger_id: l.ledger_id,
                 ledger_name: l.ledger_name,
-                opening_balance: round2(lBaseOpen).toFixed(2)
+                opening_balance: round2(lCurrentOpen).toFixed(2)
             });
         }
     }
@@ -1351,8 +1519,10 @@ const buildContextFinancialReports = (dataset, txPreview) => {
 
     // Current period P&L and retained prior-period P&L without duplicating either
     const currentYearBsPnl = round2((cumulativeNomIncome - cumulativeNomExpense) + (closingStock - fyEntryStock));
-    const retainedPriorPnl = round2(priorFyNominalNet + priorFyStockAdjustment);
-    if (contextMode === 'COMBINED' && Math.abs(retainedPriorPnl) > 0.001) {
+    const retainedPriorPnl = priorProfitAppliedToReserved
+        ? 0
+        : (carryForwardActive ? totalPriorFyUnclosedProfit : round2(priorFyNominalNet + priorFyStockAdjustment));
+    if (contextMode === 'COMBINED' && !priorProfitAppliedToReserved && Math.abs(retainedPriorPnl) > 0.001) {
         bsLiabilities.capital_and_reserves.total += retainedPriorPnl;
         bsLiabilities.capital_and_reserves.ledgers.push({
             ledger_id: 'retained-prior-pnl',

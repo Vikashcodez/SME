@@ -965,8 +965,18 @@ const DayBook = () => {
                   ref={dateInputRef}
                   type="date"
                   value={selectedDate}
+                  min={currentFyObj?.start_date ? String(currentFyObj.start_date).slice(0, 10) : undefined}
+                  max={currentFyObj?.end_date ? String(currentFyObj.end_date).slice(0, 10) : undefined}
                   onChange={(e) => {
-                    if (e.target.value) setSelectedDate(e.target.value);
+                    const val = e.target.value;
+                    if (!val) return;
+                    const fyS = currentFyObj?.start_date ? String(currentFyObj.start_date).slice(0, 10) : '';
+                    const fyE = currentFyObj?.end_date ? String(currentFyObj.end_date).slice(0, 10) : '';
+                    if (fyS && fyE && (val < fyS || val > fyE)) {
+                      toast.error(`Please select a date within ${currentFyObj?.year_label || 'the active financial year'} (${fyS} to ${fyE}).`);
+                      return;
+                    }
+                    setSelectedDate(val);
                   }}
                   aria-label="Working date"
                   className="bg-transparent font-medium text-[#0f2544] focus:outline-none tabular-nums"

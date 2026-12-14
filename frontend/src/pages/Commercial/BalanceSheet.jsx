@@ -21,19 +21,25 @@ import {
 
 const BalanceSheet = () => {
   const { user, isBranchAdmin } = useAuth();
-  const { financialYears, activeFY, switchFinancialYear, getDefaultRangeForFY } = useFinancialYear();
+  const { financialYears, activeFY, switchFinancialYear, getDefaultRangeForFY, clampDateToFY } = useFinancialYear();
   const navigate = useNavigate();
   const companyId = user?.company_id;
   const branchIdParam = user?.branch_id || undefined;
   const homePath = isBranchAdmin ? '/branch-dashboard' : '/company-dashboard';
 
-  const [asOnDate, setAsOnDate] = useState(() => getDefaultRangeForFY().asOnDate);
-  useEffect(() => {
-    if (activeFY) {
-      setAsOnDate(getDefaultRangeForFY(activeFY).asOnDate);
-    }
-  }, [activeFY?.financial_year_id]);
-
+  const fyStartDate = useMemo(
+    () => (activeFY?.start_date ? String(activeFY.start_date).slice(0, 10) : ''),
+    [activeFY]
+  );
+  const fyEndDate = useMemo(
+    () => (activeFY?.end_date ? String(activeFY.end_date).slice(0, 10) : ''),
+    [activeFY]
+  );
+  const [rawAsOnDate, setRawAsOnDate] = useState(() => getDefaultRangeForFY().asOnDate);
+  const asOnDate = useMemo(
+    () => clampDateToFY(rawAsOnDate, activeFY),
+    [rawAsOnDate, activeFY, clampDateToFY]
+  );
   const [loading, setLoading] = useState(false);
   const [reportData, setReportData] = useState(null);
   const [expandedKeys, setExpandedKeys] = useState({});
@@ -43,6 +49,16 @@ const BalanceSheet = () => {
   const [statementLoading, setStatementLoading] = useState(false);
 
   const dateInputRef = useRef(null);
+  const handleSelectFY = useCallback(async (fyId) => {
+    const picked = financialYears.find((f) => String(f.financial_year_id) === String(fyId));
+    setReportData(null);
+    setStatementLedger(null);
+    setStatementData(null);
+    if (picked) {
+      setRawAsOnDate(getDefaultRangeForFY(picked).asOnDate);
+    }
+    await switchFinancialYear(fyId, true);
+  }, [financialYears, getDefaultRangeForFY, switchFinancialYear]);
 
   const openLedgerStatement = useCallback(
     async (ledger) => {
@@ -53,9 +69,12 @@ const BalanceSheet = () => {
       setStatementData(null);
       try {
         setStatementLoading(true);
-        const res = await accountingApi.getLedgerStatement(ledger.ledger_id, {
+      const res = await accountingApi.getLedgerStatement(ledger.ledger_id, {
           company_id: companyId,
-          branch_id: branchIdParam
+          branch_id: branchIdParam,
+          financial_year_id: activeFY?.financial_year_id || undefined,
+          from_date: activeFY?.start_date ? String(activeFY.start_date).slice(0, 10) : undefined,
+          to_date: asOnDate || undefined
         });
         setStatementData(res.data?.data || null);
       } catch (err) {
@@ -65,16 +84,20 @@ const BalanceSheet = () => {
         setStatementLoading(false);
       }
     },
-    [companyId, branchIdParam]
+    [companyId, branchIdParam, activeFY, asOnDate]
   );
 
   const fetchBalanceSheet = useCallback(async () => {
     if (!companyId) return;
     try {
       setLoading(true);
+      const matchesActiveFy = activeFY?.financial_year_id &&
+        asOnDate >= String(activeFY.start_date || '').slice(0, 10) &&
+        asOnDate <= String(activeFY.end_date || '').slice(0, 10);
       const res = await accountingApi.getBalanceSheet({
         company_id: companyId,
         as_on_date: asOnDate,
+        financial_year_id: matchesActiveFy ? activeFY.financial_year_id : undefined,
         branch_id: branchIdParam
       });
       setReportData(res.data?.data || null);
@@ -84,7 +107,7 @@ const BalanceSheet = () => {
     } finally {
       setLoading(false);
     }
-  }, [companyId, asOnDate, branchIdParam]);
+  }, [companyId, asOnDate, activeFY, branchIdParam]);
 
   useEffect(() => {
     fetchBalanceSheet();
@@ -399,7 +422,7 @@ const BalanceSheet = () => {
               <CalendarRange className="w-4 h-4 text-[#1d6ce0] shrink-0" />
               <select
                 value={String(activeFY.financial_year_id)}
-                onChange={(e) => switchFinancialYear(e.target.value, true)}
+                onChange={(e) => handleSelectFY(e.target.value)}
                 className="bg-transparent font-medium text-[#0f2544] focus:outline-none cursor-pointer"
                 aria-label="Financial Year"
               >
@@ -419,7 +442,18 @@ const BalanceSheet = () => {
               ref={dateInputRef}
               type="date"
               value={asOnDate}
-              onChange={(e) => setAsOnDate(e.target.value)}
+              min={fyStartDate || undefined}
+              max={fyEndDate || undefined}
+              onChange={(e) => {
+                const picked = e.target.value;
+                if (!picked) return;
+                if (fyStartDate && fyEndDate && (picked < fyStartDate || picked > fyEndDate)) {
+                  toast.error(`Please select a date within ${activeFY?.year_label || 'the active financial year'} (${fyStartDate} to ${fyEndDate}).`);
+                  setRawAsOnDate(getDefaultRangeForFY(activeFY).asOnDate);
+                  return;
+                }
+                setRawAsOnDate(picked);
+              }}
               aria-label="As at date"
               className="bg-transparent font-medium text-[#0f2544] focus:outline-none tabular-nums"
             />

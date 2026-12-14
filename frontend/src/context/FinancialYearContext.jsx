@@ -99,13 +99,25 @@ export const FinancialYearProvider = ({ children }) => {
     };
   }, [activeFY]);
 
+  const clampDateToFY = useCallback((dateStr, fy = activeFY) => {
+    if (!fy?.start_date || !fy?.end_date) return dateStr || getDefaultRangeForFY(fy).asOnDate;
+    const start = String(fy.start_date).slice(0, 10);
+    const end = String(fy.end_date).slice(0, 10);
+    const clean = dateStr ? String(dateStr).slice(0, 10) : '';
+    if (!clean || clean < start || clean > end) {
+      return getDefaultRangeForFY(fy).asOnDate;
+    }
+    return clean;
+  }, [activeFY, getDefaultRangeForFY]);
+
   const value = {
     financialYears,
     activeFY,
     loadingFY,
     refreshFinancialYears,
     switchFinancialYear,
-    getDefaultRangeForFY
+    getDefaultRangeForFY,
+    clampDateToFY
   };
 
   return (
