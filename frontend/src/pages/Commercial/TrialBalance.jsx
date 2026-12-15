@@ -326,11 +326,44 @@ const TrialBalance = () => {
     };
   }, [companyId, asOnDate, activeFY?.financial_year_id, branchIdParam, refreshTick]);
 
-  // Level 3..N: Fetch immediate child subgroups + direct ledgers ONLY
+  const tbGroupTreeIndex = useMemo(() => {
+    if (!tbData?.group_summary?.length) return null;
+    const groupMap = new Map();
+    const childrenByParent = new Map();
+    const ledgersByGroup = new Map();
+    for (const g of tbData.group_summary) {
+      const gid = String(g.group_id);
+      groupMap.set(gid, g);
+      const pid = g.parent_group_id ? String(g.parent_group_id) : 'ROOT';
+      if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
+      childrenByParent.get(pid).push(g);
+    }
+    for (const l of tbData.rows || []) {
+      if (l.is_balancing_account || !l.group_id) continue;
+      const gid = String(l.group_id);
+      if (!ledgersByGroup.has(gid)) ledgersByGroup.set(gid, []);
+      ledgersByGroup.get(gid).push(l);
+    }
+    return { groupMap, childrenByParent, ledgersByGroup };
+  }, [tbData]);
+
+  // Level 3..N: Derive immediate child subgroups + direct ledgers from tbData instantly when loaded, falling back to API
   useEffect(() => {
     if (!companyId || viewMode !== 'group' || !currentGroupId) {
       return;
     }
+    if (tbGroupTreeIndex && tbGroupTreeIndex.groupMap.has(String(currentGroupId))) {
+      const gid = String(currentGroupId);
+      const grp = tbGroupTreeIndex.groupMap.get(gid);
+      setGroupData({
+        group: grp,
+        child_groups: tbGroupTreeIndex.childrenByParent.get(gid) || [],
+        direct_ledgers: tbGroupTreeIndex.ledgersByGroup.get(gid) || []
+      });
+      setGroupLoading(false);
+      return;
+    }
+    if (tbLoading) return;
     let cancelled = false;
     Promise.resolve()
       .then(() => {
@@ -371,7 +404,7 @@ const TrialBalance = () => {
     return () => {
       cancelled = true;
     };
-  }, [companyId, viewMode, currentGroupId, asOnDate, activeFY?.financial_year_id, branchIdParam, refreshTick]);
+  }, [companyId, viewMode, currentGroupId, asOnDate, activeFY?.financial_year_id, branchIdParam, refreshTick, tbGroupTreeIndex, tbLoading]);
 
   // Level N+1: Fetch Ledger Transactions
   useEffect(() => {
@@ -568,10 +601,11 @@ const TrialBalance = () => {
     [levelKey]
   );
 
-  // Lazy-fetch right-panel breakdown for the highlighted group in Level 1 / Level 2 / Level 3
+  // Lazy-fetch right-panel breakdown ONLY if tbData isn't already available in memory
   useEffect(() => {
     if (!companyId || (viewMode !== 'trial-balance' && viewMode !== 'nature' && viewMode !== 'group')) return;
     if (!selectedRow || selectedRow.kind !== 'group') return;
+    if (tbGroupTreeIndex && tbGroupTreeIndex.groupMap.has(String(selectedRow.id))) return;
     const cacheKey = `${selectedRow.id}:${asOnDate}:${activeFY?.financial_year_id || ''}`;
     if (previewGroupCache[cacheKey]) return;
 
@@ -631,8 +665,30 @@ const TrialBalance = () => {
     if (selectedRow.kind === 'nature') {
       items = selectedRow.previewChildren || [];
     } else if (selectedRow.kind === 'group') {
-      const cacheKey = `${selectedRow.id}:${asOnDate}:${activeFY?.financial_year_id || ''}`;
-      items = previewGroupCache[cacheKey] || [];
+      const gid = String(selectedRow.id);
+      if (tbGroupTreeIndex && tbGroupTreeIndex.groupMap.has(gid)) {
+        items = [
+          ...(tbGroupTreeIndex.childrenByParent.get(gid) || []).map((c) => ({
+            kind: 'group',
+            id: c.group_id,
+            name: c.group_name,
+            closing_debit: Number(c.closing_debit || 0),
+            closing_credit: Number(c.closing_credit || 0)
+          })),
+          ...(tbGroupTreeIndex.ledgersByGroup.get(gid) || []).map((l) => ({
+            kind: 'ledger',
+            id: l.ledger_id,
+            name: l.ledger_name,
+            closing_debit: Number(l.closing_debit || 0),
+            closing_credit: Number(l.closing_credit || 0)
+          }))
+        ]
+          .filter((x) => Math.abs(x.closing_debit) > 0.001 || Math.abs(x.closing_credit) > 0.001)
+          .sort((a, b) => (b.closing_debit + b.closing_credit) - (a.closing_debit + a.closing_credit));
+      } else {
+        const cacheKey = `${selectedRow.id}:${asOnDate}:${activeFY?.financial_year_id || ''}`;
+        items = previewGroupCache[cacheKey] || [];
+      }
     }
 
     const barItems = items.slice(0, 5).map((item) => ({
@@ -651,7 +707,7 @@ const TrialBalance = () => {
       items: barItems,
       barTotal
     };
-  }, [selectedRow, viewMode, asOnDate, activeFY?.financial_year_id, previewGroupCache]);
+  }, [selectedRow, viewMode, asOnDate, activeFY?.financial_year_id, previewGroupCache, tbGroupTreeIndex]);
 
   // Drill down into next level
   const handleDrillRow = useCallback(

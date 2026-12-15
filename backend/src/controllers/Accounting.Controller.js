@@ -735,33 +735,53 @@ export const getLedgers = async (req, res) => {
             ? await resolveFilterGroupIds(pool, companyId, { groupId, groupCode })
             : null;
 
-        let query = `
+        const isMinimal = req.query.minimal === 'true' || req.query.minimal === '1';
+
+        let query = isMinimal
+            ? `
+            SELECT
+                l.ledger_id, l.company_id, l.branch_id, l.group_id, l.ledger_name, l.ledger_code,
+                l.opening_balance, l.opening_balance_type, l.current_balance, l.current_balance_type,
+                l.is_active, l.is_reserved_system_account, l.system_role,
+                COALESCE(ag.group_name, 'Primary') AS group_name,
+                COALESCE(ag.group_code, 'PRIMARY') AS group_code,
+                ag.system_group_code,
+                COALESCE(ag.nature, 'LIABILITY') AS nature,
+                0::INT AS total_transactions,
+                0::NUMERIC(16,2) AS total_debit,
+                0::NUMERIC(16,2) AS total_credit
+            FROM ledgers l
+            LEFT JOIN account_groups ag ON l.group_id = ag.group_id
+            WHERE l.company_id = $1
+              AND ($2::BIGINT IS NULL OR l.branch_id = $2::BIGINT)
+            `
+            : `
+            WITH lstats AS (
+                SELECT
+                    vl.ledger_id,
+                    COUNT(*)::INT AS total_transactions,
+                    COALESCE(SUM(vl.debit_amount), 0)::NUMERIC(16,2) AS total_debit,
+                    COALESCE(SUM(vl.credit_amount), 0)::NUMERIC(16,2) AS total_credit
+                FROM voucher_lines vl
+                INNER JOIN vouchers v ON vl.voucher_id = v.voucher_id
+                WHERE v.company_id = $1
+                  AND v.is_posted = TRUE
+                  AND COALESCE(v.is_cancelled, FALSE) = FALSE
+                  AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
+                GROUP BY vl.ledger_id
+            )
             SELECT 
                 l.*,
                 COALESCE(ag.group_name, 'Primary') AS group_name,
                 COALESCE(ag.group_code, 'PRIMARY') AS group_code,
                 ag.system_group_code,
                 COALESCE(ag.nature, 'LIABILITY') AS nature,
-                COALESCE((
-                    SELECT COUNT(*)::INT 
-                    FROM voucher_lines vl 
-                    JOIN vouchers v ON vl.voucher_id = v.voucher_id 
-                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
-                ), 0) AS total_transactions,
-                COALESCE((
-                    SELECT SUM(vl.debit_amount)::NUMERIC(16,2)
-                    FROM voucher_lines vl 
-                    JOIN vouchers v ON vl.voucher_id = v.voucher_id 
-                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
-                ), 0) AS total_debit,
-                COALESCE((
-                    SELECT SUM(vl.credit_amount)::NUMERIC(16,2)
-                    FROM voucher_lines vl 
-                    JOIN vouchers v ON vl.voucher_id = v.voucher_id 
-                    WHERE vl.ledger_id = l.ledger_id AND v.is_posted = TRUE AND COALESCE(v.is_cancelled, FALSE) = FALSE AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
-                ), 0) AS total_credit
+                COALESCE(ls.total_transactions, 0) AS total_transactions,
+                COALESCE(ls.total_debit, 0) AS total_debit,
+                COALESCE(ls.total_credit, 0) AS total_credit
             FROM ledgers l
             LEFT JOIN account_groups ag ON l.group_id = ag.group_id
+            LEFT JOIN lstats ls ON ls.ledger_id = l.ledger_id
             WHERE l.company_id = $1
               AND ($2::BIGINT IS NULL OR l.branch_id = $2::BIGINT)
         `;
@@ -2205,8 +2225,16 @@ export const getTrialBalance = async (req, res) => {
                 totalEquity += closingCredit - closingDebit;
             }
 
+            const {
+                capabilities: _omitCaps,
+                mailing_details: _omitMail,
+                banking_details: _omitBank,
+                tax_details: _omitTax,
+                notes: _omitNotes,
+                ...slimRow
+            } = r;
             rows.push({
-                ...r,
+                ...slimRow,
                 nature: effNature,
                 opening_debit: round2(unscale4(opDr4)).toFixed(2),
                 opening_credit: round2(unscale4(opCr4)).toFixed(2),
@@ -2394,11 +2422,10 @@ export const getDayBook = async (req, res) => {
 
         query += ` GROUP BY v.voucher_id, vt.voucher_type_name, vt.voucher_type_code, vt.base_category, e.first_name, e.last_name ORDER BY v.voucher_date DESC, v.voucher_id DESC`;
 
-        const vouchersRes = await pool.query(query, params);
-
-        const cashBankGroupIds = await resolveFilterGroupIds(pool, companyId, {
-            groupCode: 'CASH_IN_HAND,BANK_ACCOUNTS'
-        });
+        const [vouchersRes, cashBankGroupIds] = await Promise.all([
+            pool.query(query, params),
+            resolveFilterGroupIds(pool, companyId, { groupCode: 'CASH_IN_HAND,BANK_ACCOUNTS' })
+        ]);
 
         let openingCash = 0;
         if (cashBankGroupIds?.length && !voucherType) {
@@ -2508,7 +2535,14 @@ export const getDayBook = async (req, res) => {
         if (voucherIds.length > 0) {
             const linesRes = await pool.query(`
                 SELECT 
-                    vl.*,
+                    vl.line_id,
+                    vl.voucher_id,
+                    vl.line_number,
+                    vl.ledger_id,
+                    vl.debit_amount,
+                    vl.credit_amount,
+                    vl.narration,
+                    TO_CHAR(vl.effective_date, 'YYYY-MM-DD') AS effective_date,
                     l.ledger_name,
                     l.ledger_code,
                     ag.group_name,
@@ -3234,11 +3268,8 @@ export const getDayBookMonthlySummary = async (req, res) => {
             } finally {
                 client.release();
             }
-        } else {
-            await ensureAccountingPeriodsForYear(pool, fyRow.financial_year_id, fyRow.start_date_str, fyRow.end_date_str);
         }
-
-        const periodsRes = await pool.query(`
+        let periodsRes = await pool.query(`
             SELECT period_id, financial_year_id, period_number, is_locked,
                    TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date,
                    TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
@@ -3247,6 +3278,19 @@ export const getDayBookMonthlySummary = async (req, res) => {
             WHERE financial_year_id = $1
             ORDER BY period_number ASC
         `, [fyRow.financial_year_id]);
+
+        if (periodsRes.rows.length === 0) {
+            await ensureAccountingPeriodsForYear(pool, fyRow.financial_year_id, fyRow.start_date_str, fyRow.end_date_str);
+            periodsRes = await pool.query(`
+                SELECT period_id, financial_year_id, period_number, is_locked,
+                       TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date,
+                       TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
+                       TO_CHAR(start_date, 'Mon YYYY') AS month_label
+                FROM accounting_periods
+                WHERE financial_year_id = $1
+                ORDER BY period_number ASC
+            `, [fyRow.financial_year_id]);
+        }
 
         const periods = periodsRes.rows;
         const fyFrom = fyRow.start_date_str;
@@ -3304,19 +3348,21 @@ export const getDayBookMonthlySummary = async (req, res) => {
             }])
         );
 
-        let runningCash = 0;
-        if (cashBankIdArr.length) {
-            const cbMonthBundle = await getCompanyLedgerBalances(pool, companyId, {
-                financialYearId: fyRow.financial_year_id,
-                fromDate: fyFrom,
-                toDate: fyTo,
-                branchId,
-                groupIds: cashBankIdArr,
-                includeInactive: false,
-                includeReserved: false
-            });
-            runningCash = cbMonthBundle.ledgers.reduce((s, l) => s + Number(l.signed_opening || 0), 0);
-        }
+        const fyBalanceBundle = await getCompanyLedgerBalances(pool, companyId, {
+            financialYearId: fyRow.financial_year_id,
+            fromDate: fyFrom,
+            toDate: fyTo,
+            branchId,
+            includeInactive: true,
+            includeReserved: false,
+            nominalScopeFromFyStart: true
+        });
+        const cashBankIdSet = new Set(cashBankIdArr.map((id) => String(id)));
+        let runningCash = cashBankIdSet.size
+            ? fyBalanceBundle.ledgers
+                .filter((l) => l.is_active !== false && cashBankIdSet.has(String(l.group_id)))
+                .reduce((s, l) => s + Number(l.signed_opening || 0), 0)
+            : 0;
         let fyTotalIncome = 0;
         let fyTotalExpense = 0;
         let fyTotalVouchers = 0;
@@ -3379,7 +3425,8 @@ export const getDayBookMonthlySummary = async (req, res) => {
             financialYearId: fyRow.financial_year_id,
             fromDate: fyFrom,
             toDate: fyTo,
-            branchId
+            branchId,
+            balanceBundle: fyBalanceBundle
         });
         const closingStock = stockValSummary.closing_stock;
         const operatingNet = +(fyTotalIncome - fyTotalExpense).toFixed(2);

@@ -373,12 +373,15 @@ export const getCompanyLedgerBalances = async (
     const ccWhereClause = costCentreId
         ? 'AND vlca.cost_centre_id IS NOT NULL'
         : 'AND ($6::BIGINT IS NULL OR TRUE)';
+    const lineGroupFilterExpr = (Array.isArray(groupIds) && groupIds.length > 0 && !includeReserved && !costCentreId)
+        ? 'AND vl.ledger_id IN (SELECT lflt.ledger_id FROM ledgers lflt WHERE lflt.company_id = $1 AND lflt.group_id = ANY($8::BIGINT[]))'
+        : '';
     const anchorDateFloorExpr = carryForwardActive
         ? 'AND (COALESCE(alob.lob_fy_start_date, $7::DATE) IS NULL OR v.voucher_date >= COALESCE(alob.lob_fy_start_date, $7::DATE))'
         : '';
 
     const { rows } = await db.query(`
-        WITH anchor_lobs AS (
+        WITH anchor_lobs AS MATERIALIZED (
             SELECT DISTINCT ON (lob.ledger_id)
                    lob.ledger_id,
                    lob.opening_balance_id,
@@ -398,7 +401,7 @@ export const getCompanyLedgerBalances = async (
                      lob.branch_id DESC NULLS LAST,
                      lob.opening_balance_id DESC
         ),
-        prior_fy_vals AS (
+        prior_fy_vals AS MATERIALIZED (
             SELECT DISTINCT ON (lcv.ledger_id)
                    lcv.ledger_id,
                    lcv.amount AS val_amount,
@@ -411,7 +414,7 @@ export const getCompanyLedgerBalances = async (
               AND ($4::DATE IS NOT NULL AND lcv.valuation_date < $4::DATE)
             ORDER BY lcv.ledger_id, lcv.valuation_date DESC, lcv.valuation_id DESC
         ),
-        aggregated_lines AS (
+        aggregated_lines AS MATERIALIZED (
             SELECT
                 vl.ledger_id,
                 COALESCE(SUM(CASE
@@ -484,6 +487,7 @@ export const getCompanyLedgerBalances = async (
               AND ($4::DATE IS NULL OR TRUE)
               AND ($7::DATE IS NULL OR TRUE)
               ${ccWhereClause}
+              ${lineGroupFilterExpr}
             GROUP BY vl.ledger_id
         )
         SELECT
@@ -1119,6 +1123,67 @@ export const recalculateLedgerBalanceCentral = async (client, ledgerId, companyI
     `, [newBal, newBalType, ledgerId]);
 
     return { current_balance: newBal, current_balance_type: newBalType, ...computed };
+};
+
+/**
+ * Batch recalculation of running current_balance for many ledgers in 3 queries instead of 3N queries.
+ */
+export const recalculateLedgerBalancesBatchCentral = async (client, ledgerIds, companyId) => {
+    const ids = Array.from(new Set((ledgerIds || []).map((id) => Number(id)).filter((n) => Number.isFinite(n) && n > 0)));
+    if (ids.length === 0) return 0;
+
+    const ledRes = await client.query(`
+        SELECT l.ledger_id, l.opening_balance, l.opening_balance_type, l.is_reserved_system_account,
+               COALESCE(ag.nature, 'LIABILITY') AS nature
+        FROM ledgers l
+        LEFT JOIN account_groups ag ON l.group_id = ag.group_id
+        WHERE l.ledger_id = ANY($1::BIGINT[]) AND (l.company_id = $2 OR $2 IS NULL)
+    `, [ids, companyId]);
+
+    if (ledRes.rows.length === 0) return 0;
+
+    const transRes = await client.query(`
+        SELECT vl.ledger_id,
+               COALESCE(SUM(vl.debit_amount), 0)::NUMERIC(18,4) AS total_dr,
+               COALESCE(SUM(vl.credit_amount), 0)::NUMERIC(18,4) AS total_cr
+        FROM voucher_lines vl
+        INNER JOIN vouchers v ON vl.voucher_id = v.voucher_id
+        WHERE vl.ledger_id = ANY($1::BIGINT[])
+          AND v.is_posted = TRUE
+          AND COALESCE(v.is_cancelled, FALSE) = FALSE
+        GROUP BY vl.ledger_id
+    `, [ids]);
+
+    const transByLedger = new Map(transRes.rows.map((r) => [String(r.ledger_id), r]));
+    const updIds = [];
+    const updBals = [];
+    const updTypes = [];
+
+    for (const led of ledRes.rows) {
+        const tr = transByLedger.get(String(led.ledger_id));
+        const computed = computeSignedLedgerBalance({
+            openingBalance: led.opening_balance,
+            openingBalanceType: led.opening_balance_type,
+            periodDebit: tr ? tr.total_dr : 0,
+            periodCredit: tr ? tr.total_cr : 0,
+            effectiveNature: led.nature,
+            isReservedSystemAccount: Boolean(led.is_reserved_system_account)
+        });
+        updIds.push(Number(led.ledger_id));
+        updBals.push(Math.abs(computed.signed_closing));
+        updTypes.push(computed.closing_balance_type);
+    }
+
+    await client.query(`
+        UPDATE ledgers AS l
+        SET current_balance = u.bal,
+            current_balance_type = u.bal_type,
+            updated_at = CURRENT_TIMESTAMP
+        FROM UNNEST($1::BIGINT[], $2::NUMERIC(18,4)[], $3::VARCHAR(2)[]) AS u(ledger_id, bal, bal_type)
+        WHERE l.ledger_id = u.ledger_id
+    `, [updIds, updBals, updTypes]);
+
+    return updIds.length;
 };
 
 /**

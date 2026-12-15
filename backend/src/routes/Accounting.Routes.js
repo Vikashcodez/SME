@@ -69,7 +69,7 @@ import { authenticate, enforceTenantScope, requireRoles, CANONICAL_ROLES } from 
 const router = express.Router();
 const tallyUpload = multer({
     storage: multer.memoryStorage(),
-    limits: { fileSize: 50 * 1024 * 1024 }
+    limits: { fileSize: 1024 * 1024 * 1024 } // 1 GB max XML upload
 });
 
 router.use(authenticate);

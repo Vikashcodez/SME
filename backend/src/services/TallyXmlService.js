@@ -16,7 +16,8 @@ import {
 } from './AccountingPosting.js';
 import {
     getRecursiveGroupBalances,
-    recalculateLedgerBalanceCentral
+    recalculateLedgerBalanceCentral,
+    recalculateLedgerBalancesBatchCentral
 } from './AccountingBalanceService.js';
 import {
     extractTallyExportDataset,
@@ -1360,9 +1361,11 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
 
     // Load live company/branch masters for matching and conflict checks
     // Note: include company-wide (branch_id IS NULL) reserved system ledgers so Profit & Loss A/c always matches in preview!
-    const [existingGroups, ledgersRes, vouchersRes, branchesRes, productsRes, rmRes, fyRes, valuationsRes, openingBalRes] = await Promise.all([
-        getCompanyGroupsHierarchy(db, companyId, { includeInactive: true, branchId: targetBranchId }),
-        db.query(
+    // Skip heavy voucher scan when incoming XML has no vouchers (e.g. Master-only import).
+    const hasIncomingVouchers = parsed.vouchers.length > 0;
+    const loadTasks = [
+        () => getCompanyGroupsHierarchy(db, companyId, { includeInactive: true, branchId: targetBranchId }),
+        () => db.query(
             `SELECT ledger_id, branch_id, ledger_name, ledger_code, group_id, tally_guid, remote_id, master_id,
                     is_reserved_system_account, system_role, opening_balance, opening_balance_type
              FROM ledgers
@@ -1370,34 +1373,49 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
                AND ($2::BIGINT IS NULL OR branch_id = $2::BIGINT OR (is_reserved_system_account = TRUE AND branch_id IS NULL))`,
             [companyId, targetBranchId]
         ),
-        db.query(`
-            SELECT v.voucher_id, v.voucher_number, v.idempotency_key, v.tally_guid, v.remote_id, v.financial_year_id,
-                   TO_CHAR(v.voucher_date, 'YYYY-MM-DD') AS voucher_date, vt.base_category, vt.voucher_type_code,
-                   COALESCE(v.is_cancelled, FALSE) AS is_cancelled,
-                   COALESCE((SELECT SUM(vl.debit_amount) FROM voucher_lines vl WHERE vl.voucher_id = v.voucher_id), 0) AS total_debit
-            FROM vouchers v
-            JOIN voucher_types vt ON vt.voucher_type_id = v.voucher_type_id
-            WHERE v.company_id = $1
-              AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
-        `, [companyId, targetBranchId]),
-        db.query(`SELECT branch_id, branch_name FROM branches WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id = $2::BIGINT) ORDER BY branch_id ASC`, [companyId, targetBranchId]),
-        db.query(`SELECT product_id, product_name, product_code FROM products WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)`, [companyId, targetBranchId]),
-        db.query(`SELECT material_id, material_name, material_code FROM raw_materials WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)`, [companyId, targetBranchId]),
-        db.query(`
+        () => hasIncomingVouchers
+            ? db.query(`
+                WITH vtot AS MATERIALIZED (
+                    SELECT vl.voucher_id, SUM(vl.debit_amount) AS total_debit
+                    FROM voucher_lines vl
+                    INNER JOIN vouchers v2 ON v2.voucher_id = vl.voucher_id
+                    WHERE v2.company_id = $1
+                      AND ($2::BIGINT IS NULL OR v2.branch_id = $2::BIGINT)
+                    GROUP BY vl.voucher_id
+                )
+                SELECT v.voucher_id, v.voucher_number, v.idempotency_key, v.tally_guid, v.remote_id, v.financial_year_id,
+                       TO_CHAR(v.voucher_date, 'YYYY-MM-DD') AS voucher_date, vt.base_category, vt.voucher_type_code,
+                       COALESCE(v.is_cancelled, FALSE) AS is_cancelled,
+                       COALESCE(vtot.total_debit, 0) AS total_debit
+                FROM vouchers v
+                JOIN voucher_types vt ON vt.voucher_type_id = v.voucher_type_id
+                LEFT JOIN vtot ON vtot.voucher_id = v.voucher_id
+                WHERE v.company_id = $1
+                  AND ($2::BIGINT IS NULL OR v.branch_id = $2::BIGINT)
+            `, [companyId, targetBranchId])
+            : Promise.resolve({ rows: [] }),
+        () => db.query(`SELECT branch_id, branch_name FROM branches WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id = $2::BIGINT) ORDER BY branch_id ASC`, [companyId, targetBranchId]),
+        () => db.query(`SELECT product_id, product_name, product_code FROM products WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)`, [companyId, targetBranchId]),
+        () => db.query(`SELECT material_id, material_name, material_code FROM raw_materials WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)`, [companyId, targetBranchId]),
+        () => db.query(`
             SELECT financial_year_id, year_label, TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date, TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date, is_closed, is_current
             FROM financial_years WHERE company_id = $1 ORDER BY start_date DESC
         `, [companyId]),
-        db.query(`
+        () => db.query(`
             SELECT valuation_id, ledger_id, valuation_type, TO_CHAR(valuation_date, 'YYYY-MM-DD') AS valuation_date, amount, balance_type
             FROM ledger_closing_valuations
             WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)
         `, [companyId, targetBranchId]),
-        db.query(`
+        () => db.query(`
             SELECT financial_year_id, ledger_id, opening_balance, opening_balance_type
             FROM ledger_opening_balances
             WHERE company_id = $1 AND ($2::BIGINT IS NULL OR branch_id IS NULL OR branch_id = $2::BIGINT)
         `, [companyId, targetBranchId])
-    ]);
+    ];
+    const isSingleClient = typeof db.release === 'function';
+    const [existingGroups, ledgersRes, vouchersRes, branchesRes, productsRes, rmRes, fyRes, valuationsRes, openingBalRes] = isSingleClient
+        ? await (async () => { const out = []; for (const fn of loadTasks) out.push(await fn()); return out; })()
+        : await Promise.all(loadTasks.map((fn) => fn()));
 
     const groupByName = new Map(existingGroups.map((g) => [g.group_name.trim().toLowerCase(), g]));
     const groupByGuid = new Map(existingGroups.filter((g) => g.tally_guid).map((g) => [g.tally_guid, g]));
@@ -2539,7 +2557,7 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
             )
         );
 
-        // 2. Insert / Update Ledgers (fast cached group resolution + FY-isolated opening balances)
+        // 2. Insert / Update Ledgers (batched UNNEST inserts & FY-isolated opening balances)
         const touchedLedgerIdsNeedingRecalc = new Set();
         const ledgerVoucherCountMap = new Map();
         if (importLedgers && previewBundle.preview.ledgers.length > 0 && resolvedModule !== 'DAY_BOOK') {
@@ -2553,30 +2571,30 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
             for (const r of vCntRes.rows) ledgerVoucherCountMap.set(String(r.ledger_id), r.cnt);
 
             const useBulkFastAudit = previewBundle.preview.ledgers.length > 50;
+            const guidUpdates = []; // { ledger_id, guid }
+            const lobUpsertMap = new Map(); // conflictKey -> row
+            const queueLobUpsert = (row) => {
+                const cKey = `${masterBranchId ?? 0}::${row.fy_id}::${row.ledger_id}`;
+                lobUpsertMap.set(cKey, row);
+            };
+            const pendingNewLedgers = [];
 
             for (const l of previewBundle.preview.ledgers) {
                 if (l.action === 'SKIP_RESERVED' || l.is_reserved_pnl) {
                     const existingRes = ledgerByName.get(l.ledger_name.trim().toLowerCase()) || ledRes.rows.find((x) => x.system_role === 'PROFIT_AND_LOSS');
                     if (existingRes && l.guid && !existingRes.tally_guid) {
-                        await client.query(`UPDATE ledgers SET tally_guid = $1 WHERE ledger_id = $2 AND tally_guid IS NULL`, [l.guid, existingRes.ledger_id]);
+                        guidUpdates.push({ ledger_id: existingRes.ledger_id, guid: l.guid });
                     }
                     if (existingRes && openingFyContext && !l.opening_is_missing && Number(l.opening_balance || 0) > 0) {
-                        await client.query(`
-                            INSERT INTO ledger_opening_balances (
-                                company_id, branch_id, financial_year_id, ledger_id,
-                                opening_balance, opening_balance_type, effective_date, source_type
-                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'MIGRATION')
-                            ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), financial_year_id, ledger_id)
-                            DO UPDATE SET
-                                opening_balance = CASE WHEN $8 THEN EXCLUDED.opening_balance ELSE ledger_opening_balances.opening_balance END,
-                                opening_balance_type = CASE WHEN $8 THEN EXCLUDED.opening_balance_type ELSE ledger_opening_balances.opening_balance_type END,
-                                updated_at = CURRENT_TIMESTAMP
-                        `, [
-                            companyId, existingRes.branch_id ?? masterBranchId, openingFyContext.financial_year_id, existingRes.ledger_id,
-                            l.opening_balance, l.opening_balance_type, l.starting_from || openingRefDate || null,
-                            Boolean(updateExistingLedgerOpening)
-                        ]);
-                        touchedTables.add('ledger_opening_balances');
+                        queueLobUpsert({
+                            branch_id: existingRes.branch_id ?? masterBranchId ?? null,
+                            fy_id: openingFyContext.financial_year_id,
+                            ledger_id: existingRes.ledger_id,
+                            opening_balance: l.opening_balance,
+                            opening_balance_type: l.opening_balance_type,
+                            effective_date: l.starting_from || openingRefDate || null,
+                            overwrite: Boolean(updateExistingLedgerOpening)
+                        });
                     }
                     summary.ledgers_skipped++;
                     continue;
@@ -2587,30 +2605,21 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
 
                 if (existing) {
                     if (l.guid && !existing.tally_guid) {
-                        await client.query(`UPDATE ledgers SET tally_guid = $1 WHERE ledger_id = $2 AND tally_guid IS NULL`, [l.guid, existing.ledger_id]);
+                        guidUpdates.push({ ledger_id: existing.ledger_id, guid: l.guid });
                     }
 
-                    // Record FY-specific opening balance in ledger_opening_balances
                     if (openingFyContext && !l.opening_is_missing) {
-                        await client.query(`
-                            INSERT INTO ledger_opening_balances (
-                                company_id, branch_id, financial_year_id, ledger_id,
-                                opening_balance, opening_balance_type, effective_date, source_type
-                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'MIGRATION')
-                            ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), financial_year_id, ledger_id)
-                            DO UPDATE SET
-                                opening_balance = CASE WHEN $8 THEN EXCLUDED.opening_balance ELSE ledger_opening_balances.opening_balance END,
-                                opening_balance_type = CASE WHEN $8 THEN EXCLUDED.opening_balance_type ELSE ledger_opening_balances.opening_balance_type END,
-                                updated_at = CURRENT_TIMESTAMP
-                        `, [
-                            companyId, masterBranchId, openingFyContext.financial_year_id, existing.ledger_id,
-                            l.opening_balance, l.opening_balance_type, l.starting_from || openingRefDate || null,
-                            Boolean(updateExistingLedgerOpening)
-                        ]);
-                        touchedTables.add('ledger_opening_balances');
+                        queueLobUpsert({
+                            branch_id: masterBranchId ?? null,
+                            fy_id: openingFyContext.financial_year_id,
+                            ledger_id: existing.ledger_id,
+                            opening_balance: l.opening_balance,
+                            opening_balance_type: l.opening_balance_type,
+                            effective_date: l.starting_from || openingRefDate || null,
+                            overwrite: Boolean(updateExistingLedgerOpening)
+                        });
                     }
 
-                    // Only overwrite ledgers.opening_balance if authorized AND safe against multi-year double-counting
                     if (updateExistingLedgerOpening && !existing.is_reserved_system_account && !hasEarlierFyWithVouchers) {
                         const prevOp = parseFloat(existing.opening_balance || 0);
                         const differs = Math.abs(prevOp - l.opening_balance) > 0.005 || existing.opening_balance_type !== l.opening_balance_type;
@@ -2667,59 +2676,211 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                 }
                 usedLedgerCodes.add(ledgerCode.toUpperCase());
 
-                const created = await fastInsertLedgerTx(
-                    client,
-                    companyId,
-                    {
-                        branch_id: masterBranchId,
-                        ledger_name: l.ledger_name.trim(),
-                        alias: l.alias,
-                        tally_guid: l.guid || null,
-                        master_id: l.master_id || null,
-                        remote_id: l.remote_id || null,
-                        ledger_code: ledgerCode,
-                        currency_code: l.currency_code || 'INR',
-                        opening_balance: hasEarlierFyWithVouchers ? 0 : l.opening_balance,
-                        opening_balance_type: l.opening_balance_type,
-                        opening_balance_date: l.starting_from || openingRefDate || null,
-                        starting_from: l.starting_from || null,
-                        maintain_bill_by_bill: l.maintain_bill_by_bill,
-                        is_cost_centres_applicable: l.is_cost_centres_applicable,
-                        tax_type: l.tax_type || 'NONE',
-                        mailing_details: l.mailing_details,
-                        banking_details: l.banking_details,
-                        tax_details: l.tax_details,
-                        notes: `Imported from XML (${fileName})`
-                    },
-                    parentGroup,
-                    validUserId,
-                    useBulkFastAudit
-                );
+                const caps = parentGroup.capabilities || buildLedgerCapabilities(parentGroup, false);
+                const opBal = Math.max(0, Number((hasEarlierFyWithVouchers ? 0 : l.opening_balance) || 0));
+                const opType = l.opening_balance_type === 'CR' ? 'CR' : 'DR';
+                const opDate = l.starting_from || openingRefDate || new Date().toISOString().split('T')[0];
+                const taxType = caps.supports_tax_details && ['CGST', 'SGST', 'IGST', 'CESS', 'TDS', 'TCS', 'GST'].includes(String(l.tax_type || '').toUpperCase())
+                    ? String(l.tax_type).toUpperCase()
+                    : 'NONE';
 
-                if (openingFyContext && !l.opening_is_missing) {
+                pendingNewLedgers.push({
+                    key,
+                    sourceLedger: l,
+                    branch_id: masterBranchId ?? null,
+                    group_id: parentGroup.group_id,
+                    ledger_name: l.ledger_name.trim(),
+                    alias: l.alias || null,
+                    ledger_code: ledgerCode,
+                    currency_code: (l.currency_code || 'INR').slice(0, 3),
+                    opening_balance: opBal,
+                    opening_balance_type: opType,
+                    opening_balance_date: opDate,
+                    starting_from: l.starting_from || null,
+                    notes: `Imported from XML (${fileName})`,
+                    maintain_bill_by_bill: caps.supports_bill_by_bill ? Boolean(l.maintain_bill_by_bill) : false,
+                    tax_type: taxType,
+                    is_cost_centres_applicable: caps.supports_cost_centres ? Boolean(l.is_cost_centres_applicable) : false,
+                    is_reconciliation_enabled: caps.supports_reconciliation ? Boolean(l.is_reconciliation_enabled) : false,
+                    mailing_details: caps.supports_mailing_details && l.mailing_details ? JSON.stringify(l.mailing_details) : null,
+                    banking_details: caps.supports_banking_details && l.banking_details ? JSON.stringify(l.banking_details) : null,
+                    tax_details: caps.supports_tax_details && l.tax_details ? JSON.stringify(l.tax_details) : null,
+                    tally_guid: l.guid || null,
+                    master_id: l.master_id || null,
+                    remote_id: l.remote_id || null
+                });
+            }
+
+            if (guidUpdates.length > 0) {
+                await client.query(`
+                    UPDATE ledgers AS l
+                    SET tally_guid = u.guid
+                    FROM UNNEST($1::BIGINT[], $2::VARCHAR[]) AS u(ledger_id, guid)
+                    WHERE l.ledger_id = u.ledger_id AND l.tally_guid IS NULL
+                `, [guidUpdates.map((x) => x.ledger_id), guidUpdates.map((x) => x.guid)]);
+            }
+
+            if (pendingNewLedgers.length > 0) {
+                const pendingByCode = new Map(pendingNewLedgers.map((item) => [item.ledger_code.toUpperCase(), item]));
+                const LED_CHUNK = 500;
+                for (let off = 0; off < pendingNewLedgers.length; off += LED_CHUNK) {
+                    const chunk = pendingNewLedgers.slice(off, off + LED_CHUNK);
+                    const insRes = await client.query(`
+                        INSERT INTO ledgers (
+                            company_id, branch_id, group_id, ledger_name, alias, ledger_code, currency_code,
+                            opening_balance, opening_balance_type, opening_balance_date, starting_from, notes,
+                            current_balance, current_balance_type,
+                            maintain_bill_by_bill, default_credit_period_days, credit_limit,
+                            tax_type, is_cost_centres_applicable, is_reconciliation_enabled,
+                            mailing_details, banking_details, tax_details,
+                            created_by, updated_by, is_active, is_system_defined, tally_guid, master_id, remote_id
+                        )
+                        SELECT
+                            $1::BIGINT, u.branch_id, u.group_id, u.ledger_name, u.alias, u.ledger_code, u.currency_code,
+                            u.opening_balance, u.opening_balance_type, u.opening_balance_date, u.starting_from, u.notes,
+                            u.opening_balance, u.opening_balance_type,
+                            u.maintain_bill_by_bill, 0, 0,
+                            u.tax_type, u.is_cost_centres_applicable, u.is_reconciliation_enabled,
+                            u.mailing_details, u.banking_details, u.tax_details,
+                            $2::BIGINT, $2::BIGINT, TRUE, FALSE, u.tally_guid, u.master_id, u.remote_id
+                        FROM UNNEST(
+                            $3::BIGINT[], $4::BIGINT[], $5::VARCHAR[], $6::VARCHAR[], $7::VARCHAR[], $8::VARCHAR[],
+                            $9::NUMERIC[], $10::VARCHAR[], $11::DATE[], $12::DATE[], $13::TEXT[],
+                            $14::BOOLEAN[], $15::VARCHAR[], $16::BOOLEAN[], $17::BOOLEAN[],
+                            $18::JSONB[], $19::JSONB[], $20::JSONB[],
+                            $21::VARCHAR[], $22::VARCHAR[], $23::VARCHAR[]
+                        ) AS u(
+                            branch_id, group_id, ledger_name, alias, ledger_code, currency_code,
+                            opening_balance, opening_balance_type, opening_balance_date, starting_from, notes,
+                            maintain_bill_by_bill, tax_type, is_cost_centres_applicable, is_reconciliation_enabled,
+                            mailing_details, banking_details, tax_details,
+                            tally_guid, master_id, remote_id
+                        )
+                        RETURNING *
+                    `, [
+                        companyId,
+                        validUserId,
+                        chunk.map((c) => c.branch_id),
+                        chunk.map((c) => c.group_id),
+                        chunk.map((c) => c.ledger_name),
+                        chunk.map((c) => c.alias),
+                        chunk.map((c) => c.ledger_code),
+                        chunk.map((c) => c.currency_code),
+                        chunk.map((c) => c.opening_balance),
+                        chunk.map((c) => c.opening_balance_type),
+                        chunk.map((c) => c.opening_balance_date),
+                        chunk.map((c) => c.starting_from),
+                        chunk.map((c) => c.notes),
+                        chunk.map((c) => c.maintain_bill_by_bill),
+                        chunk.map((c) => c.tax_type),
+                        chunk.map((c) => c.is_cost_centres_applicable),
+                        chunk.map((c) => c.is_reconciliation_enabled),
+                        chunk.map((c) => c.mailing_details),
+                        chunk.map((c) => c.banking_details),
+                        chunk.map((c) => c.tax_details),
+                        chunk.map((c) => c.tally_guid),
+                        chunk.map((c) => c.master_id),
+                        chunk.map((c) => c.remote_id)
+                    ]);
+
+                    for (const created of insRes.rows) {
+                        const meta = pendingByCode.get(String(created.ledger_code || '').toUpperCase());
+                        if (meta) {
+                            ledgerByName.set(meta.key, created);
+                            if (created.tally_guid) ledgerByGuid.set(created.tally_guid, created);
+                            if (openingFyContext && !meta.sourceLedger.opening_is_missing) {
+                                queueLobUpsert({
+                                    branch_id: masterBranchId ?? null,
+                                    fy_id: openingFyContext.financial_year_id,
+                                    ledger_id: created.ledger_id,
+                                    opening_balance: meta.sourceLedger.opening_balance,
+                                    opening_balance_type: meta.sourceLedger.opening_balance_type,
+                                    effective_date: meta.sourceLedger.starting_from || openingRefDate || null,
+                                    overwrite: false
+                                });
+                            }
+                        }
+                        if (!useBulkFastAudit) {
+                            await recordAccountingAudit(client, {
+                                companyId,
+                                entityName: 'ledgers',
+                                entityId: created.ledger_id,
+                                actionType: 'INSERT',
+                                postState: created,
+                                performedBy: validUserId
+                            });
+                        }
+                        summary.ledgers_created++;
+                    }
+                }
+                touchedTables.add('ledgers');
+            }
+
+            const lobRows = Array.from(lobUpsertMap.values());
+            if (lobRows.length > 0) {
+                const lobOverwrite = lobRows.filter((r) => r.overwrite);
+                const lobKeep = lobRows.filter((r) => !r.overwrite);
+                if (lobOverwrite.length > 0) {
                     await client.query(`
                         INSERT INTO ledger_opening_balances (
                             company_id, branch_id, financial_year_id, ledger_id,
                             opening_balance, opening_balance_type, effective_date, source_type
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'MIGRATION')
+                        )
+                        SELECT
+                            $1::BIGINT, u.branch_id, u.financial_year_id, u.ledger_id,
+                            u.opening_balance, u.opening_balance_type, u.effective_date, 'MIGRATION'
+                        FROM UNNEST(
+                            $2::BIGINT[], $3::BIGINT[], $4::BIGINT[],
+                            $5::NUMERIC[], $6::VARCHAR[], $7::DATE[]
+                        ) AS u(branch_id, financial_year_id, ledger_id, opening_balance, opening_balance_type, effective_date)
+                        ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), financial_year_id, ledger_id)
+                        DO UPDATE SET
+                            opening_balance = EXCLUDED.opening_balance,
+                            opening_balance_type = EXCLUDED.opening_balance_type,
+                            updated_at = CURRENT_TIMESTAMP
+                    `, [
+                        companyId,
+                        lobOverwrite.map((r) => r.branch_id),
+                        lobOverwrite.map((r) => r.fy_id),
+                        lobOverwrite.map((r) => r.ledger_id),
+                        lobOverwrite.map((r) => r.opening_balance),
+                        lobOverwrite.map((r) => r.opening_balance_type),
+                        lobOverwrite.map((r) => r.effective_date)
+                    ]);
+                }
+                if (lobKeep.length > 0) {
+                    await client.query(`
+                        INSERT INTO ledger_opening_balances (
+                            company_id, branch_id, financial_year_id, ledger_id,
+                            opening_balance, opening_balance_type, effective_date, source_type
+                        )
+                        SELECT
+                            $1::BIGINT, u.branch_id, u.financial_year_id, u.ledger_id,
+                            u.opening_balance, u.opening_balance_type, u.effective_date, 'MIGRATION'
+                        FROM UNNEST(
+                            $2::BIGINT[], $3::BIGINT[], $4::BIGINT[],
+                            $5::NUMERIC[], $6::VARCHAR[], $7::DATE[]
+                        ) AS u(branch_id, financial_year_id, ledger_id, opening_balance, opening_balance_type, effective_date)
                         ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), financial_year_id, ledger_id)
                         DO NOTHING
                     `, [
-                        companyId, masterBranchId, openingFyContext.financial_year_id, created.ledger_id,
-                        l.opening_balance, l.opening_balance_type, l.starting_from || openingRefDate || null
+                        companyId,
+                        lobKeep.map((r) => r.branch_id),
+                        lobKeep.map((r) => r.fy_id),
+                        lobKeep.map((r) => r.ledger_id),
+                        lobKeep.map((r) => r.opening_balance),
+                        lobKeep.map((r) => r.opening_balance_type),
+                        lobKeep.map((r) => r.effective_date)
                     ]);
-                    touchedTables.add('ledger_opening_balances');
                 }
-
-                ledgerByName.set(key, created);
-                if (created.tally_guid) ledgerByGuid.set(created.tally_guid, created);
-                summary.ledgers_created++;
-                touchedTables.add('ledgers');
+                touchedTables.add('ledger_opening_balances');
             }
         }
 
         // 2b. Dated Closing Stock / Ledger Valuations (<LEDGERCLOSINGVALUES.LIST>)
         if (importClosingValuations && previewBundle.preview.closing_valuations.length > 0) {
+            const valUpsertMap = new Map();
+            const cvFyCache = new Map();
             for (const cv of previewBundle.preview.closing_valuations) {
                 const lKey = cv.ledger_name.trim().toLowerCase();
                 const targetLedger = (cv.ledger_guid && ledgerByGuid.get(cv.ledger_guid)) || ledgerByName.get(lKey);
@@ -2728,10 +2889,14 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                     continue;
                 }
 
-                const fyCtx = await resolveFinancialYearForDate(client, companyId, cv.valuation_date, {
-                    enforceOpen: false,
-                    autoCreateMissingYear: true
-                });
+                let fyCtx = cvFyCache.get(cv.valuation_date);
+                if (!fyCtx) {
+                    fyCtx = await resolveFinancialYearForDate(client, companyId, cv.valuation_date, {
+                        enforceOpen: false,
+                        autoCreateMissingYear: true
+                    });
+                    cvFyCache.set(cv.valuation_date, fyCtx);
+                }
                 if (fyCtx.auto_created) {
                     autoCreatedFySet.add(fyCtx.year_label);
                     touchedTables.add('financial_years');
@@ -2746,12 +2911,38 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                     continue;
                 }
 
+                const vType = cv.valuation_type || 'CLOSING_STOCK';
+                const cKey = `${masterBranchId ?? 0}::${targetLedger.ledger_id}::${vType}::${cv.valuation_date}`;
+                valUpsertMap.set(cKey, {
+                    branch_id: masterBranchId ?? null,
+                    financial_year_id: fyCtx.financial_year_id,
+                    ledger_id: targetLedger.ledger_id,
+                    valuation_type: vType,
+                    valuation_date: cv.valuation_date,
+                    amount: cv.amount,
+                    balance_type: cv.balance_type || 'DR',
+                    source_format: previewBundle.source_format,
+                    source_guid: cv.ledger_guid || null
+                });
+            }
+
+            const valRows = Array.from(valUpsertMap.values());
+            if (valRows.length > 0) {
                 const valRes = await client.query(`
                     INSERT INTO ledger_closing_valuations (
                         company_id, branch_id, financial_year_id, ledger_id,
                         valuation_type, valuation_date, amount, balance_type,
                         source_format, source_guid
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                    )
+                    SELECT
+                        $1::BIGINT, u.branch_id, u.financial_year_id, u.ledger_id,
+                        u.valuation_type, u.valuation_date, u.amount, u.balance_type,
+                        u.source_format, u.source_guid
+                    FROM UNNEST(
+                        $2::BIGINT[], $3::BIGINT[], $4::BIGINT[],
+                        $5::VARCHAR[], $6::DATE[], $7::NUMERIC[], $8::VARCHAR[],
+                        $9::VARCHAR[], $10::VARCHAR[]
+                    ) AS u(branch_id, financial_year_id, ledger_id, valuation_type, valuation_date, amount, balance_type, source_format, source_guid)
                     ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), ledger_id, valuation_type, valuation_date)
                     DO UPDATE SET
                         financial_year_id = EXCLUDED.financial_year_id,
@@ -2764,19 +2955,20 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                     RETURNING (xmax = 0) AS inserted
                 `, [
                     companyId,
-                    masterBranchId,
-                    fyCtx.financial_year_id,
-                    targetLedger.ledger_id,
-                    cv.valuation_type || 'CLOSING_STOCK',
-                    cv.valuation_date,
-                    cv.amount,
-                    cv.balance_type || 'DR',
-                    previewBundle.source_format,
-                    cv.ledger_guid || null
+                    valRows.map((v) => v.branch_id),
+                    valRows.map((v) => v.financial_year_id),
+                    valRows.map((v) => v.ledger_id),
+                    valRows.map((v) => v.valuation_type),
+                    valRows.map((v) => v.valuation_date),
+                    valRows.map((v) => v.amount),
+                    valRows.map((v) => v.balance_type),
+                    valRows.map((v) => v.source_format),
+                    valRows.map((v) => v.source_guid)
                 ]);
-
-                if (valRes.rows[0]?.inserted) summary.closing_valuations_created++;
-                else summary.closing_valuations_updated++;
+                for (const vr of valRes.rows) {
+                    if (vr.inserted) summary.closing_valuations_created++;
+                    else summary.closing_valuations_updated++;
+                }
                 touchedTables.add('ledger_closing_valuations');
             }
         }
@@ -2861,6 +3053,8 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                 .sort((a, b) => String(a.voucher_date || '').localeCompare(String(b.voucher_date || '')));
 
             const fyCache = new Map();
+            const vchGuidBackfills = [];
+            const preparedVouchers = [];
 
             for (const v of sortedVouchers) {
                 if (v.action === 'CANCEL_EXISTING' && (v.matched_voucher_id || v.guid)) {
@@ -2890,10 +3084,11 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
 
                 if (['SKIP_EXISTING', 'SKIP_CANCELLED', 'SKIP_OPTIONAL'].includes(v.action)) {
                     if (v.action === 'SKIP_EXISTING' && v.guid && v.voucher_date) {
-                        await client.query(
-                            `UPDATE vouchers SET tally_guid = $1 WHERE company_id = $2 AND voucher_number = $3 AND voucher_date = $4 AND ($5::BIGINT IS NULL OR branch_id = $5::BIGINT) AND tally_guid IS NULL`,
-                            [v.guid, companyId, v.voucher_number.slice(0, 100), v.voucher_date, resolvedBranchId]
-                        );
+                        vchGuidBackfills.push({
+                            guid: v.guid,
+                            voucher_number: v.voucher_number.slice(0, 100),
+                            voucher_date: v.voucher_date
+                        });
                     }
                     summary.vouchers_skipped++;
                     continue;
@@ -2985,102 +3180,239 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
                         ? (v.voucher_type_code === 'SALES' ? 'SALES_INVOICE' : v.voucher_type_code === 'PURCHASE' ? 'PURCHASE_INVOICE' : v.voucher_type_code)
                         : 'MANUAL';
 
-                const idempKey = v.guid
+                const idempKey = (v.guid
                     ? `tally-guid:${v.guid}`
-                    : `tally-vch:${v.voucher_type_code}:${v.voucher_date}:${v.voucher_number}:${(v.composite_hash || '').slice(0, 12)}`;
+                    : `tally-vch:${v.voucher_type_code}:${v.voucher_date}:${v.voucher_number}:${(v.composite_hash || '').slice(0, 12)}`
+                ).slice(0, 120);
 
+                preparedVouchers.push({
+                    v,
+                    vtId,
+                    fyId: fyContext.financial_year_id,
+                    sourceModule,
+                    idempKey,
+                    resolvedLinePayloads
+                });
+            }
+
+            if (vchGuidBackfills.length > 0) {
+                await client.query(`
+                    UPDATE vouchers AS v
+                    SET tally_guid = u.guid
+                    FROM UNNEST($1::VARCHAR[], $2::VARCHAR[], $3::DATE[]) AS u(guid, voucher_number, voucher_date)
+                    WHERE v.company_id = $4
+                      AND v.voucher_number = u.voucher_number
+                      AND v.voucher_date = u.voucher_date
+                      AND ($5::BIGINT IS NULL OR v.branch_id = $5::BIGINT)
+                      AND v.tally_guid IS NULL
+                `, [
+                    vchGuidBackfills.map((b) => b.guid),
+                    vchGuidBackfills.map((b) => b.voucher_number),
+                    vchGuidBackfills.map((b) => b.voucher_date),
+                    companyId,
+                    resolvedBranchId
+                ]);
+            }
+
+            // Batched multi-row UNNEST insertion for Vouchers -> Lines -> Bill Allocations -> External IDs
+            const VCH_CHUNK = 400;
+            for (let off = 0; off < preparedVouchers.length; off += VCH_CHUNK) {
+                const chunk = preparedVouchers.slice(off, off + VCH_CHUNK);
                 const vIns = await client.query(`
                     INSERT INTO vouchers (
                         company_id, branch_id, financial_year_id, voucher_type_id,
                         voucher_number, voucher_date, effective_date, narration, reference_number, reference_date,
                         source_module, is_posted, idempotency_key, tally_guid, master_id, alter_id, remote_id, source_format,
                         created_by, posted_by, posted_at
-                    ) VALUES (
-                        $1, $2, $3, $4,
-                        $5, $6, $7, $8, $9, $10,
-                        $11, TRUE, $12, $13, $14, $15, $16, $17,
-                        $18, $18, CURRENT_TIMESTAMP
-                    ) RETURNING voucher_id
+                    )
+                    SELECT
+                        $1::BIGINT, $2::BIGINT, u.financial_year_id, u.voucher_type_id,
+                        u.voucher_number, u.voucher_date, u.effective_date, u.narration, u.reference_number, u.reference_date,
+                        u.source_module, TRUE, u.idempotency_key, u.tally_guid, u.master_id, u.alter_id, u.remote_id, $3::VARCHAR,
+                        $4::BIGINT, $4::BIGINT, CURRENT_TIMESTAMP
+                    FROM UNNEST(
+                        $5::BIGINT[], $6::BIGINT[],
+                        $7::VARCHAR[], $8::DATE[], $9::DATE[], $10::TEXT[], $11::VARCHAR[], $12::DATE[],
+                        $13::VARCHAR[], $14::VARCHAR[], $15::VARCHAR[], $16::VARCHAR[], $17::VARCHAR[], $18::VARCHAR[]
+                    ) AS u(
+                        financial_year_id, voucher_type_id,
+                        voucher_number, voucher_date, effective_date, narration, reference_number, reference_date,
+                        source_module, idempotency_key, tally_guid, master_id, alter_id, remote_id
+                    )
+                    RETURNING voucher_id, idempotency_key
                 `, [
                     companyId,
                     resolvedBranchId,
-                    fyContext.financial_year_id,
-                    vtId,
-                    v.voucher_number.slice(0, 100),
-                    v.voucher_date,
-                    v.effective_date || v.voucher_date,
-                    v.narration,
-                    v.reference_number ? v.reference_number.slice(0, 100) : null,
-                    v.reference_date || null,
-                    sourceModule,
-                    idempKey.slice(0, 120),
-                    v.guid ? String(v.guid).slice(0, 120) : null,
-                    v.master_id ? String(v.master_id).slice(0, 100) : null,
-                    v.alter_id ? String(v.alter_id).slice(0, 100) : null,
-                    v.remote_id ? String(v.remote_id).slice(0, 160) : null,
                     previewBundle.source_format,
-                    validUserId
+                    validUserId,
+                    chunk.map((c) => c.fyId),
+                    chunk.map((c) => c.vtId),
+                    chunk.map((c) => c.v.voucher_number.slice(0, 100)),
+                    chunk.map((c) => c.v.voucher_date),
+                    chunk.map((c) => c.v.effective_date || c.v.voucher_date),
+                    chunk.map((c) => c.v.narration || null),
+                    chunk.map((c) => c.v.reference_number ? c.v.reference_number.slice(0, 100) : null),
+                    chunk.map((c) => c.v.reference_date || null),
+                    chunk.map((c) => c.sourceModule),
+                    chunk.map((c) => c.idempKey),
+                    chunk.map((c) => c.v.guid ? String(c.v.guid).slice(0, 120) : null),
+                    chunk.map((c) => c.v.master_id ? String(c.v.master_id).slice(0, 100) : null),
+                    chunk.map((c) => c.v.alter_id ? String(c.v.alter_id).slice(0, 100) : null),
+                    chunk.map((c) => c.v.remote_id ? String(c.v.remote_id).slice(0, 160) : null)
                 ]);
-                const voucherId = vIns.rows[0].voucher_id;
 
-                for (let idx = 0; idx < resolvedLinePayloads.length; idx++) {
-                    const line = resolvedLinePayloads[idx];
+                const idByKey = new Map(vIns.rows.map((r) => [r.idempotency_key, r.voucher_id]));
+                const lineBatch = [];
+                const extBatchMap = new Map();
+
+                for (const item of chunk) {
+                    const voucherId = idByKey.get(item.idempKey);
+                    if (!voucherId) continue;
+                    const { v, resolvedLinePayloads } = item;
+
+                    for (let idx = 0; idx < resolvedLinePayloads.length; idx++) {
+                        const line = resolvedLinePayloads[idx];
+                        lineBatch.push({
+                            voucher_id: voucherId,
+                            line_number: idx + 1,
+                            ledger_id: line.ledger_id,
+                            debit_amount: line.debit_amount,
+                            credit_amount: line.credit_amount,
+                            narration: v.narration || null,
+                            effective_date: v.effective_date || v.voucher_date,
+                            cost_centre_allocations: line.cost_centre_allocations?.length ? JSON.stringify(line.cost_centre_allocations) : null,
+                            bank_allocations: line.bank_allocations?.length ? JSON.stringify(line.bank_allocations) : null,
+                            inventory_allocations: line.inventory_allocations?.length ? JSON.stringify(line.inventory_allocations) : null,
+                            bill_allocations: line.bill_allocations || [],
+                            voucher_number: v.voucher_number
+                        });
+                        touchedLedgerIdsNeedingRecalc.add(line.ledger_id);
+                    }
+
+                    if (v.guid || v.master_id || v.remote_id || v.composite_hash) {
+                        extBatchMap.set(String(voucherId), {
+                            internal_id: voucherId,
+                            guid: v.guid || null,
+                            master_id: v.master_id || null,
+                            remote_id: v.remote_id || null,
+                            composite_hash: v.composite_hash || null
+                        });
+                    }
+
+                    insertedVoucherIds.push(voucherId);
+                    executedAcceptedVouchers.push({ voucher_number: v.voucher_number, voucher_date: v.voucher_date, lines: resolvedLinePayloads });
+                    summary.vouchers_created++;
+                }
+
+                // Batch insert all voucher_lines across this voucher chunk
+                const LINE_CHUNK = 2000;
+                const billBatch = [];
+                for (let lOff = 0; lOff < lineBatch.length; lOff += LINE_CHUNK) {
+                    const lSlice = lineBatch.slice(lOff, lOff + LINE_CHUNK);
                     const lIns = await client.query(`
                         INSERT INTO voucher_lines (
                             voucher_id, line_number, ledger_id, debit_amount, credit_amount, narration,
                             effective_date, cost_centre_allocations, bank_allocations, inventory_allocations
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb)
-                        RETURNING line_id
+                        )
+                        SELECT
+                            u.voucher_id, u.line_number, u.ledger_id, u.debit_amount, u.credit_amount, u.narration,
+                            u.effective_date, u.cost_centre_allocations, u.bank_allocations, u.inventory_allocations
+                        FROM UNNEST(
+                            $1::BIGINT[], $2::INT[], $3::BIGINT[], $4::NUMERIC[], $5::NUMERIC[],
+                            $6::TEXT[], $7::DATE[], $8::JSONB[], $9::JSONB[], $10::JSONB[]
+                        ) AS u(
+                            voucher_id, line_number, ledger_id, debit_amount, credit_amount,
+                            narration, effective_date, cost_centre_allocations, bank_allocations, inventory_allocations
+                        )
+                        RETURNING line_id, voucher_id, line_number
                     `, [
-                        voucherId,
-                        idx + 1,
-                        line.ledger_id,
-                        line.debit_amount,
-                        line.credit_amount,
-                        v.narration,
-                        v.effective_date || v.voucher_date,
-                        line.cost_centre_allocations?.length ? JSON.stringify(line.cost_centre_allocations) : null,
-                        line.bank_allocations?.length ? JSON.stringify(line.bank_allocations) : null,
-                        line.inventory_allocations?.length ? JSON.stringify(line.inventory_allocations) : null
+                        lSlice.map((l) => l.voucher_id),
+                        lSlice.map((l) => l.line_number),
+                        lSlice.map((l) => l.ledger_id),
+                        lSlice.map((l) => l.debit_amount),
+                        lSlice.map((l) => l.credit_amount),
+                        lSlice.map((l) => l.narration),
+                        lSlice.map((l) => l.effective_date),
+                        lSlice.map((l) => l.cost_centre_allocations),
+                        lSlice.map((l) => l.bank_allocations),
+                        lSlice.map((l) => l.inventory_allocations)
                     ]);
 
-                    for (const alloc of line.bill_allocations || []) {
-                        if (alloc.amount > 0) {
-                            await client.query(`
-                                INSERT INTO bill_allocations (
-                                    voucher_line_id, ledger_id, reference_type, bill_reference_no, amount, dr_cr
-                                ) VALUES ($1, $2, $3, $4, $5, $6)
-                            `, [
-                                lIns.rows[0].line_id,
-                                line.ledger_id,
-                                alloc.reference_type,
-                                String(alloc.bill_reference_no || v.voucher_number).slice(0, 100),
-                                alloc.amount,
-                                alloc.dr_cr
-                            ]);
-                            touchedTables.add('bill_allocations');
+                    const lineIdMap = new Map(lIns.rows.map((r) => [`${r.voucher_id}:${r.line_number}`, r.line_id]));
+                    for (const l of lSlice) {
+                        const lineId = lineIdMap.get(`${l.voucher_id}:${l.line_number}`);
+                        if (!lineId || !l.bill_allocations.length) continue;
+                        for (const alloc of l.bill_allocations) {
+                            if (alloc.amount > 0) {
+                                billBatch.push({
+                                    voucher_line_id: lineId,
+                                    ledger_id: l.ledger_id,
+                                    reference_type: alloc.reference_type,
+                                    bill_reference_no: String(alloc.bill_reference_no || l.voucher_number).slice(0, 100),
+                                    amount: alloc.amount,
+                                    dr_cr: alloc.dr_cr
+                                });
+                            }
                         }
                     }
-                    touchedLedgerIdsNeedingRecalc.add(line.ledger_id);
                 }
 
-                await upsertExternalIdTx(client, {
-                    companyId,
-                    branchId: resolvedBranchId,
-                    entityType: 'VOUCHER',
-                    internalId: voucherId,
-                    sourceSystem: previewBundle.source_format,
-                    guid: v.guid,
-                    masterId: v.master_id,
-                    remoteId: v.remote_id,
-                    compositeHash: v.composite_hash
-                });
+                if (billBatch.length > 0) {
+                    await client.query(`
+                        INSERT INTO bill_allocations (
+                            voucher_line_id, ledger_id, reference_type, bill_reference_no, amount, dr_cr
+                        )
+                        SELECT * FROM UNNEST(
+                            $1::BIGINT[], $2::BIGINT[], $3::VARCHAR[], $4::VARCHAR[], $5::NUMERIC[], $6::VARCHAR[]
+                        )
+                    `, [
+                        billBatch.map((b) => b.voucher_line_id),
+                        billBatch.map((b) => b.ledger_id),
+                        billBatch.map((b) => b.reference_type),
+                        billBatch.map((b) => b.bill_reference_no),
+                        billBatch.map((b) => b.amount),
+                        billBatch.map((b) => b.dr_cr)
+                    ]);
+                    touchedTables.add('bill_allocations');
+                }
 
-                insertedVoucherIds.push(voucherId);
-                executedAcceptedVouchers.push({ voucher_number: v.voucher_number, voucher_date: v.voucher_date, lines: resolvedLinePayloads });
-                summary.vouchers_created++;
-                touchedTables.add('vouchers');
-                touchedTables.add('voucher_lines');
+                const extRows = Array.from(extBatchMap.values());
+                if (extRows.length > 0) {
+                    await client.query(`
+                        INSERT INTO xml_external_identifiers (
+                            company_id, branch_id, entity_type, internal_id, source_system,
+                            external_guid, external_master_id, external_remote_id, composite_hash, last_import_id
+                        )
+                        SELECT
+                            $1::BIGINT, $2::BIGINT, 'VOUCHER', u.internal_id, $3::VARCHAR,
+                            u.external_guid, u.external_master_id, u.external_remote_id, u.composite_hash, NULL::BIGINT
+                        FROM UNNEST(
+                            $4::BIGINT[], $5::VARCHAR[], $6::VARCHAR[], $7::VARCHAR[], $8::VARCHAR[]
+                        ) AS u(internal_id, external_guid, external_master_id, external_remote_id, composite_hash)
+                        ON CONFLICT (company_id, (COALESCE(branch_id, 0::BIGINT)), entity_type, internal_id, source_system)
+                        DO UPDATE SET
+                            external_guid = COALESCE(EXCLUDED.external_guid, xml_external_identifiers.external_guid),
+                            external_master_id = COALESCE(EXCLUDED.external_master_id, xml_external_identifiers.external_master_id),
+                            external_remote_id = COALESCE(EXCLUDED.external_remote_id, xml_external_identifiers.external_remote_id),
+                            composite_hash = COALESCE(EXCLUDED.composite_hash, xml_external_identifiers.composite_hash),
+                            last_import_id = EXCLUDED.last_import_id,
+                            updated_at = CURRENT_TIMESTAMP
+                    `, [
+                        companyId,
+                        resolvedBranchId ?? null,
+                        previewBundle.source_format || 'TALLY',
+                        extRows.map((e) => e.internal_id),
+                        extRows.map((e) => e.guid),
+                        extRows.map((e) => e.master_id),
+                        extRows.map((e) => e.remote_id),
+                        extRows.map((e) => e.composite_hash)
+                    ]);
+                }
+
+                if (chunk.length > 0) {
+                    touchedTables.add('vouchers');
+                    touchedTables.add('voucher_lines');
+                }
             }
         }
 
@@ -3145,9 +3477,9 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
             }
         }
 
-        // Recalculate running current_balance ONLY for ledgers with voucher activity or modified opening balances
-        for (const lId of touchedLedgerIdsNeedingRecalc) {
-            await recalculateLedgerBalanceCentral(client, lId, companyId);
+        // Recalculate running current_balance in a single batched update for all touched ledgers
+        if (touchedLedgerIdsNeedingRecalc.size > 0) {
+            await recalculateLedgerBalancesBatchCentral(client, Array.from(touchedLedgerIdsNeedingRecalc), companyId);
         }
 
         // Stage 9 Post-Import Reconciliation Guard (verify actual persisted DB postings before commit)

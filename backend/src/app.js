@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import path from 'path';
+import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 import { config } from './config/env.js';
 import { authenticate, enforceTenantScope, requireRoles, CANONICAL_ROLES } from './middleware/auth.js';
@@ -38,6 +39,32 @@ const app = express();
 
 // Middleware
 app.use(cors());
+// Built-in lightweight gzip compression for JSON/text responses >= 1 KB
+app.use((req, res, next) => {
+    const acceptEnc = String(req.headers['accept-encoding'] || '');
+    if (!acceptEnc.includes('gzip') || req.method === 'HEAD') return next();
+    const origJson = res.json.bind(res);
+    res.json = (body) => {
+        if (res.headersSent) return res;
+        const jsonStr = JSON.stringify(body);
+        if (Buffer.byteLength(jsonStr, 'utf8') < 1024) {
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            return res.send(jsonStr);
+        }
+        zlib.gzip(Buffer.from(jsonStr, 'utf8'), { level: zlib.constants.Z_BEST_SPEED }, (err, gz) => {
+            if (err || res.headersSent) {
+                return origJson(body);
+            }
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Content-Encoding', 'gzip');
+            res.setHeader('Vary', 'Accept-Encoding');
+            res.setHeader('Content-Length', String(gz.length));
+            return res.end(gz);
+        });
+        return res;
+    };
+    return next();
+});
 app.use(express.json({ limit: '100mb' }));
 app.use(express.urlencoded({ limit: '100mb', extended: true }));
 app.use('/uploads', express.static(path.resolve(process.cwd(), 'uploads')));
@@ -87,6 +114,19 @@ app.get('/health', (req, res) => {
 
 // Error handling middleware
 app.use((err, req, res, next) => {
+    if (err?.name === 'MulterError') {
+        const isTooLarge = err.code === 'LIMIT_FILE_SIZE';
+        const isTallyRoute = String(req.originalUrl || '').includes('/tally-imports');
+        return res.status(isTooLarge ? 413 : 400).json({
+            success: false,
+            code: err.code || 'UPLOAD_ERROR',
+            message: isTooLarge
+                ? (isTallyRoute
+                    ? 'Uploaded XML file exceeds the maximum allowed 1 GB size limit.'
+                    : 'Uploaded file exceeds the maximum allowed size limit.')
+                : (err.message || 'File upload failed.')
+        });
+    }
     console.error(err.stack);
     res.status(500).json({
         success: false,

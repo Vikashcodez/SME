@@ -5,7 +5,7 @@
  */
 
 export const XML_SECURITY_LIMITS = {
-    MAX_BYTES: 1000 * 1024 * 1024,      // 80 MB max XML payload
+    MAX_BYTES: 1024 * 1024 * 1024,    // 1 GB max XML payload
     MAX_DEPTH: 128,                   // Max XML nesting depth
     MAX_ELEMENTS: 2_500_000,          // Max elements per file
     MAX_ATTRS_PER_TAG: 100            // Max attributes per element
@@ -258,8 +258,8 @@ export const scanXmlDocument = (xmlTextOrBuffer, options = {}) => {
     let rootCount = 0;
     const namespaces = {};
 
-    // Stack items: { tag, localTag, attrs, text, children, capturing, depth }
-    const rootWrapper = { tag: '__ROOT__', localTag: '__ROOT__', attrs: {}, children: [], text: '', capturing: captureTags === null };
+    // Stack items: { tag, localTag, attrs, text, children, capturing, depth, path }
+    const rootWrapper = { tag: '__ROOT__', localTag: '__ROOT__', attrs: {}, children: [], text: '', capturing: captureTags === null, path: '' };
     const stack = [rootWrapper];
 
     // Structure fingerprint & path histogram (for universal format detection & custom mapping UI)
@@ -271,12 +271,15 @@ export const scanXmlDocument = (xmlTextOrBuffer, options = {}) => {
         profitLossRows: []
     };
     let pendingPair = null; // { kind: 'TB'|'BS'|'PL', nameNode }
+    const STAT_CAP = 1500;
+    const ATTR_NAME_RE = /^[A-Z_][\w.:-]*$/;
+    const SPACE_RE = /\s/;
 
-    const recordPathStat = (pathStr, attrs, textVal, childLocalTag = null) => {
+    const recordPathStat = (pathStr, attrs, textVal, childLocalTag = null, hasAttrs = false) => {
         if (!collectStructure) return;
         let stat = pathStats.get(pathStr);
         if (!stat) {
-            if (pathStats.size > 1500) return; // cap metadata footprint on pathological XML
+            if (pathStats.size > STAT_CAP) return; // cap metadata footprint on pathological XML
             stat = { count: 0, attrs: new Set(), childTags: new Set(), samples: [] };
             pathStats.set(pathStr, stat);
         }
@@ -285,24 +288,21 @@ export const scanXmlDocument = (xmlTextOrBuffer, options = {}) => {
             return;
         }
         stat.count++;
-        for (const k of Object.keys(attrs || {})) {
-            if (!k.includes(':') && stat.attrs.size < 30) stat.attrs.add(k);
+        if (hasAttrs && stat.attrs.size < 30) {
+            for (const k of Object.keys(attrs)) {
+                if (!k.includes(':') && stat.attrs.size < 30) stat.attrs.add(k);
+            }
         }
-        const trimmed = String(textVal || '').trim();
-        if (trimmed && stat.samples.length < 3 && trimmed.length <= 120) {
-            stat.samples.push(trimmed);
+        if (textVal && stat.samples.length < 3) {
+            const trimmed = textVal.trim();
+            if (trimmed && trimmed.length <= 120) {
+                stat.samples.push(trimmed);
+            }
         }
     };
 
     const PAIR_FIRST_TAGS = new Set(['DSPACCNAME', 'BSNAME', 'PLNAME']);
     const PAIR_SECOND_TAGS = new Set(['DSPACCINFO', 'BSAMT', 'PLAMT']);
-
-    const currentPathStr = () => {
-        if (stack.length <= 1) return '';
-        const parts = [];
-        for (let k = 1; k < stack.length; k++) parts.push(stack[k].localTag);
-        return parts.join('/');
-    };
 
     let captureDepth = 0;
 
@@ -325,9 +325,18 @@ export const scanXmlDocument = (xmlTextOrBuffer, options = {}) => {
                 if (rawChunk.trim()) {
                     throw createXmlError('Malformed XML: unexpected character data outside root element.', 400);
                 }
-            } else if (captureDepth > 0 || stack[stack.length - 1].capturing || collectStructure) {
-                const decoded = decodeXmlEntities(rawChunk);
-                if (decoded) stack[stack.length - 1].text += decoded;
+            } else {
+                const topNode = stack[stack.length - 1];
+                if (captureDepth > 0 || topNode.capturing) {
+                    const decoded = rawChunk.includes('&') ? decodeXmlEntities(rawChunk) : rawChunk;
+                    if (decoded) topNode.text += decoded;
+                } else if (collectStructure && rawChunk.trim()) {
+                    const existingStat = pathStats.get(topNode.path);
+                    if (!existingStat || existingStat.samples.length < 3) {
+                        const decoded = rawChunk.includes('&') ? decodeXmlEntities(rawChunk) : rawChunk;
+                        if (decoded) topNode.text += decoded;
+                    }
+                }
             }
         }
 
@@ -395,11 +404,14 @@ export const scanXmlDocument = (xmlTextOrBuffer, options = {}) => {
             }
 
             const closedNode = stack.pop();
-            const pathAfterPop = currentPathStr();
-            const fullNodePath = pathAfterPop ? `${pathAfterPop}/${closedNode.localTag}` : closedNode.localTag;
+            const parentNode = stack[stack.length - 1];
+            const pathAfterPop = parentNode.path;
+            const fullNodePath = closedNode.path;
 
-            recordPathStat(fullNodePath, closedNode.attrs, closedNode.text);
-            if (pathAfterPop) recordPathStat(pathAfterPop, {}, '', closedNode.localTag);
+            if (collectStructure) {
+                recordPathStat(fullNodePath, closedNode.attrs, closedNode.text, null, closedNode.hasAttrs);
+                if (pathAfterPop) recordPathStat(pathAfterPop, null, '', closedNode.localTag, false);
+            }
 
             if (closedNode.startedCapture) {
                 captureDepth--;
@@ -435,7 +447,7 @@ export const scanXmlDocument = (xmlTextOrBuffer, options = {}) => {
                 }
             } else if (captureTags === null && stack.length > 0) {
                 // Full tree mode
-                stack[stack.length - 1].children.push({
+                parentNode.children.push({
                     tag: closedNode.localTag,
                     rawTag: closedNode.tag,
                     attrs: closedNode.attrs,
@@ -449,9 +461,9 @@ export const scanXmlDocument = (xmlTextOrBuffer, options = {}) => {
         // Opening or self-closing tag
         const selfClosing = tagInner.endsWith('/');
         const body = selfClosing ? tagInner.slice(0, -1).trim() : tagInner;
-        const spaceIdx = body.search(/\s/);
+        const spaceIdx = body.search(SPACE_RE);
         const rawTag = (spaceIdx === -1 ? body : body.slice(0, spaceIdx)).toUpperCase();
-        if (!/^[A-Z_][\w.:-]*$/.test(rawTag)) {
+        if (!ATTR_NAME_RE.test(rawTag)) {
             throw createXmlError(`Malformed XML: invalid element name "${rawTag}".`, 400);
         }
 
@@ -462,12 +474,15 @@ export const scanXmlDocument = (xmlTextOrBuffer, options = {}) => {
 
         const localTag = stripNsPrefix(rawTag);
         const attrPart = spaceIdx === -1 ? '' : body.slice(spaceIdx + 1);
-        const attrs = parseAttributesSecure(attrPart);
+        const hasAttrs = Boolean(attrPart);
+        const attrs = hasAttrs ? parseAttributesSecure(attrPart) : {};
 
-        // Extract namespace declarations
-        for (const [ak, av] of Object.entries(attrs)) {
-            if (ak === 'XMLNS') namespaces['default'] = av;
-            else if (ak.startsWith('XMLNS:')) namespaces[ak.slice(6)] = av;
+        // Extract namespace declarations only when attributes exist
+        if (hasAttrs && (attrPart.includes('xmlns') || attrPart.includes('XMLNS'))) {
+            for (const [ak, av] of Object.entries(attrs)) {
+                if (ak === 'XMLNS') namespaces['default'] = av;
+                else if (ak.startsWith('XMLNS:')) namespaces[ak.slice(6)] = av;
+            }
         }
 
         if (stack.length === 1) {
@@ -483,27 +498,20 @@ export const scanXmlDocument = (xmlTextOrBuffer, options = {}) => {
             throw createXmlError(`XML nesting depth exceeds maximum limit (${maxDepth}).`, 400);
         }
 
+        const parentNode = stack[stack.length - 1];
+        const nodePath = parentNode.path ? `${parentNode.path}/${localTag}` : localTag;
+
         const isPairCaptureTag = captureAdjacentPairs && (PAIR_FIRST_TAGS.has(localTag) || PAIR_SECOND_TAGS.has(localTag));
         const shouldStartCapture = captureTags !== null && captureDepth === 0 && (captureTags.has(localTag) || isPairCaptureTag);
 
-        const node = {
-            tag: rawTag,
-            localTag,
-            attrs,
-            children: [],
-            text: '',
-            capturing: captureTags === null || captureDepth > 0 || shouldStartCapture,
-            startedCapture: shouldStartCapture
-        };
-
         if (selfClosing) {
-            const pStr = currentPathStr();
-            const fullNodePath = pStr ? `${pStr}/${localTag}` : localTag;
-            recordPathStat(fullNodePath, attrs, '');
-            if (pStr) recordPathStat(pStr, {}, '', localTag);
+            if (collectStructure) {
+                recordPathStat(nodePath, attrs, '', null, hasAttrs);
+                if (parentNode.path) recordPathStat(parentNode.path, null, '', localTag, false);
+            }
 
             if (captureDepth > 0 || captureTags === null) {
-                stack[stack.length - 1].children.push({
+                parentNode.children.push({
                     tag: localTag,
                     rawTag,
                     attrs,
@@ -512,17 +520,26 @@ export const scanXmlDocument = (xmlTextOrBuffer, options = {}) => {
                 });
             } else if (shouldStartCapture) {
                 const cleanNode = { tag: localTag, rawTag, attrs, children: [], text: '' };
-                if (onCapturedNode) onCapturedNode(localTag, cleanNode, fullNodePath);
+                if (onCapturedNode) onCapturedNode(localTag, cleanNode, nodePath);
                 else {
                     if (!capturedByTag.has(localTag)) capturedByTag.set(localTag, []);
                     capturedByTag.get(localTag).push(cleanNode);
                 }
             }
         } else {
+            const node = {
+                tag: rawTag,
+                localTag,
+                attrs,
+                hasAttrs,
+                children: [],
+                text: '',
+                capturing: captureTags === null || captureDepth > 0 || shouldStartCapture,
+                startedCapture: shouldStartCapture,
+                path: nodePath
+            };
             if (captureDepth > 0) {
-                // Attach to parent inside captured subtree when closed, or attach reference now?
-                // Attach now so child order is strictly preserved!
-                stack[stack.length - 1].children.push(node);
+                parentNode.children.push(node);
             }
             if (shouldStartCapture) captureDepth++;
             stack.push(node);

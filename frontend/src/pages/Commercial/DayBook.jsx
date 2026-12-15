@@ -298,7 +298,7 @@ const DayBook = () => {
   const fetchLedgers = useCallback(async () => {
     if (!companyId) return;
     try {
-      const res = await accountingApi.getLedgers({ company_id: companyId, branch_id: branchIdParam });
+      const res = await accountingApi.getLedgers({ company_id: companyId, branch_id: branchIdParam, minimal: 'true' });
       setLedgersList(res.data?.data || []);
     } catch (err) {
       console.error(err);
@@ -321,9 +321,12 @@ const DayBook = () => {
     }
   }, [stage, fetchDayTransactions]);
 
+  // Lazy-load ledgers only when New/Edit Voucher modal is opened
   useEffect(() => {
-    fetchLedgers();
-  }, [fetchLedgers]);
+    if ((isNewVoucherOpen || editingVoucher) && ledgersList.length === 0) {
+      fetchLedgers();
+    }
+  }, [isNewVoucherOpen, editingVoucher, ledgersList.length, fetchLedgers]);
 
   const matchesSearchFilter = useCallback(
     (v) => {

@@ -344,6 +344,7 @@ const TallyImports = () => {
       const res = await accountingApi.executeTallyXml(buildPayload());
       const result = res.data?.data;
       setLastExecutionResult(result);
+      setPreviewData(null);
       toast.success(res.data?.message || 'XML imported into database.');
       const [, , , profRes] = await Promise.all([
         loadSchemaAndBranches(),
@@ -352,7 +353,6 @@ const TallyImports = () => {
         accountingApi.getXmlMappingProfiles({ company_id: companyId }).catch(() => null)
       ]);
       if (profRes?.data?.data) setMappingProfiles(profRes.data.data);
-      await handleRunPreview();
     } catch (err) {
       toast.error(err.response?.data?.message || 'Import execution failed');
     } finally {
