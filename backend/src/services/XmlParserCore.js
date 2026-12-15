@@ -5,7 +5,7 @@
  */
 
 export const XML_SECURITY_LIMITS = {
-    MAX_BYTES: 80 * 1024 * 1024,      // 80 MB max XML payload
+    MAX_BYTES: 1000 * 1024 * 1024,      // 80 MB max XML payload
     MAX_DEPTH: 128,                   // Max XML nesting depth
     MAX_ELEMENTS: 2_500_000,          // Max elements per file
     MAX_ATTRS_PER_TAG: 100            // Max attributes per element
