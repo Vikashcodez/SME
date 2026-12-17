@@ -10,6 +10,7 @@ import {
     validateGroupDeletion
 } from '../services/AccountGroupService.js';
 import {
+    balanceSheetSection,
     computeSignedLedgerBalance,
     getCompanyLedgerBalances,
     getRecursiveGroupBalances,
@@ -2251,8 +2252,8 @@ export const getTrialBalance = async (req, res) => {
         const totalOpeningCredit = round2(unscale4(totalOpeningCredit4));
         const totalPeriodDebit = round2(unscale4(totalPeriodDebit4));
         const totalPeriodCredit = round2(unscale4(totalPeriodCredit4));
-        let totalClosingDebit = round2(unscale4(totalClosingDebit4));
-        let totalClosingCredit = round2(unscale4(totalClosingCredit4));
+        let totalClosingDebit = Number(bundle.grand_totals.closing_debit);
+        let totalClosingCredit = Number(bundle.grand_totals.closing_credit);
 
         // Calculate opening imbalance dynamically using final effective opening balances
         const rawOpeningDiff4 = totalOpeningDebit4 - totalOpeningCredit4;
@@ -2315,6 +2316,8 @@ export const getTrialBalance = async (req, res) => {
                     opening_difference_side: openingDiffSide,
                     total_period_debit: totalPeriodDebit.toFixed(2),
                     total_period_credit: totalPeriodCredit.toFixed(2),
+                    ledger_closing_debit: round2(unscale4(totalClosingDebit4)).toFixed(2),
+                    ledger_closing_credit: round2(unscale4(totalClosingCredit4)).toFixed(2),
                     total_debit: totalClosingDebit.toFixed(2),
                     total_credit: totalClosingCredit.toFixed(2),
                     closing_difference: closingDiff.toFixed(2),
@@ -2935,98 +2938,12 @@ export const getBalanceSheet = async (req, res) => {
                 continue;
             }
 
-            if (ancestors.includes('CAPITAL_ACCOUNT') || ancestors.includes('RESERVES_SURPLUS') || l.is_equity_classification || effNature === 'EQUITY') {
-                liabilities.capital_and_reserves.total += netCr;
-                liabilities.capital_and_reserves.ledgers.push({ ...l, amount: netCr.toFixed(2) });
-            } else if (ancestors.includes('BANK_OD')) {
-                if (netCr >= 0) {
-                    liabilities.loans_and_borrowings.total += netCr;
-                    liabilities.loans_and_borrowings.ledgers.push({ ...l, amount: netCr.toFixed(2), classification: 'BANK_OVERDRAFT' });
-                } else {
-                    assets.current_assets.bank_accounts.total += netDr;
-                    assets.current_assets.bank_accounts.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                }
-            } else if (ancestors.includes('LOANS_LIABILITY') || ancestors.includes('SECURED_LOANS') || ancestors.includes('UNSECURED_LOANS') || l.group_code === 'GRP-LOAN') {
-                if (netCr >= 0) {
-                    liabilities.loans_and_borrowings.total += netCr;
-                    liabilities.loans_and_borrowings.ledgers.push({ ...l, amount: netCr.toFixed(2) });
-                } else {
-                    assets.current_assets.other_assets.total += netDr;
-                    assets.current_assets.other_assets.ledgers.push({ ...l, amount: netDr.toFixed(2), classification: 'DEBIT_BALANCE' });
-                }
-            } else if (ancestors.includes('SUNDRY_CREDITORS') || l.group_code === 'GRP-CREDITORS') {
-                if (netCr >= 0) {
-                    liabilities.current_liabilities.sundry_creditors.total += netCr;
-                    liabilities.current_liabilities.sundry_creditors.ledgers.push({ ...l, amount: netCr.toFixed(2) });
-                } else {
-                    assets.current_assets.other_assets.total += netDr;
-                    assets.current_assets.other_assets.ledgers.push({ ...l, amount: netDr.toFixed(2), classification: 'ADVANCE_TO_SUPPLIERS' });
-                }
-            } else if (ancestors.includes('DUTIES_TAXES') || l.group_code === 'GRP-TAXES') {
-                if (netCr >= 0) {
-                    liabilities.current_liabilities.duties_and_taxes.total += netCr;
-                    liabilities.current_liabilities.duties_and_taxes.ledgers.push({ ...l, amount: netCr.toFixed(2) });
-                } else {
-                    assets.current_assets.other_assets.total += netDr;
-                    assets.current_assets.other_assets.ledgers.push({ ...l, amount: netDr.toFixed(2), classification: 'INPUT_TAX_CREDIT' });
-                }
-            } else if (ancestors.includes('FIXED_ASSETS') || l.group_code === 'GRP-FA') {
-                if (netDr >= 0) {
-                    assets.fixed_assets.total += netDr;
-                    assets.fixed_assets.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                } else {
-                    liabilities.current_liabilities.other_liabilities.total += netCr;
-                    liabilities.current_liabilities.other_liabilities.ledgers.push({ ...l, amount: netCr.toFixed(2), classification: 'CREDIT_BALANCE' });
-                }
-            } else if (ancestors.includes('INVESTMENTS') || l.group_code === 'GRP-INV') {
-                if (netDr >= 0) {
-                    assets.investments.total += netDr;
-                    assets.investments.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                } else {
-                    liabilities.current_liabilities.other_liabilities.total += netCr;
-                    liabilities.current_liabilities.other_liabilities.ledgers.push({ ...l, amount: netCr.toFixed(2), classification: 'CREDIT_BALANCE' });
-                }
-            } else if (ancestors.includes('SUNDRY_DEBTORS') || l.group_code === 'GRP-DEBTORS') {
-                if (netDr >= 0) {
-                    assets.current_assets.sundry_debtors.total += netDr;
-                    assets.current_assets.sundry_debtors.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                } else {
-                    liabilities.current_liabilities.other_liabilities.total += netCr;
-                    liabilities.current_liabilities.other_liabilities.ledgers.push({ ...l, amount: netCr.toFixed(2), classification: 'ADVANCE_FROM_CUSTOMERS' });
-                }
-            } else if (ancestors.includes('CASH_IN_HAND') || l.group_code === 'GRP-CASH') {
-                if (netDr >= 0) {
-                    assets.current_assets.cash_in_hand.total += netDr;
-                    assets.current_assets.cash_in_hand.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                } else {
-                    liabilities.current_liabilities.other_liabilities.total += netCr;
-                    liabilities.current_liabilities.other_liabilities.ledgers.push({ ...l, amount: netCr.toFixed(2), classification: 'OVERDRAWN_CASH_CR' });
-                }
-            } else if (ancestors.includes('BANK_ACCOUNTS') || l.group_code === 'GRP-BANK') {
-                if (netDr >= 0) {
-                    assets.current_assets.bank_accounts.total += netDr;
-                    assets.current_assets.bank_accounts.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                } else {
-                    liabilities.loans_and_borrowings.total += netCr;
-                    liabilities.loans_and_borrowings.ledgers.push({ ...l, amount: netCr.toFixed(2), classification: 'BANK_OVERDRAFT' });
-                }
-            } else if (effNature === 'ASSET') {
-                if (netDr >= 0) {
-                    assets.current_assets.other_assets.total += netDr;
-                    assets.current_assets.other_assets.ledgers.push({ ...l, amount: netDr.toFixed(2) });
-                } else {
-                    liabilities.current_liabilities.other_liabilities.total += netCr;
-                    liabilities.current_liabilities.other_liabilities.ledgers.push({ ...l, amount: netCr.toFixed(2), classification: 'CREDIT_BALANCE' });
-                }
-            } else {
-                if (netCr >= 0) {
-                    liabilities.current_liabilities.other_liabilities.total += netCr;
-                    liabilities.current_liabilities.other_liabilities.ledgers.push({ ...l, amount: netCr.toFixed(2) });
-                } else {
-                    assets.current_assets.other_assets.total += netDr;
-                    assets.current_assets.other_assets.ledgers.push({ ...l, amount: netDr.toFixed(2), classification: 'DEBIT_BALANCE' });
-                }
-            }
+            const section = balanceSheetSection(l);
+            const asset = assets[section] ?? assets.current_assets[section];
+            const bucket = asset ?? liabilities[section] ?? liabilities.current_liabilities[section];
+            const amount = asset ? netDr : netCr;
+            bucket.total += amount;
+            bucket.ledgers.push({ ...l, amount: amount.toFixed(2) });
         }
 
         const currentPeriodNetProfit = +(netIncomeFromOps - netExpenseFromOps + (physicalStockTotal - openingStock)).toFixed(2);

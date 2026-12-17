@@ -792,7 +792,8 @@ export const parseTallyXmlEntities = (xmlTextOrBuffer, options = {}) => {
             // IMPORTANT FIX: Read AFFECTSGROSSPROFIT strictly, NOT ISDEEMEDPOSITIVE (which indicates Debit normal balance in Tally)
             const affectsGp = ['yes', 'true', '1'].includes(getChildText(gNode, 'AFFECTSGROSSPROFIT').toLowerCase());
             const isSubledger = ['yes', 'true', '1'].includes(getChildText(gNode, 'ISSUBLEDGER').toLowerCase());
-            const netBalance = ['yes', 'true', '1'].includes(getChildText(gNode, 'NETTBALANCES', 'NETBALANCEREPORTING').toLowerCase());
+            const netFlag = getChildText(gNode, 'NETTBALANCES', 'NETBALANCEREPORTING').trim().toLowerCase();
+            const netBalance = ['yes', 'true', '1'].includes(netFlag);
 
             groupsRaw.push({
                 group_name: groupName,
@@ -807,7 +808,8 @@ export const parseTallyXmlEntities = (xmlTextOrBuffer, options = {}) => {
                 is_revenue: isRevenue,
                 affects_gross_profit: affectsGp,
                 is_sub_ledger: isSubledger,
-                net_balance_reporting: netBalance
+                net_balance_reporting: netBalance,
+                has_net_balance_setting: netBalance || ['no', 'false', '0'].includes(netFlag)
             });
         }
 
@@ -1494,6 +1496,12 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
         if (circularSet.has(g.group_name.toLowerCase())) {
             action = 'ERROR_CIRCULAR_GROUP';
             reason = `Circular group parent relationship detected for "${g.group_name}".`;
+        } else if (matched && g.has_net_balance_setting && importGroups && resolvedModule !== 'DAY_BOOK'
+            && String(matched.company_id) === String(companyId)
+            && String(matched.branch_id ?? '') === String(targetBranchId ?? '')
+            && Boolean(matched.net_balance_reporting) !== g.net_balance_reporting) {
+            action = 'UPDATE_REPORTING';
+            reason = 'Apply the explicit XML net balance setting within the selected scope.';
         } else if (matched?.is_system_group) {
             action = 'SKIP_PREDEFINED';
             reason = `Matches predefined Tally group "${matched.group_name}"${guidMatch ? ' (by GUID)' : ''}.`;
@@ -1833,7 +1841,7 @@ export const previewTallyXmlImport = async (db, companyId, opts = {}) => {
             module: 'Master Data (Chart of Accounts)',
             target_table: 'account_groups',
             total_parsed: groupPreview.length,
-            ready_to_insert: groupPreview.filter((x) => x.action === 'CREATE').length,
+            ready_to_insert: groupPreview.filter((x) => ['CREATE', 'UPDATE_REPORTING'].includes(x.action)).length,
             existing_or_skipped: groupPreview.filter((x) => x.action === 'EXISTS' || x.action === 'SKIP_PREDEFINED').length,
             warnings: groupPreview.filter((x) => x.action.startsWith('ERROR_')).length
         });
@@ -2350,6 +2358,7 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
     const summary = {
         groups_created: 0,
         groups_skipped: 0,
+        groups_updated: 0,
         ledgers_created: 0,
         ledgers_updated: 0,
         ledgers_skipped: 0,
@@ -2464,7 +2473,20 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
         if (importGroups && previewBundle.preview.groups.length > 0 && resolvedModule !== 'DAY_BOOK') {
             for (const g of previewBundle.preview.groups) {
                 const nameKey = g.group_name.trim().toLowerCase();
-                const existingGrp = (g.guid && groupMaps.groupByGuid.get(g.guid)) || groupMaps.groupByName.get(nameKey);
+                const existingGrp = (g.guid && groupMaps.groupByGuid.get(g.guid))
+                    || (g.canonical_code && groupMaps.groupByCanonical.get(g.canonical_code))
+                    || groupMaps.groupByName.get(nameKey);
+                if (g.action === 'UPDATE_REPORTING') {
+                    const updated = await client.query(
+                        `UPDATE account_groups SET net_balance_reporting = $1
+                         WHERE company_id = $2 AND group_id = $3 AND branch_id IS NOT DISTINCT FROM $4::BIGINT`,
+                        [g.net_balance_reporting, companyId, g.matched_group_id, masterBranchId]
+                    );
+                    if (updated.rowCount !== 1) throw new Error('Group reporting scope changed during import.');
+                    summary.groups_updated++;
+                    touchedTables.add('account_groups');
+                    continue;
+                }
                 if (g.action === 'ERROR_CIRCULAR_GROUP') {
                     summary.errors.push(g.reason);
                     continue;
@@ -3529,7 +3551,7 @@ export const executeTallyXmlImport = async (db, companyId, userId = null, opts =
 
         const periodFromToSave = fromDate || previewBundle.header.period_from || null;
         const periodToToSave = toDate || previewBundle.header.period_to || null;
-        const createdCount = summary.vouchers_created + summary.ledgers_created + summary.groups_created +
+        const createdCount = summary.vouchers_created + summary.ledgers_created + summary.groups_created + summary.groups_updated +
             summary.closing_valuations_created + summary.closing_valuations_updated + summary.report_rows_stored;
         const importStatus = summary.errors.length > 0
             ? (createdCount > 0 ? 'PARTIAL' : 'FAILED')

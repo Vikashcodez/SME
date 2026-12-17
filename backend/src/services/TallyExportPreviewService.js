@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 import { getCompanyGroupsHierarchy } from './AccountGroupService.js';
 import {
+    balanceSheetSection,
+    netGroupForDisplay,
     computeSignedLedgerBalance,
     resolveReportingPeriodContext,
     round2,
@@ -1098,7 +1100,7 @@ const buildContextFinancialReports = (dataset, txPreview) => {
         ledgerSummaries.push(ledgerItem);
 
         // Aggregate ledger balances into direct group FIRST, then propagate upward
-        if (l.group_id && groupAccum.has(String(l.group_id))) {
+        if (!l.is_reserved && l.group_id && groupAccum.has(String(l.group_id))) {
             const gNode = groupAccum.get(String(l.group_id));
             gNode.opening_debit += computed.opening_debit;
             gNode.opening_credit += computed.opening_credit;
@@ -1180,6 +1182,20 @@ const buildContextFinancialReports = (dataset, txPreview) => {
         }
     }
 
+    const ledgerClosingDr = tbClosingDr;
+    const ledgerClosingCr = tbClosingCr;
+    for (const group of orderedGroups) {
+        const row = rolledGroupMap.get(String(group.group_id));
+        if (!row || !netGroupForDisplay(group)) continue;
+        const offset = Math.min(row.closing_debit, row.closing_credit);
+        row.closing_debit -= offset;
+        row.closing_credit -= offset;
+        // Remove each offset once, leaving standalone ledgers in the totals.
+        if (group.parent_group_id == null) {
+            tbClosingDr -= offset;
+            tbClosingCr -= offset;
+        }
+    }
     const groupSummary = Array.from(rolledGroupMap.values())
         .map((g) => ({
             ...g,
@@ -1220,6 +1236,8 @@ const buildContextFinancialReports = (dataset, txPreview) => {
             opening_balances_excluded: !includeMasterOpening,
             total_period_debit: round2(tbPeriodDr).toFixed(2),
             total_period_credit: round2(tbPeriodCr).toFixed(2),
+            ledger_closing_debit: round2(ledgerClosingDr).toFixed(2),
+            ledger_closing_credit: round2(ledgerClosingCr).toFixed(2),
             total_debit: round2(tbClosingDr).toFixed(2),
             total_credit: round2(tbClosingCr).toFixed(2),
             difference: Math.abs(tbClosingDiff).toFixed(2),
@@ -1427,7 +1445,7 @@ const buildContextFinancialReports = (dataset, txPreview) => {
         is_net_profit: netProfit >= 0
     };
 
-    // Balance Sheet (Stage 5 C — strictly un-plugged real totals!)
+    // Balance Sheet (Stage 5 C â€” strictly un-plugged real totals!)
     const bsAssets = {
         fixed_assets: { total: 0, ledgers: [] },
         inventory: { total: closingStock, ledgers: closingStockLedgers },
@@ -1468,53 +1486,14 @@ const buildContextFinancialReports = (dataset, txPreview) => {
             continue; // Inventory handled explicitly by closingStock valuation
         }
 
-        const ancestors = l.predefined_ancestor_codes || [];
-        const netDr = round2(l.closing_debit - l.closing_credit);
-        const netCr = round2(l.closing_credit - l.closing_debit);
-        if (netDr === 0 && netCr === 0) continue;
-
-        const pushAsset = (bucket, amt) => {
-            bucket.total += amt;
-            bucket.ledgers.push({ ledger_id: l.ledger_id, ledger_name: l.ledger_name, group_name: l.parent_name, amount: amt.toFixed(2) });
-        };
-        const pushLiab = (bucket, amt) => {
-            bucket.total += amt;
-            bucket.ledgers.push({ ledger_id: l.ledger_id, ledger_name: l.ledger_name, group_name: l.parent_name, amount: amt.toFixed(2) });
-        };
-
-        if (ancestors.includes('CAPITAL_ACCOUNT') || ancestors.includes('RESERVES_SURPLUS') || l.is_equity_classification || l.effective_nature === 'EQUITY') {
-            pushLiab(bsLiabilities.capital_and_reserves, netCr);
-        } else if (ancestors.includes('BANK_OD')) {
-            if (netCr >= 0) pushLiab(bsLiabilities.loans_and_borrowings, netCr);
-            else pushAsset(bsAssets.bank_and_cash, netDr);
-        } else if (ancestors.includes('LOANS_LIABILITY') || ancestors.includes('SECURED_LOANS') || ancestors.includes('UNSECURED_LOANS') || l.group_code === 'GRP-LOAN') {
-            if (netCr >= 0) pushLiab(bsLiabilities.loans_and_borrowings, netCr);
-            else pushAsset(bsAssets.other_current_assets, netDr);
-        } else if (ancestors.includes('SUNDRY_CREDITORS') || l.group_code === 'GRP-CREDITORS') {
-            if (netCr >= 0) pushLiab(bsLiabilities.sundry_creditors, netCr);
-            else pushAsset(bsAssets.other_current_assets, netDr);
-        } else if (ancestors.includes('DUTIES_TAXES') || l.group_code === 'GRP-TAXES') {
-            if (netCr >= 0) pushLiab(bsLiabilities.duties_and_taxes, netCr);
-            else pushAsset(bsAssets.other_current_assets, netDr);
-        } else if (ancestors.includes('FIXED_ASSETS') || l.group_code === 'GRP-FA') {
-            if (netDr >= 0) pushAsset(bsAssets.fixed_assets, netDr);
-            else pushLiab(bsLiabilities.other_liabilities, netCr);
-        } else if (ancestors.includes('INVESTMENTS') || l.group_code === 'GRP-INV') {
-            if (netDr >= 0) pushAsset(bsAssets.investments, netDr);
-            else pushLiab(bsLiabilities.other_liabilities, netCr);
-        } else if (ancestors.includes('SUNDRY_DEBTORS') || l.group_code === 'GRP-DEBTORS') {
-            if (netDr >= 0) pushAsset(bsAssets.sundry_debtors, netDr);
-            else pushLiab(bsLiabilities.other_liabilities, netCr);
-        } else if (ancestors.includes('CASH_IN_HAND') || ancestors.includes('BANK_ACCOUNTS') || l.group_code === 'GRP-CASH' || l.group_code === 'GRP-BANK') {
-            if (netDr >= 0) pushAsset(bsAssets.bank_and_cash, netDr);
-            else pushLiab(bsLiabilities.loans_and_borrowings, netCr);
-        } else if (l.effective_nature === 'ASSET') {
-            if (netDr >= 0) pushAsset(bsAssets.other_current_assets, netDr);
-            else pushLiab(bsLiabilities.other_liabilities, netCr);
-        } else {
-            if (netCr >= 0) pushLiab(bsLiabilities.other_liabilities, netCr);
-            else pushAsset(bsAssets.other_current_assets, netDr);
-        }
+        const section = balanceSheetSection(l);
+        const asset = bsAssets[section] ?? (['cash_in_hand', 'bank_accounts'].includes(section)
+            ? bsAssets.bank_and_cash : section === 'other_assets' ? bsAssets.other_current_assets : null);
+        const bucket = asset ?? bsLiabilities[section];
+        const amount = round2((l.closing_debit - l.closing_credit) * (asset ? 1 : -1));
+        if (!amount) continue;
+        bucket.total += amount;
+        bucket.ledgers.push({ ledger_id: l.ledger_id, ledger_name: l.ledger_name, group_name: l.parent_name, amount: amount.toFixed(2) });
     }
 
     // Current period P&L and retained prior-period P&L without duplicating either
@@ -2119,7 +2098,7 @@ export const buildImportFinancialImpact = async (db, companyId, {
                 reqFrom = fyMatch.rows[0].start_date;
                 reqTo = fyMatch.rows[0].end_date;
             } else {
-                // New fiscal year not yet in DB — infer Indian/standard Apr-Mar FY window from probeDate
+                // New fiscal year not yet in DB â€” infer Indian/standard Apr-Mar FY window from probeDate
                 const [yStr, mStr] = probeDate.split('-');
                 const yr = Number(yStr);
                 const mo = Number(mStr);
@@ -2167,6 +2146,10 @@ export const buildImportFinancialImpact = async (db, companyId, {
 
     let syntheticGroupSeq = -10000;
     if (importGroups) {
+        for (const g of groupPreview.filter(row => row.action === 'UPDATE_REPORTING')) {
+            const target = projGroupById.get(String(g.matched_group_id));
+            if (target) target.net_balance_reporting = g.net_balance_reporting;
+        }
         const pendingGroups = groupPreview.filter((g) => ['CREATE', 'CREATE_UNDER_FALLBACK'].includes(g.action));
         let guard = pendingGroups.length + 2;
         const remaining = [...pendingGroups];
@@ -2203,6 +2186,7 @@ export const buildImportFinancialImpact = async (db, companyId, {
                     system_group_code: null,
                     nature: effNature,
                     effective_nature: effNature,
+                    net_balance_reporting: Boolean(g.net_balance_reporting),
                     is_equity_classification: Boolean(resolvedParent?.is_equity_classification || effNature === 'EQUITY'),
                     effective_affects_gross_profit: Boolean(g.affects_gross_profit || resolvedParent?.effective_affects_gross_profit),
                     predefined_ancestor_codes: resolvedParent?.predefined_ancestor_codes || [],
@@ -2589,6 +2573,11 @@ export const buildImportFinancialImpact = async (db, companyId, {
     const addedTxCredit = round2(unscale4(addedTxCredit4));
     const acceptedPostingSummary = summarizeVoucherPostings(acceptedVoucherPayloads);
 
+    // Recompute inheritance after applying explicit flags, including a parent changing to No.
+    for (const g of [...projHierarchyGroups].sort((a, b) => a.depth - b.depth)) {
+        const parent = projGroupById.get(String(g.parent_group_id));
+        g.effective_net_balance_reporting = Boolean(g.net_balance_reporting || parent?.effective_net_balance_reporting);
+    }
     const projectedDataset = {
         ...presentDataset,
         rawGroups: projRawGroups,
@@ -2712,13 +2701,13 @@ export const buildImportFinancialImpact = async (db, companyId, {
         preReconErrors.push({
             code: 'ACCEPTED_VOUCHER_LINE_DISCREPANCY',
             title: 'Accepted Voucher Resolution / Balance Failure',
-            message: `${acceptedDiscrepancyVouchers.length} voucher(s) failed double-entry or ledger resolution (first: ${acceptedDiscrepancyVouchers[0].voucher_number} — ${acceptedDiscrepancyVouchers[0].reason}).`
+            message: `${acceptedDiscrepancyVouchers.length} voucher(s) failed double-entry or ledger resolution (first: ${acceptedDiscrepancyVouchers[0].voucher_number} â€” ${acceptedDiscrepancyVouchers[0].reason}).`
         });
     } else if (vouchersApplied > 0) {
         preReconChecks.push({
             code: 'ALL_ACCEPTED_VOUCHERS_BALANCED',
             title: 'Accepted Vouchers Individually Balanced',
-            message: `All ${vouchersApplied} accepted voucher(s) (${acceptedEntriesCount} entries) balanced cleanly within ₹0.01.`
+            message: `All ${vouchersApplied} accepted voucher(s) (${acceptedEntriesCount} entries) balanced cleanly within â‚¹0.01.`
         });
     }
 
@@ -2727,13 +2716,13 @@ export const buildImportFinancialImpact = async (db, companyId, {
         preReconErrors.push({
             code: 'APPLIED_DEBIT_CREDIT_MISMATCH',
             title: 'Applied on Import Debit vs Credit Discrepancy',
-            message: `Accepted Debit (₹${addedTxDebit.toFixed(2)}) differs from Accepted Credit (₹${addedTxCredit.toFixed(2)}) by ₹${acceptedDebitCreditDiff.toFixed(2)}.`
+            message: `Accepted Debit (â‚¹${addedTxDebit.toFixed(2)}) differs from Accepted Credit (â‚¹${addedTxCredit.toFixed(2)}) by â‚¹${acceptedDebitCreditDiff.toFixed(2)}.`
         });
     } else {
         preReconChecks.push({
             code: 'APPLIED_ON_IMPORT_RECONCILED',
             title: 'Applied on Import DR/CR Reconciled',
-            message: `Applied Debit (₹${addedTxDebit.toFixed(2)}) equals Applied Credit (₹${addedTxCredit.toFixed(2)}).`
+            message: `Applied Debit (â‚¹${addedTxDebit.toFixed(2)}) equals Applied Credit (â‚¹${addedTxCredit.toFixed(2)}).`
         });
     }
 
@@ -2748,7 +2737,7 @@ export const buildImportFinancialImpact = async (db, companyId, {
         preReconErrors.push({
             code: 'PROJECTED_TB_IMBALANCE',
             title: 'Projected Trial Balance Does Not Reconcile',
-            message: `Projected Trial Balance unexplained difference of ₹${projTbUnexplained.toFixed(2)} (Closing Dr ${jTb.total_debit} vs Cr ${jTb.total_credit}).`
+            message: `Projected Trial Balance unexplained difference of â‚¹${projTbUnexplained.toFixed(2)} (Closing Dr ${jTb.total_debit} vs Cr ${jTb.total_credit}).`
         });
     } else {
         preReconChecks.push({
@@ -2762,7 +2751,7 @@ export const buildImportFinancialImpact = async (db, companyId, {
         preReconErrors.push({
             code: 'PROJECTED_BS_IMBALANCE',
             title: 'Projected Balance Sheet Equation Discrepancy',
-            message: `Projected Assets (${jBs.total_assets}) vs Equity & Liabilities (${jBs.total_equity_and_liabilities}) differ unexpectedly by ₹${projBsUnexplained.toFixed(2)}.`
+            message: `Projected Assets (${jBs.total_assets}) vs Equity & Liabilities (${jBs.total_equity_and_liabilities}) differ unexpectedly by â‚¹${projBsUnexplained.toFixed(2)}.`
         });
     } else {
         preReconChecks.push({
@@ -2776,7 +2765,7 @@ export const buildImportFinancialImpact = async (db, companyId, {
         preReconWarnings.push({
             code: 'PROJECTED_OPENING_DIFF',
             title: 'Opening Balance Difference in Imported Masters',
-            message: `Opening Debit vs Credit differs by ₹${Math.abs(projOpDiffSigned).toFixed(2)} after applying master openings.`
+            message: `Opening Debit vs Credit differs by â‚¹${Math.abs(projOpDiffSigned).toFixed(2)} after applying master openings.`
         });
     }
 

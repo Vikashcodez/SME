@@ -798,6 +798,27 @@ export const getCompanyLedgerBalances = async (
     };
 };
 
+// Primary rows always show one signed balance. Subgroups retain their reporting policy.
+export const netGroupForDisplay = group =>
+    group.parent_group_id == null || Boolean(group.effective_net_balance_reporting || group.net_balance_reporting);
+
+// Keep contra balances in their own group. Callers handle stock, nominal and reserved ledgers first.
+export const balanceSheetSection = ledger => {
+    const roles = ledger.predefined_ancestor_codes || [];
+    const code = ledger.group_code || ledger.group_info?.group_code;
+    const nature = ledger.effective_nature || ledger.nature;
+    if (roles.includes('CAPITAL_ACCOUNT') || roles.includes('RESERVES_SURPLUS') || ledger.is_equity_classification || nature === 'EQUITY') return 'capital_and_reserves';
+    if (roles.some(r => ['BANK_OD', 'LOANS_LIABILITY', 'SECURED_LOANS', 'UNSECURED_LOANS'].includes(r)) || code === 'GRP-LOAN') return 'loans_and_borrowings';
+    if (roles.includes('SUNDRY_CREDITORS') || code === 'GRP-CREDITORS') return 'sundry_creditors';
+    if (roles.includes('DUTIES_TAXES') || code === 'GRP-TAXES') return 'duties_and_taxes';
+    if (roles.includes('FIXED_ASSETS') || code === 'GRP-FA') return 'fixed_assets';
+    if (roles.includes('INVESTMENTS') || code === 'GRP-INV') return 'investments';
+    if (roles.includes('SUNDRY_DEBTORS') || code === 'GRP-DEBTORS') return 'sundry_debtors';
+    if (roles.includes('CASH_IN_HAND') || code === 'GRP-CASH') return 'cash_in_hand';
+    if (roles.includes('BANK_ACCOUNTS') || code === 'GRP-BANK') return 'bank_accounts';
+    return nature === 'ASSET' ? 'other_assets' : 'other_liabilities';
+};
+
 /**
  * Calculate recursive group balances cleanly using Direct Ledger Balances + Child Group Balances.
  * Never double counts nested subgroups across hierarchy totals.
@@ -833,7 +854,7 @@ export const getRecursiveGroupBalances = async (
     const directByGroup = new Map();
 
     for (const l of bundle.ledgers) {
-        if (!l.group_id) continue;
+        if (!l.group_id || l.is_reserved_system_account) continue;
         const gid = String(l.group_id);
         if (!directByGroup.has(gid)) {
             directByGroup.set(gid, {
@@ -906,8 +927,8 @@ export const getRecursiveGroupBalances = async (
         const grossDrFixed = round2(grossDr);
         const grossCrFixed = round2(grossCr);
 
-        const displayDr = g.net_balance_reporting ? netDr : grossDrFixed;
-        const displayCr = g.net_balance_reporting ? netCr : grossCrFixed;
+        const displayDr = netGroupForDisplay(g) ? netDr : grossDrFixed;
+        const displayCr = netGroupForDisplay(g) ? netCr : grossCrFixed;
 
         const node = {
             ...g,
@@ -945,16 +966,26 @@ export const getRecursiveGroupBalances = async (
     let grandOpSigned = 0;
     let grandPeriodDr = 0;
     let grandPeriodCr = 0;
-    let grandGrossDr = 0;
-    let grandGrossCr = 0;
+    let grandClosingDr = 0;
+    let grandClosingCr = 0;
     for (const r of roots) {
         const node = computedMap.get(String(r.group_id));
         if (!node) continue;
         grandOpSigned += node._openingSigned;
         grandPeriodDr += node._periodDr;
         grandPeriodCr += node._periodCr;
-        grandGrossDr += node._grossDr;
-        grandGrossCr += node._grossCr;
+        grandClosingDr += Number(node.closing_debit);
+        grandClosingCr += Number(node.closing_credit);
+    }
+
+    // Standalone P&L and unassigned ledgers are outside the group tree.
+    for (const l of bundle.ledgers) {
+        if (!l.is_reserved_system_account && activeIdSet.has(String(l.group_id))) continue;
+        grandClosingDr += Number(l.closing_debit);
+        grandClosingCr += Number(l.closing_credit);
+        grandOpSigned += Number(l.signed_opening);
+        grandPeriodDr += Number(l.period_debit);
+        grandPeriodCr += Number(l.period_credit);
     }
 
     const cleanGroups = Array.from(computedMap.values()).map(
@@ -970,8 +1001,8 @@ export const getRecursiveGroupBalances = async (
             opening_credit: (grandOpSigned < 0 ? round2(Math.abs(grandOpSigned)) : 0).toFixed(2),
             period_debit: round2(grandPeriodDr).toFixed(2),
             period_credit: round2(grandPeriodCr).toFixed(2),
-            closing_debit: round2(grandGrossDr).toFixed(2),
-            closing_credit: round2(grandGrossCr).toFixed(2)
+            closing_debit: round2(grandClosingDr).toFixed(2),
+            closing_credit: round2(grandClosingCr).toFixed(2)
         },
         ...(groupId ? { requested_group_id: Number(groupId) } : {})
     };
